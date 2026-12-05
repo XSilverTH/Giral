@@ -2,5 +2,7 @@
   <Project Path="src/Giral/Giral.csproj" />
   <Project Path="src/Giral.Adwaita/Giral.Adwaita.csproj" />
   <Project Path="samples/Giral.Gallery/Giral.Gallery.csproj" />
+  <Project Path="src/Giral.Build/Giral.Build.csproj" />
+  <Project Path="src/Giral.Generator/Giral.Generator.csproj" />
   <Project Path="samples/Giral.Hello/Giral.Hello.csproj" />
 </Solution>

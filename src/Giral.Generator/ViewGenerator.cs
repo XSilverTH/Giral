@@ -1,0 +1,419 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Xml.Linq;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
+
+namespace Giral.Generator;
+
+[Generator(LanguageNames.CSharp)]
+public sealed class ViewGenerator : IIncrementalGenerator
+{
+    private const string AttributeName = "Giral.ViewAttribute";
+    private static readonly DiagnosticDescriptor InvalidView = Rule("GIRAL001", "Invalid view declaration", "{0}");
+    private static readonly DiagnosticDescriptor MissingUi = Rule("GIRAL002", "View UI was not found", "No compiled Blueprint metadata matches view '{0}' (requested path: '{1}')");
+    private static readonly DiagnosticDescriptor RootError = Rule("GIRAL003", "Invalid view root", "{0}");
+    private static readonly DiagnosticDescriptor UnsupportedType = Rule("GIRAL004", "Unsupported Builder object type", "Builder object '{0}' has unsupported or unresolved native type '{1}'");
+    private static readonly DiagnosticDescriptor NameCollision = Rule("GIRAL005", "Generated member name collision", "Builder objects '{0}' and '{1}' both generate member '{2}'");
+    private static readonly DiagnosticDescriptor UnsupportedCallback = Rule("GIRAL006", "Unsupported Builder callback", "View '{0}' uses unsupported '{1}' declaration on object '{2}'");
+    private static readonly DiagnosticDescriptor InvalidMetadata = Rule("GIRAL007", "Invalid Blueprint metadata", "Could not read compiled Blueprint metadata '{0}': {1}");
+    private static readonly string[] NativeNamespaces = { "Gtk", "Adw", "Gio", "Gdk", "Gsk", "Pango", "GObject", "GLib", "GdkPixbuf", "Graphene", "Atk", "Soup", "Cairo" };
+
+    public void Initialize(IncrementalGeneratorInitializationContext context)
+    {
+        var views = context.SyntaxProvider.ForAttributeWithMetadataName(
+            AttributeName,
+            static (node, _) => node is TypeDeclarationSyntax,
+            static (ctx, _) => (INamedTypeSymbol)ctx.TargetSymbol);
+        var input = context.CompilationProvider.Combine(context.AdditionalTextsProvider.Collect())
+            .Combine(context.AnalyzerConfigOptionsProvider);
+        context.RegisterSourceOutput(views.Combine(input), static (spc, pair) =>
+        {
+            var options = pair.Right.Right.GlobalOptions;
+            var designTime = options.TryGetValue("build_property.DesignTimeBuild", out var value) &&
+                string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+            Generate(spc, pair.Left, pair.Right.Left.Left, pair.Right.Left.Right, designTime);
+        });
+    }
+
+    private static void Generate(SourceProductionContext context, INamedTypeSymbol view, Compilation compilation, ImmutableArray<AdditionalText> files, bool designTime)
+    {
+        var location = view.Locations.FirstOrDefault() ?? Location.None;
+        if (view.TypeKind != TypeKind.Class || view.Arity != 0 || view.ContainingType != null || !IsPartial(view))
+        {
+            context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"'{view.ToDisplayString()}' must be a non-generic, top-level partial class."));
+            return;
+        }
+
+        if (!TryGetRootType(view, out var rootType))
+        {
+            context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"'{view.ToDisplayString()}' must derive from Giral.View<T> or Giral.Window<T>."));
+            return;
+        }
+
+        var attribute = view.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == AttributeName);
+        var requestedPath = attribute?.ConstructorArguments.FirstOrDefault().Value as string;
+        var explicitRoot = attribute?.NamedArguments.FirstOrDefault(p => p.Key == "Root").Value.Value as string;
+        var metadata = ParseMetadata(context, files);
+
+        if (metadata.Count == 0)
+        {
+            if (!designTime)
+                context.ReportDiagnostic(Diagnostic.Create(MissingUi, location, view.Name, requestedPath ?? "(conventional name)"));
+            return;
+        }
+
+        var selected = SelectMetadata(metadata, requestedPath, view, context, location, designTime);
+        if (selected == null)
+            return;
+        var objects = selected.Root.Elements().Where(e => e.Name.LocalName == "object").ToArray();
+        var topLevel = objects.Where(e => e.Parent == selected.Root).ToArray();
+        if (topLevel.Length == 0)
+        {
+            context.ReportDiagnostic(Diagnostic.Create(RootError, location, $"'{selected.Source}' contains no top-level Builder objects."));
+            return;
+        }
+
+        var rootCandidates = new List<XElement>();
+        if (!string.IsNullOrEmpty(explicitRoot))
+        {
+            rootCandidates.AddRange(topLevel.Where(e => (string?)e.Attribute("id") == explicitRoot));
+            if (rootCandidates.Count != 1)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(RootError, location, $"Explicit root '{explicitRoot}' was not found as exactly one top-level object in '{selected.Source}'."));
+                return;
+            }
+        }
+        else
+        {
+            foreach (var element in topLevel)
+                if (TryResolveObjectType(element, compilation, out var type) && IsAssignable(type, rootType))
+                    rootCandidates.Add(element);
+            if (rootCandidates.Count != 1)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(RootError, location, rootCandidates.Count == 0
+                    ? $"No top-level object in '{selected.Source}' has a type compatible with '{rootType.ToDisplayString()}'. Specify Root explicitly if appropriate."
+                    : $"'{selected.Source}' has {rootCandidates.Count} compatible top-level roots; specify Root explicitly."));
+                return;
+            }
+        }
+
+        var root = rootCandidates[0];
+        var rootId = (string?)root.Attribute("id");
+        if (rootId is null || rootId.Length == 0)
+        {
+            context.ReportDiagnostic(Diagnostic.Create(RootError, location, $"The selected root in '{selected.Source}' must have a native ID."));
+            return;
+        }
+        if (!TryResolveObjectType(root, compilation, out var nativeRoot) || !IsAssignable(nativeRoot, rootType))
+        {
+            context.ReportDiagnostic(Diagnostic.Create(RootError, location, $"Root '{rootId}' has type '{(string?)root.Attribute("class")}', which is not compatible with '{rootType.ToDisplayString()}'."));
+            return;
+        }
+
+        var members = new List<(string Id, string Name, ITypeSymbol Type)>();
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var member in view.GetMembers())
+            names[member.Name.TrimStart('@')] = member.Name;
+        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "ClearBlueprint", "GetObject", "Root", "ViewModel", "CreateWidget", "CreateWindow", "OnInitialized", "Dispose" })
+            names[reserved] = reserved;
+        var failed = false;
+        foreach (var element in selected.Root.DescendantsAndSelf().Where(e => e.Name.LocalName == "object"))
+        {
+            var id = (string?)element.Attribute("id");
+            if (id is null || id.Length == 0 || id.StartsWith("__giral_", StringComparison.Ordinal) || ReferenceEquals(element, root))
+                continue;
+            if (!TryResolveObjectType(element, compilation, out var objectType))
+            {
+                context.ReportDiagnostic(Diagnostic.Create(UnsupportedType, location, id, (string?)element.Attribute("class") ?? "(missing class)"));
+                failed = true;
+                continue;
+            }
+            var memberName = ToPascalCase(id);
+            if (names.TryGetValue(memberName, out var other))
+            {
+                context.ReportDiagnostic(Diagnostic.Create(NameCollision, location, other, id, memberName));
+                failed = true;
+            }
+            else
+            {
+                names.Add(memberName, id);
+                members.Add((id, memberName, objectType));
+            }
+        }
+        foreach (var element in selected.Root.DescendantsAndSelf())
+        {
+            if (element.Name.LocalName == "signal" || element.Name.LocalName == "closure")
+            {
+                context.ReportDiagnostic(Diagnostic.Create(UnsupportedCallback, location, view.Name, element.Name.LocalName, (string?)element.Parent?.Attribute("id") ?? "(unknown)"));
+                failed = true;
+            }
+        }
+        if (failed)
+            return;
+
+        Emit(context, view, selected.Resource, rootId, members);
+    }
+
+    private static List<UiMetadata> ParseMetadata(SourceProductionContext context, ImmutableArray<AdditionalText> files)
+    {
+        var result = new List<UiMetadata>();
+        foreach (var file in files)
+        {
+            if (!file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var text = file.GetText(context.CancellationToken);
+            if (text == null)
+                continue;
+            try
+            {
+                var document = XDocument.Parse(text.ToString(), LoadOptions.None);
+                var root = document.Root;
+                var source = (string?)root?.Attribute("giral-source");
+                var resource = (string?)root?.Attribute("giral-resource");
+                if (root?.Name.LocalName != "interface" || string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(resource))
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(InvalidMetadata, Location.None, file.Path, "expected interface metadata with giral-source and giral-resource attributes"));
+                    continue;
+                }
+                result.Add(new UiMetadata(Normalize(source!), resource!, root));
+            }
+            catch (Exception ex) when (ex is System.Xml.XmlException || ex is IOException)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(InvalidMetadata, Location.None, file.Path, ex.Message));
+            }
+        }
+        return result;
+    }
+
+    private static UiMetadata? SelectMetadata(List<UiMetadata> files, string? requestedPath, INamedTypeSymbol view, SourceProductionContext context, Location location, bool designTime)
+    {
+        List<UiMetadata> matches;
+        if (!string.IsNullOrWhiteSpace(requestedPath))
+        {
+            var wanted = Normalize(requestedPath!);
+            matches = files.Where(f => string.Equals(f.Source, wanted, StringComparison.Ordinal)).ToList();
+            if (matches.Count == 0)
+            {
+                if (!designTime)
+                    context.ReportDiagnostic(Diagnostic.Create(MissingUi, location, view.Name, requestedPath));
+                return null;
+            }
+        }
+        else
+        {
+            matches = ConventionalMatches(files, view.Name + ".blp");
+            if (matches.Count == 0 && view.Name.EndsWith("View", StringComparison.Ordinal))
+                matches = ConventionalMatches(files, view.Name.Substring(0, view.Name.Length - 4) + ".blp");
+            if (matches.Count > 1)
+            {
+                var sameSubpath = FindSubpathMatches(matches, view);
+                if (sameSubpath.Count == 1)
+                    matches = sameSubpath;
+            }
+            if (matches.Count == 0)
+            {
+                if (!designTime)
+                    context.ReportDiagnostic(Diagnostic.Create(MissingUi, location, view.Name, "(conventional name)"));
+                return null;
+            }
+        }
+        if (matches.Count != 1)
+        {
+            context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"View '{view.Name}' matches multiple compiled Blueprint files: {string.Join(", ", matches.Select(m => m.Source))}. Specify a path explicitly."));
+            return null;
+        }
+        return matches[0];
+    }
+
+    private static List<UiMetadata> ConventionalMatches(List<UiMetadata> files, string name)
+    {
+        var conventional = Normalize(name);
+        return files.Where(f => string.Equals(Path.GetFileName(f.Source), conventional, StringComparison.Ordinal)).ToList();
+    }
+
+
+    private static bool TryGetRootType(INamedTypeSymbol view, out ITypeSymbol root)
+    {
+        for (var type = view.BaseType; type != null; type = type.BaseType)
+        {
+            var definition = type.OriginalDefinition;
+            if (definition.ContainingNamespace.ToDisplayString() == "Giral" &&
+                (definition.Name == "View" || definition.Name == "Window") &&
+                definition.TypeParameters.Length is 1 or 2)
+            {
+                root = type.TypeArguments[0];
+                return true;
+            }
+        }
+        root = null!;
+        return false;
+    }
+
+    private static string Accessibility(INamedTypeSymbol type) => type.DeclaredAccessibility switch
+    {
+        Microsoft.CodeAnalysis.Accessibility.Public => "public ",
+        Microsoft.CodeAnalysis.Accessibility.Internal => "internal ",
+        _ => ""
+    };
+
+    private static string Normalize(string path)
+    {
+        var components = path.Replace('\\', '/').Split('/');
+        var normalized = new List<string>();
+        foreach (var component in components)
+        {
+            if (component.Length == 0 || component == ".")
+                continue;
+            if (component == "..")
+            {
+                if (normalized.Count > 0)
+                    normalized.RemoveAt(normalized.Count - 1);
+                continue;
+            }
+            normalized.Add(component);
+        }
+        return string.Join("/", normalized);
+    }
+
+    private static bool EndsWithPath(string path, string suffix) =>
+        path.Equals(suffix, StringComparison.Ordinal) ||
+        path.EndsWith("/" + suffix, StringComparison.Ordinal);
+
+    private static string ViewDirectory(INamedTypeSymbol view)
+    {
+        var path = view.Locations.FirstOrDefault(l => l.IsInSource)?.SourceTree?.FilePath ?? "";
+        return Normalize(Path.GetDirectoryName(path) ?? "");
+    }
+
+    private static List<UiMetadata> FindSubpathMatches(List<UiMetadata> metadata, INamedTypeSymbol view)
+    {
+        var sourceDirectory = ViewDirectory(view);
+        if (sourceDirectory.Length == 0)
+            return new List<UiMetadata>();
+        var parts = sourceDirectory.Split('/');
+        for (var length = Math.Min(3, parts.Length); length > 0; length--)
+        {
+            var suffix = string.Join("/", parts.Skip(parts.Length - length));
+            var matches = metadata.Where(f => EndsWithPath(Normalize(Path.GetDirectoryName(f.Source) ?? ""), suffix)).ToList();
+            if (matches.Count > 0)
+                return matches;
+        }
+        return new List<UiMetadata>();
+    }
+
+    private static bool IsPartial(INamedTypeSymbol type) => type.DeclaringSyntaxReferences.Length > 0 && type.DeclaringSyntaxReferences.All(r => r.GetSyntax() is ClassDeclarationSyntax c && c.Modifiers.Any(SyntaxKind.PartialKeyword));
+
+    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, ITypeSymbol Type)> members)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine("// <auto-generated />");
+        builder.AppendLine("#nullable enable");
+        if (!view.ContainingNamespace.IsGlobalNamespace)
+        {
+            builder.Append("namespace ").Append(view.ContainingNamespace.ToDisplayString()).AppendLine(";");
+        }
+        builder.Append(Accessibility(view)).Append("partial class ").Append(Escape(view.Name)).AppendLine();
+        builder.AppendLine("{");
+        builder.Append("    protected override global::Giral.ViewBlueprint Blueprint => new(typeof(").Append(view.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(").Assembly, ").Append(Literal(resource)).Append(", ").Append(Literal(rootId)).AppendLine(");");
+        builder.AppendLine("    protected override void BindBlueprint(global::Gtk.Builder builder)");
+        builder.AppendLine("    {");
+        foreach (var member in members)
+            builder.Append("        _giral_").Append(member.Name).Append(" = GetObject<").Append(member.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(">(builder, ").Append(Literal(member.Id)).AppendLine(");");
+        builder.AppendLine("    }");
+        builder.AppendLine("    protected override void ClearBlueprint()");
+        builder.AppendLine("    {");
+        foreach (var member in members)
+            builder.Append("        _giral_").Append(member.Name).AppendLine(" = null!;");
+        builder.AppendLine("    }");
+        foreach (var member in members)
+        {
+            var type = member.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            builder.Append("    private ").Append(type).Append(" _giral_").Append(member.Name).AppendLine(" = null!;");
+            builder.Append("    private ").Append(type).Append(' ').Append(Escape(member.Name)).Append(" => _giral_").Append(member.Name).AppendLine(";");
+        }
+        builder.AppendLine("}");
+        context.AddSource(HintName(view), SourceText.From(builder.ToString(), Encoding.UTF8));
+    }
+
+    private static string HintName(INamedTypeSymbol view) => view.ToDisplayString().Replace('.', '_').Replace('+', '_') + ".Giral.g.cs";
+    private static string Literal(string value) => Microsoft.CodeAnalysis.CSharp.SymbolDisplay.FormatLiteral(value, true);
+    private static string Escape(string name) => SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None || SyntaxFacts.GetContextualKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
+
+    private static bool TryResolveObjectType(XElement element, Compilation compilation, out ITypeSymbol symbol)
+    {
+        symbol = null!;
+        var nativeName = (string?)element.Attribute("class");
+        if (nativeName is null || nativeName.Length == 0)
+            return false;
+        foreach (var nativeNamespace in NativeNamespaces)
+        {
+            if (!nativeName.StartsWith(nativeNamespace, StringComparison.Ordinal) || nativeName.Length <= nativeNamespace.Length)
+                continue;
+            var nameOffset = nativeNamespace.Length;
+            if (nativeName[nameOffset] == '.')
+                nameOffset++;
+            var managedName = nativeNamespace + "." + nativeName.Substring(nameOffset);
+            var candidate = compilation.GetTypeByMetadataName(managedName);
+            if (candidate is not null && DerivesFromGObject(candidate, compilation))
+            {
+                symbol = candidate;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool DerivesFromGObject(ITypeSymbol type, Compilation compilation)
+    {
+        var gobject = compilation.GetTypeByMetadataName("GObject.Object");
+        if (gobject == null)
+            return false;
+        for (var current = type; current != null; current = current.BaseType)
+            if (SymbolEqualityComparer.Default.Equals(current, gobject))
+                return true;
+        return false;
+    }
+
+    private static bool IsAssignable(ITypeSymbol actual, ITypeSymbol expected)
+    {
+        for (var current = actual; current != null; current = current.BaseType)
+            if (SymbolEqualityComparer.Default.Equals(current, expected))
+                return true;
+        return expected.TypeKind == TypeKind.Interface && actual.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, expected));
+    }
+
+    private static string ToPascalCase(string value)
+    {
+        var result = new StringBuilder(value.Length);
+        var upper = true;
+        foreach (var c in value)
+        {
+            if (!char.IsLetterOrDigit(c))
+            {
+                upper = true;
+                continue;
+            }
+            result.Append(upper ? char.ToUpperInvariant(c) : c);
+            upper = false;
+        }
+        if (result.Length == 0 || char.IsDigit(result[0]))
+            result.Insert(0, '_');
+        return result.ToString();
+    }
+
+    private static DiagnosticDescriptor Rule(string id, string title, string message) => new(id, title, message, "Giral", DiagnosticSeverity.Error, true);
+    private sealed class UiMetadata
+    {
+        public UiMetadata(string source, string resource, XElement root) { Source = source; Resource = resource; Root = root; }
+        public string Source { get; }
+        public string Resource { get; }
+        public XElement Root { get; }
+    }
+}

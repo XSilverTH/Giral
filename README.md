@@ -26,11 +26,31 @@ return AdwaitaApplication.CreateBuilder("org.example.MyApp", args)
 
 Launches with no arguments activate the existing window or create the first one. Use `UseCommandLine` to route nonempty argument lists in the primary process.
 
-## Verify hosting
+## Blueprint views
+
+In this source tree, set `<GiralBlueprint>true</GiralBlueprint>` in a project that owns Blueprint files. Builds require the official `blueprint-compiler`, the native typelibs imported by the markup, and `glib-compile-resources`.
+
+For a `MainWindow.blp` with an `Adw.ApplicationWindow` and a named `status_label`:
+
+```csharp
+[View]
+public partial class MainWindow : Window<Adw.ApplicationWindow>
+{
+    protected override void OnInitialized()
+    {
+        StatusLabel.SetLabel("Ready");
+    }
+}
+```
+
+Use `[View("Ui/File.blp", Root = "id")]` to select an explicit file and root. `OnInitialized` runs after the generated typed members have been assigned. The controller may take ordinary constructor dependencies and does not act as a native GType subclass.
+
+## Verification
 
 The smoke script uses a private D-Bus session and a disposable GTK Broadway display. It requires `dbus-run-session`, `gtk4-broadwayd` and `timeout`.
 
 ```sh
+bash tests/blueprint-smoke.sh
 bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Debug/net10.0/Giral.Gallery \
   samples/Giral.Hello/bin/Debug/net10.0/Giral.Hello
 dotnet publish samples/Giral.Gallery -c Release -r linux-x64 -p:PublishAot=true

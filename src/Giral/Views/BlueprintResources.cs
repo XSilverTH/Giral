@@ -1,0 +1,66 @@
+using System.Reflection;
+
+namespace Giral;
+
+internal static class BlueprintResources
+{
+    private sealed class Entry(Gio.Resource resource)
+    {
+        public Gio.Resource Resource { get; } = resource;
+        public int References { get; set; } = 1;
+    }
+
+    private static readonly object Gate = new();
+    private static readonly Dictionary<Assembly, Entry> Entries = new();
+
+    public static void Retain(Assembly assembly)
+    {
+        lock (Gate)
+        {
+            if (Entries.TryGetValue(assembly, out var existing))
+            {
+                checked { existing.References++; }
+                return;
+            }
+
+            using var stream = assembly.GetManifestResourceStream("Giral.gresource")
+                ?? throw new InvalidOperationException($"Assembly '{assembly.GetName().Name}' does not contain Giral.gresource.");
+            using var memory = new MemoryStream();
+            stream.CopyTo(memory);
+            using var bytes = GLib.Bytes.New(memory.ToArray());
+            var resource = Gio.Resource.NewFromData(bytes);
+            try
+            {
+                resource.Register();
+                Entries.Add(assembly, new Entry(resource));
+            }
+            catch
+            {
+                resource.Dispose();
+                throw;
+            }
+        }
+    }
+
+    public static void Release(Assembly assembly)
+    {
+        lock (Gate)
+        {
+            if (!Entries.TryGetValue(assembly, out var entry))
+                return;
+
+            if (--entry.References != 0)
+                return;
+
+            Entries.Remove(assembly);
+            try
+            {
+                entry.Resource.Unregister();
+            }
+            finally
+            {
+                entry.Resource.Dispose();
+            }
+        }
+    }
+}

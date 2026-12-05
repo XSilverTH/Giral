@@ -29,15 +29,8 @@ var builder = Giral.GtkApplication.CreateBuilder("org.giral.Hello", args)
 
 return builder.Build().Run();
 
-sealed class HelloWindow : IWindowSource
+[View]
+sealed partial class HelloWindow : Window<Gtk.Window>
 {
     public const string WindowTitle = "Giral.Hello";
-
-    public Gtk.Window CreateWindow()
-    {
-        var window = Gtk.Window.New();
-        window.Title = WindowTitle;
-        window.SetChild(Gtk.Label.New("Hello from Giral GTK!"));
-        return window;
-    }
 }

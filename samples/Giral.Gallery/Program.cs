@@ -27,18 +27,13 @@ static int RouteCommand(RunningApplication app, string[] arguments)
     }
 }
 
-internal sealed class MainWindow(GalleryScope scope) : IWindowSource
+[View]
+internal sealed partial class MainWindow(GalleryScope scope) : Window<Adw.ApplicationWindow>
 {
-    private readonly GalleryScope scope = scope;
-
-    public Gtk.Window CreateWindow()
+    protected override void OnInitialized()
     {
         _ = scope;
-        var window = Adw.Window.New();
-        window.Title = "Giral Gallery";
-        window.SetDefaultSize(640, 480);
-        window.SetContent(Gtk.Label.New("Giral Gallery"));
+        GalleryStatus.SetLabel("Giral Gallery · Blueprint view ready");
         Console.WriteLine("window: opened");
-        return window;
     }
 }

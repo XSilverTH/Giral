@@ -1,0 +1,72 @@
+<Project>
+  <PropertyGroup>
+    <GiralBlueprintCompiler Condition="'$(GiralBlueprintCompiler)' == ''">blueprint-compiler</GiralBlueprintCompiler>
+    <GiralResourceCompiler Condition="'$(GiralResourceCompiler)' == ''">glib-compile-resources</GiralResourceCompiler>
+    <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == '' and Exists('$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj')">$(MSBuildThisFileDirectory)../src/Giral.Build/bin/$(Configuration)/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
+    <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == ''">$(MSBuildThisFileDirectory)../tools/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
+    <DisableFastUpToDateCheck Condition="'$(GiralBlueprint)' == 'true'">true</DisableFastUpToDateCheck>
+  </PropertyGroup>
+  
+  <PropertyGroup Condition="'$(GiralBlueprint)' == 'true' and '$(DesignTimeBuild)' == 'true' and '$(TargetFramework)' != '' and '$(GeneratedMSBuildEditorConfigFile)' == '$(IntermediateOutputPath)$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig'">
+    <GeneratedMSBuildEditorConfigFile>$(IntermediateOutputPath)giral/design-time/$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig</GeneratedMSBuildEditorConfigFile>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != ''">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun"
+                      Condition="Exists('$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj')" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/Giral.Generator/Giral.Generator.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun"
+                      Condition="Exists('$(MSBuildThisFileDirectory)../src/Giral.Generator/Giral.Generator.csproj')" />
+    <GiralBlueprintFile Include="**/*.blp"
+                        Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
+                        Condition="'@(GiralBlueprintFile)' == ''" />
+    <GiralAsset Include="Assets/**/*"
+                Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
+                Condition="'@(GiralAsset)' == ''" />
+    <CompilerVisibleProperty Include="DesignTimeBuild" />
+  </ItemGroup>
+
+  <UsingTask TaskName="Giral.Build.PrepareBlueprint" AssemblyFile="$(GiralBuildTaskAssembly)" />
+
+  <Target Name="GiralPrepareBlueprint"
+          BeforeTargets="SplitResourcesByCulture;GenerateMSBuildEditorConfigFileCore;_GenerateCompileDependencyCache;CoreCompile"
+          DependsOnTargets="ResolveProjectReferences"
+          Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <GiralResourcePrefix Condition="'$(GiralResourcePrefix)' == ''">/giral/$(AssemblyName)</GiralResourcePrefix>
+    </PropertyGroup>
+    <PrepareBlueprint ProjectDirectory="$(MSBuildProjectDirectory)"
+                      OutputDirectory="$(IntermediateOutputPath)giral"
+                      Prefix="$(GiralResourcePrefix)"
+                      BlueprintCompiler="$(GiralBlueprintCompiler)"
+                      ResourceCompiler="$(GiralResourceCompiler)"
+                      Blueprints="@(GiralBlueprintFile)"
+                      Assets="@(GiralAsset)">
+      <Output TaskParameter="MetadataFiles" ItemName="AdditionalFiles" />
+      <Output TaskParameter="CompileFiles" ItemName="Compile" />
+      <Output TaskParameter="Resource" ItemName="_GiralResource" />
+      <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
+    </PrepareBlueprint>
+    <ItemGroup>
+      <EmbeddedResource Include="@(_GiralResource)"
+                        LogicalName="Giral.gresource"
+                        ManifestResourceName="Giral.gresource"
+                        WithCulture="false" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="GiralBlueprintDesignTime"
+          BeforeTargets="GenerateMSBuildEditorConfigFileShouldRun;CoreCompile"
+          Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' == 'true'">
+    <ItemGroup>
+      <_GiralCachedMetadata Include="@(GiralBlueprintFile->'$(IntermediateOutputPath)giral/metadata/%(Link).giral.xml')" Condition="'%(GiralBlueprintFile.Link)' != ''" />
+      <_GiralCachedMetadata Include="@(GiralBlueprintFile->'$(IntermediateOutputPath)giral/metadata/%(Identity).giral.xml')" Condition="'%(GiralBlueprintFile.Link)' == ''" />
+      <AdditionalFiles Include="@(_GiralCachedMetadata)" Condition="Exists('%(_GiralCachedMetadata.Identity)')" />
+      <Compile Include="$(IntermediateOutputPath)giral/BlueprintInventory.g.cs" Condition="Exists('$(IntermediateOutputPath)giral/BlueprintInventory.g.cs')" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -1,0 +1,15 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.ApplicationWindow {
+  title: "Giral Gallery";
+  default-width: 640;
+  default-height: 480;
+  content: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {}
+    content: Gtk.Label gallery_status {
+      label: "Giral Gallery";
+    };
+  };
+}

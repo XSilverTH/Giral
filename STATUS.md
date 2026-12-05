@@ -5,19 +5,22 @@ A feature is complete only when its public API runs in a consumer and its releva
 ## Ownership and build decisions
 
 - Gio owns the process and main loop. The managed host owns its hold, its DI scopes, its dispatcher and the logical window lifetime. Request managed shutdown instead of calling native `Quit()`; the native call bypasses holds. GLib 2.80 introduced `ApplicationCommandLine.Done()`, needed by the confirmed Gir.Core 0.8.1 forwarding path.
-- Keep Libadwaita in a separate integration assembly. Native GTK widgets are the UI surface. A DI-created managed view is a controller, not a GType subclass.
+- Keep Libadwaita in a separate integration assembly. Native GTK widgets are the UI surface. A DI-created managed view is a controller, not a GType subclass; a hosted window already owns GTK close/destroy, and DI disposes the controller.
 - The UI thread owns GTK and iterates the global-default GLib context. An idle source provides managed dispatch; `g_main_context_invoke()` can otherwise invoke synchronously. Admission for new work is distinct from continuations during teardown.
 - Gir.Core shares wrapper identities. Remove/destroy through the GTK owner, not by disposing every wrapper. Its signal cache can retain disconnected delegates; generated relays need independently clearable targets. Binding and activation are replaceable lifetimes, not aliases for mapping, visibility, or parenting.
 - Use the official Blueprint compiler and one final C# compilation per project. MSBuild owns native processes and artifacts; Roslyn generators are peers. Early semantic reading of declarations and references must not depend on the final assembly or another generator's same-compilation output. Treat the declaration-to-typelib path as an early verification risk. Tooling typelibs are not native runtime libraries.
 - Use an explicitly identified assembly for resources, including templates. Gir.Core 0.8.1's stock template loader using `Assembly.GetCallingAssembly()` was reported to fail under NativeAOT. Keep Gir.Core private and ABI-sensitive hooks behind a single compatibility boundary.
 - Use native list virtualization. Start with `Gio.ListStore` and `Gtk.SignalListItemFactory`; native rows represent occurrences, not just CLR references. Consider a custom `GListModel` only when measurements justify its extra ownership and ABI surface.
 - Prior projects and all seven experiments are read-only evidence, not code dependencies. SilverScreen demonstrates demand for framework-owned view wiring, navigation and presentation, not the application architecture to reproduce.
+- The Blueprint build and view generator consume separate XML outputs: GtkBuilder loads the compiled markup from an assembly GResource; Roslyn reads the equivalent XML plus source/resource identity. IDs assigned to anonymous top-level objects are internal. Views remain DI-owned controllers, separate from future native subclass and composite template support.
 
 ## Delivery checklist
 
 Each line names a deliverable surface; unmarked work is not claimed. The gallery is the consumer throughout. Add targeted build, diagnostics, native ownership and NativeAOT checks with the relevant increment.
 
 `tests/hosting-smoke.sh` exercises real GTK/Adwaita windows, local and remote command status, repeat activation, independent window scopes, async disposal, UI-thread dispatch from a worker, queued cancellation, and awaited exceptions. The Gallery is run both managed and Linux x64 NativeAOT. Desktop portal file access is not part of this test.
+
+`tests/blueprint-smoke.sh` verifies the compiler and generator diagnostics, builds in a path containing spaces, stable incremental outputs, added/renamed/removed inputs, cached design-time metadata, and source asset preservation through clean. Both sample apps load their own compiled Blueprint GResources. The Gallery smoke also checks the typed label updated in `OnInitialized`.
 
 - [x] Repository and Gallery: centrally versioned .NET 10 solution, GTK and optional Adwaita builder startup, Adw gallery and separate GTK-only example.
 - [ ] Application lifecycle: metadata/ID, initialization, resources, GTypes, CSS/icons, single instance, forwarded commands and statuses, repeated activation, multiple independently scoped windows, async startup/shutdown, exception reporting, native escape hatch.

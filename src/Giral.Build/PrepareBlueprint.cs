@@ -1,0 +1,224 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Xml.Linq;
+using Microsoft.Build.Framework;
+using Microsoft.Build.Utilities;
+
+namespace Giral.Build;
+
+public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
+{
+    [Required] public string ProjectDirectory { get; set; } = "";
+    [Required] public string OutputDirectory { get; set; } = "";
+    [Required] public string Prefix { get; set; } = "";
+    [Required] public string BlueprintCompiler { get; set; } = "";
+    [Required] public string ResourceCompiler { get; set; } = "";
+    public ITaskItem[] Blueprints { get; set; } = [];
+    public ITaskItem[] Assets { get; set; } = [];
+    [Output] public ITaskItem[] MetadataFiles { get; private set; } = [];
+    [Output] public ITaskItem[] CompileFiles { get; private set; } = [];
+    [Output] public ITaskItem[] Resource { get; private set; } = [];
+    [Output] public ITaskItem[] WrittenFiles { get; private set; } = [];
+
+    public override bool Execute()
+    {
+        try
+        {
+            var project = Path.GetFullPath(ProjectDirectory);
+            var output = Path.GetFullPath(OutputDirectory, project);
+            var compiledDirectory = Path.Combine(output, "compiled");
+            var metadataDirectory = Path.Combine(output, "metadata");
+            Directory.CreateDirectory(compiledDirectory);
+            Directory.CreateDirectory(metadataDirectory);
+            var blueprintCompilerFingerprint = FileFingerprint(BlueprintCompiler);
+            var records = new List<BlueprintRecord>(Blueprints.Length);
+            foreach (var item in Blueprints)
+            {
+                var logical = LogicalPath(item, project);
+                if (!logical.EndsWith(".blp", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"Blueprint input '{logical}' must have a .blp extension.");
+                var source = ResolveItem(item, project);
+                if (!File.Exists(source)) throw new FileNotFoundException($"Blueprint input '{logical}' was not found.", source);
+                var compilerXmlPath = Path.Combine(compiledDirectory, logical + ".ui");
+                var runtimeXmlPath = Path.Combine(compiledDirectory, logical[..^Path.GetExtension(logical).Length] + ".ui");
+                var metadataPath = Path.Combine(metadataDirectory, logical + ".giral.xml");
+                Directory.CreateDirectory(Path.GetDirectoryName(compilerXmlPath)!);
+                Directory.CreateDirectory(Path.GetDirectoryName(runtimeXmlPath)!);
+                Directory.CreateDirectory(Path.GetDirectoryName(metadataPath)!);
+                var sourceBytes = File.ReadAllBytes(source);
+                var fingerprint = Hash(sourceBytes) + "\n" + blueprintCompilerFingerprint + "\ncompile\n" + logical + "\n" + source;
+                var stamp = compilerXmlPath + ".hash";
+                if (!File.Exists(compilerXmlPath) || !File.Exists(stamp) || File.ReadAllText(stamp) != fingerprint)
+                {
+                    Run(BlueprintCompiler, ["compile", "--output", compilerXmlPath, source], project, $"Blueprint compiler failed for '{logical}'.");
+                    if (!File.Exists(compilerXmlPath)) throw new InvalidOperationException($"Blueprint compiler did not produce '{compilerXmlPath}'.");
+                    StableWrite(stamp, Encoding.UTF8.GetBytes(fingerprint));
+                }
+                var document = XDocument.Load(compilerXmlPath, LoadOptions.PreserveWhitespace);
+                if (document.Root?.Name != "interface") throw new InvalidOperationException($"Blueprint compiler output for '{logical}' has no interface root.");
+                AssignSyntheticIds(document.Root);
+                StableWrite(runtimeXmlPath, Serialize(document));
+                document.Root.SetAttributeValue("giral-source", logical.Replace('\\', '/'));
+                document.Root.SetAttributeValue("giral-resource", ResourcePath(Prefix, logical));
+                StableWrite(metadataPath, Serialize(document));
+                records.Add(new BlueprintRecord(logical, source, compilerXmlPath, runtimeXmlPath, metadataPath));
+            }
+
+            var assetRecords = Assets.Select(item => (Logical: LogicalPath(item, project), Source: ResolveItem(item, project))).ToList();
+            var aliases = records.Select(r => r.Logical[..^Path.GetExtension(r.Logical).Length] + ".ui")
+                .Concat(assetRecords.Select(a => a.Logical)).ToList();
+            EnsureUnique(aliases);
+            foreach (var asset in assetRecords)
+                if (!File.Exists(asset.Source)) throw new FileNotFoundException($"Asset '{asset.Logical}' was not found.", asset.Source);
+
+            var manifest = Path.Combine(output, "resources.xml");
+            var resource = Path.Combine(output, "Giral.gresource");
+            var manifestText = BuildManifest(Prefix, records, assetRecords);
+            StableWrite(manifest, Encoding.UTF8.GetBytes(manifestText));
+            var resourceInputs = string.Join("\n", records.Select(r => r.Logical + ":" + Hash(File.ReadAllBytes(r.RuntimeXmlPath))))
+                + "\n" + string.Join("\n", assetRecords.Select(a => a.Logical + ":" + Hash(File.ReadAllBytes(a.Source))));
+            var resourceFingerprint = Hash(Encoding.UTF8.GetBytes(manifestText + "\n" + FileFingerprint(ResourceCompiler) + "\n" + resourceInputs));
+            var resourceStamp = resource + ".hash";
+            if (!File.Exists(resource) || !File.Exists(resourceStamp) || File.ReadAllText(resourceStamp) != resourceFingerprint)
+            {
+                Run(ResourceCompiler, ["--target", resource, manifest], project, "GLib resource compiler failed.");
+                if (!File.Exists(resource)) throw new InvalidOperationException($"Resource compiler did not produce '{resource}'.");
+                StableWrite(resourceStamp, Encoding.UTF8.GetBytes(resourceFingerprint));
+            }
+
+            var inventory = Path.Combine(output, "BlueprintInventory.g.cs");
+            StableWrite(inventory, Encoding.UTF8.GetBytes(Inventory(records, Prefix)));
+            var expected = new HashSet<string>(records.SelectMany(r => new[] { r.MetadataPath, r.CompilerXmlPath, r.CompilerXmlPath + ".hash", r.RuntimeXmlPath })
+                .Concat([manifest, resource, resourceStamp, inventory]), PathComparer);
+            foreach (var path in Directory.EnumerateFiles(metadataDirectory, "*", SearchOption.AllDirectories).ToArray())
+                if (!expected.Contains(path)) File.Delete(path);
+            foreach (var path in Directory.EnumerateFiles(compiledDirectory, "*", SearchOption.AllDirectories).ToArray())
+                if (!expected.Contains(path)) File.Delete(path);
+            MetadataFiles = records.Select(r => new TaskItem(r.MetadataPath)).ToArray();
+            CompileFiles = [new TaskItem(inventory)];
+            Resource = [new TaskItem(resource)];
+            WrittenFiles = expected.Select(p => new TaskItem(p)).ToArray();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.LogError($"GIRAL001: {ex.Message}");
+            return false;
+        }
+    }
+
+    private sealed record BlueprintRecord(string Logical, string Source, string CompilerXmlPath, string RuntimeXmlPath, string MetadataPath);
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private static string LogicalPath(ITaskItem item, string project)
+    {
+        var raw = item.GetMetadata("Link");
+        if (string.IsNullOrWhiteSpace(raw)) raw = item.ItemSpec;
+        raw = raw.Replace('\\', '/');
+        if (Path.IsPathRooted(raw))
+        {
+            var absolute = Path.GetFullPath(raw);
+            var rel = Path.GetRelativePath(project, absolute);
+            raw = rel.Replace('\\', '/');
+        }
+        var segments = raw.Split('/');
+        if (segments.Any(s => s == "..") || raw == ".." || raw.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(raw))
+            throw new InvalidOperationException($"Input path '{raw}' escapes the project directory.");
+        var normalized = string.Join('/', segments.Where(s => s.Length > 0 && s != "."));
+        if (normalized.Length == 0) throw new InvalidOperationException("An input has an empty logical path.");
+        return normalized;
+    }
+
+    private static string ResolveItem(ITaskItem item, string project)
+    {
+        var path = item.ItemSpec;
+        if (!Path.IsPathRooted(path)) path = Path.Combine(project, path);
+        return Path.GetFullPath(path);
+    }
+
+    private static void EnsureUnique(IEnumerable<string> paths)
+    {
+        var seen = new HashSet<string>(PathComparer);
+        foreach (var path in paths)
+            if (!seen.Add(path)) throw new InvalidOperationException($"Duplicate logical input path '{path}'.");
+    }
+
+    private static string ResourcePath(string prefix, string logical) => "/" + prefix.Trim('/') + "/" + logical[..^Path.GetExtension(logical).Length] + ".ui";
+
+    private static void AssignSyntheticIds(XElement iface)
+    {
+        var used = new HashSet<string>(iface.DescendantsAndSelf().Attributes("id").Select(a => a.Value), StringComparer.Ordinal);
+        var index = 0;
+        foreach (var element in iface.Elements("object").Where(e => e.Attribute("id") is null))
+        {
+            string id;
+            do id = "__giral_" + index++; while (!used.Add(id));
+            element.SetAttributeValue("id", id);
+        }
+    }
+
+    private static string BuildManifest(string prefix, IReadOnlyCollection<BlueprintRecord> blueprints, IReadOnlyCollection<(string Logical, string Source)> assets)
+    {
+        var root = new XElement("gresources", new XElement("gresource", new XAttribute("prefix", "/" + prefix.Trim('/'))));
+        var group = root.Element("gresource")!;
+        foreach (var b in blueprints.OrderBy(b => b.Logical, StringComparer.Ordinal))
+            group.Add(new XElement("file", new XAttribute("alias", b.Logical[..^Path.GetExtension(b.Logical).Length] + ".ui"), b.RuntimeXmlPath));
+        foreach (var a in assets.OrderBy(a => a.Logical, StringComparer.Ordinal))
+            group.Add(new XElement("file", new XAttribute("alias", a.Logical), a.Source));
+        return new XDocument(new XDeclaration("1.0", "UTF-8", null), root).ToString(SaveOptions.DisableFormatting) + "\n";
+    }
+
+    private static string Inventory(IEnumerable<BlueprintRecord> records, string prefix)
+    {
+        var sb = new StringBuilder("// <auto-generated/>\nnamespace Giral.Generated;\n\ninternal static class BlueprintInventory\n{\n    internal static readonly (string Source, string Resource)[] Items =\n    [\n");
+        foreach (var r in records.OrderBy(r => r.Logical, StringComparer.Ordinal))
+            sb.Append("        (\"").Append(Escape(r.Logical)).Append("\", \"").Append(Escape(ResourcePath(prefix, r.Logical))).AppendLine("\"),");
+        return sb.Append("    ];\n}\n").ToString();
+    }
+
+    private static string Escape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    private static byte[] Serialize(XDocument document) => Encoding.UTF8.GetBytes(document.ToString(SaveOptions.DisableFormatting) + "\n");
+
+    private static string FileFingerprint(string tool)
+    {
+        var candidate = Path.IsPathRooted(tool) ? tool : FindOnPath(tool);
+        return candidate is not null && File.Exists(candidate) ? Hash(File.ReadAllBytes(candidate)) : tool;
+    }
+
+    private static string? FindOnPath(string tool)
+    {
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            var path = Path.Combine(dir, tool);
+            if (File.Exists(path)) return path;
+        }
+        return null;
+    }
+
+    private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
+
+    private static void StableWrite(string path, byte[] bytes)
+    {
+        if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes)) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + ".tmp";
+        File.WriteAllBytes(temp, bytes);
+        File.Move(temp, path, true);
+    }
+
+    private void Run(string executable, IReadOnlyList<string> arguments, string workingDirectory, string failure)
+    {
+        var start = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start '{executable}'.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        process.WaitForExit();
+        var outText = stdout.GetAwaiter().GetResult();
+        var errText = stderr.GetAwaiter().GetResult();
+        if (!string.IsNullOrWhiteSpace(outText)) Log.LogMessage(MessageImportance.High, outText.TrimEnd());
+        if (!string.IsNullOrWhiteSpace(errText)) Log.LogMessage(MessageImportance.High, errText.TrimEnd());
+        if (process.ExitCode != 0) throw new InvalidOperationException($"{failure} Exit code {process.ExitCode}. {errText.Trim()}");
+    }
+}

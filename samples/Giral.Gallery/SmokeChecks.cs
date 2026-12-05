@@ -5,9 +5,12 @@ internal static class SmokeChecks
     internal static void Start(RunningApplication app, Gtk.Window window, IUiDispatcher dispatcher)
     {
         dispatcher.VerifyAccess();
-        if (window.Title != "Giral Gallery")
+        if (window is not Adw.ApplicationWindow adwaitaWindow || window.Title != "Giral Gallery" ||
+            adwaitaWindow.GetContent() is not Adw.ToolbarView toolbar ||
+            toolbar.GetContent() is not Gtk.Label label ||
+            label.GetLabel() != "Giral Gallery · Blueprint view ready")
         {
-            Fail(app, new InvalidOperationException($"Unexpected gallery window title: {window.Title}"));
+            Fail(app, new InvalidOperationException("The Gallery Blueprint did not initialize its native widgets."));
             return;
         }
 
