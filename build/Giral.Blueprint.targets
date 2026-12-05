@@ -5,8 +5,12 @@
     <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == '' and Exists('$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj')">$(MSBuildThisFileDirectory)../src/Giral.Build/bin/$(Configuration)/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
     <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == ''">$(MSBuildThisFileDirectory)../tools/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
     <DisableFastUpToDateCheck Condition="'$(GiralBlueprint)' == 'true'">true</DisableFastUpToDateCheck>
+    <GiralNativeModelsOutputDirectory Condition="'$(GiralNativeModelsOutputDirectory)' == ''">$(IntermediateOutputPath)giral-native</GiralNativeModelsOutputDirectory>
+    <GiralNativeModelsEnabled Condition="'$(GiralNativeModels)' == 'true' and '$(GiralBlueprint)' == 'true'">true</GiralNativeModelsEnabled>
+    <GiralGirCompiler Condition="'$(GiralGirCompiler)' == ''">g-ir-compiler</GiralGirCompiler>
+    <AllowUnsafeBlocks Condition="'$(GiralNativeModelsEnabled)' == 'true'">true</AllowUnsafeBlocks>
   </PropertyGroup>
-  
+
   <PropertyGroup Condition="'$(GiralBlueprint)' == 'true' and '$(DesignTimeBuild)' == 'true' and '$(TargetFramework)' != '' and '$(GeneratedMSBuildEditorConfigFile)' == '$(IntermediateOutputPath)$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig'">
     <GeneratedMSBuildEditorConfigFile>$(IntermediateOutputPath)giral/design-time/$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig</GeneratedMSBuildEditorConfigFile>
   </PropertyGroup>
@@ -30,7 +34,33 @@
     <CompilerVisibleProperty Include="DesignTimeBuild" />
   </ItemGroup>
 
+  <UsingTask TaskName="Giral.Build.PrepareNativeModels" AssemblyFile="$(GiralBuildTaskAssembly)" />
   <UsingTask TaskName="Giral.Build.PrepareBlueprint" AssemblyFile="$(GiralBuildTaskAssembly)" />
+
+  <Target Name="GiralPrepareNativeModels"
+          BeforeTargets="GiralPrepareBlueprint;CoreCompile"
+          DependsOnTargets="ResolveReferences"
+          Condition="'$(GiralNativeModelsEnabled)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' != 'true'">
+    <PrepareNativeModels ProjectDirectory="$(MSBuildProjectDirectory)"
+                         OutputDirectory="$(GiralNativeModelsOutputDirectory)"
+                         GirCompiler="$(GiralGirCompiler)"
+                         DefineConstants="$(DefineConstants)"
+                         Sources="@(Compile)"
+                         References="@(ReferencePath)">
+      <Output TaskParameter="CompileFiles" ItemName="Compile" />
+      <Output TaskParameter="TypeMapFiles" ItemName="_GiralNativeTypeMap" />
+      <Output TaskParameter="TypelibFiles" ItemName="_GiralNativeTypelib" />
+      <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
+    </PrepareNativeModels>
+  </Target>
+
+  <Target Name="GiralNativeModelsDesignTime"
+          BeforeTargets="GenerateMSBuildEditorConfigFileShouldRun;CoreCompile"
+          Condition="'$(GiralNativeModelsEnabled)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' == 'true'">
+    <ItemGroup>
+      <Compile Include="$(GiralNativeModelsOutputDirectory)/NativeModels.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/NativeModels.g.cs')" />
+    </ItemGroup>
+  </Target>
 
   <Target Name="GiralPrepareBlueprint"
           BeforeTargets="SplitResourcesByCulture;GenerateMSBuildEditorConfigFileCore;_GenerateCompileDependencyCache;CoreCompile"
@@ -45,7 +75,9 @@
                       BlueprintCompiler="$(GiralBlueprintCompiler)"
                       ResourceCompiler="$(GiralResourceCompiler)"
                       Blueprints="@(GiralBlueprintFile)"
-                      Assets="@(GiralAsset)">
+                      Assets="@(GiralAsset)"
+                      TypeMapFiles="@(_GiralNativeTypeMap)"
+                      TypelibFiles="@(_GiralNativeTypelib)">
       <Output TaskParameter="MetadataFiles" ItemName="AdditionalFiles" />
       <Output TaskParameter="CompileFiles" ItemName="Compile" />
       <Output TaskParameter="Resource" ItemName="_GiralResource" />

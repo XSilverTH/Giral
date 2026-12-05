@@ -1,5 +1,8 @@
 using Gtk 4.0;
 using Adw 1;
+using GalleryModels 1.0;
+
+GalleryModels.Form model {}
 
 Adw.ApplicationWindow {
   title: "Giral Gallery";
@@ -21,6 +24,20 @@ Adw.ApplicationWindow {
         clicked => $OnIncrement();
         clicked => $OnIncrementAsync(gallery_status) not-swapped;
         clicked => $OnIncrementAfter(gallery_status) after;
+      }
+      Gtk.Entry query_entry {
+        placeholder-text: "Search";
+        text: bind model.query bidirectional;
+      }
+      Gtk.Label summary_label {
+        label: bind model.summary;
+      }
+      Gtk.Label presentation_label {
+        label: "";
+      }
+      Gtk.Button {
+        label: "Replace form";
+        clicked => $OnReplaceForm();
       }
       Gtk.Label gallery_status {
         label: "Giral Gallery";

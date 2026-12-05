@@ -45,6 +45,22 @@ public partial class MainWindow : Window<Adw.ApplicationWindow>
 
 Use `[View("Ui/File.blp", Root = "id")]` to select an explicit file and root. `OnInitialized` runs after the generated typed members have been assigned. The controller may take ordinary constructor dependencies and does not act as a native GType subclass.
 
+### Bind a form
+
+Enable `<GiralNativeModels>true</GiralNativeModels>` and install `g-ir-compiler`. Declare `[assembly: ProjectModel(typeof(FormModel), "ExampleModels", "Form")]` and use `Window<Adw.ApplicationWindow, FormModel>` with normal constructor injection. The model remains a CLR class; implement `INotifyPropertyChanged` (directly or through an MVVM library) to drive changes from managed code.
+
+```blp
+using Gtk 4.0;
+using ExampleModels 1.0;
+
+ExampleModels.Form model {}
+Entry {
+    text: bind model.query bidirectional;
+}
+```
+
+For typed conversions, validation or a combined value, use `Binding.Connect` with typed endpoints. Use the view's `BindingLifetime` in `OnViewModelBound` so `ReplaceViewModelAsync` detaches the old model before wiring the new one.
+
 ## Verification
 
 The smoke script uses a private D-Bus session and a disposable GTK Broadway display. It requires `dbus-run-session`, `gtk4-broadwayd` and `timeout`.

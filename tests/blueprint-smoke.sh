@@ -76,8 +76,16 @@ grep -Eq '<signal[^>]*handler="OnIncrement"' "$gallery_metadata" ||
   { echo 'Gallery metadata lost the clicked handler' >&2; exit 1; }
 grep -Eiq '<signal[^>]*handler="OnIncrementAfter"[^>]*after="(true|yes|1)"|<signal[^>]*after="(true|yes|1)"[^>]*handler="OnIncrementAfter"' "$gallery_metadata" ||
   { echo 'Gallery metadata lost the after-handler flag' >&2; exit 1; }
+if grep -Fq 'giral-managed=' "$gallery_ui"; then
+  echo 'Native type mapping leaked into GtkBuilder XML' >&2
+  exit 1
+fi
+grep -Fq 'giral-managed="Giral.Generated.GalleryModels.FormProjection"' "$gallery_metadata" ||
+  { echo 'Gallery model is missing its managed type mapping' >&2; exit 1; }
 
-
+native_outputs=samples/Giral.Gallery/obj/Debug/net10.0/giral-native
+[[ -n $(find "$native_outputs" -name 'GalleryModels-1.0.typelib' -print -quit) ]] ||
+  { echo 'Gallery tooling typelib is missing' >&2; exit 1; }
 
 # An unchanged second build must leave the Blueprint intermediate outputs untouched.
 intermediate_times() {
@@ -200,6 +208,36 @@ fi
 if grep -Eq 'error CS[0-9]+' "$work/invalid-view.log"; then
   echo 'invalid [View] path caused an unrelated C# compiler failure' >&2
   cat "$work/invalid-view.log" >&2
+  exit 1
+fi
+
+# A strict projection typelib must reject an unknown property before C# compilation.
+cat > samples/Giral.Gallery/InvalidNativeBinding.blp <<'EOF'
+using Gtk 4.0;
+using GalleryModels 1.0;
+
+GalleryModels.Form form {}
+Label { label: bind form.not-a-property; }
+EOF
+if dotnet build samples/Giral.Gallery/Giral.Gallery.csproj --no-restore >"$work/invalid-projection.log" 2>&1 ||
+   ! grep -F 'not-a-property' "$work/invalid-projection.log"; then
+  echo 'strict Blueprint projection metadata did not reject an unknown property' >&2
+  cat "$work/invalid-projection.log" >&2
+  exit 1
+fi
+rm samples/Giral.Gallery/InvalidNativeBinding.blp
+
+cat > samples/Giral.Gallery/UnsupportedNativeContract.cs <<'EOF'
+[assembly: Giral.ProjectModel(typeof(UnsupportedNativeContract), "GalleryModels", "Unsupported")]
+internal sealed class UnsupportedNativeContract
+{
+    public decimal Amount { get; set; }
+}
+EOF
+if dotnet build samples/Giral.Gallery/Giral.Gallery.csproj --no-restore >"$work/invalid-contract.log" 2>&1 ||
+   ! grep -Eiq 'error.*Amount' "$work/invalid-contract.log"; then
+  echo 'projection of an unsupported CLR property did not produce a useful diagnostic' >&2
+  cat "$work/invalid-contract.log" >&2
   exit 1
 fi
 

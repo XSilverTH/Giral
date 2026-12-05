@@ -27,6 +27,7 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
     protected LifetimeScope? ActivationLifetime { get; private set; }
 
     protected abstract ViewBlueprint Blueprint { get; }
+    protected bool IsInitialized => initialized;
 
     public TRoot Root
     {
@@ -39,10 +40,15 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
 
     protected abstract void BindBlueprint(Gtk.Builder builder);
 
+    protected virtual void RegisterBlueprintTypes() { }
+
+    protected virtual void BindViewModel() { }
+
+    protected virtual void OnViewModelBound() { }
+
     protected abstract void ClearBlueprint();
 
     protected virtual void OnInitialized() { }
-
     protected T GetObject<T>(Gtk.Builder builder, string id) where T : GObject.Object
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -51,13 +57,12 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
             ?? throw new InvalidOperationException($"Object '{id}' is missing or is not a {typeof(T).FullName}.");
     }
 
-    protected async ValueTask ReplaceBindingLifetimeAsync()
+    protected ValueTask ReplaceBindingLifetimeAsync()
     {
         EnsureUsable();
         var previous = BindingLifetime;
         BindingLifetime = Lifetime.CreateChild();
-        await previous.DisposeAsync();
-        EnsureUsable();
+        return previous.DisposeAsync();
     }
     public void Activate()
     {
@@ -90,6 +95,7 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
             BlueprintResources.Retain(blueprint.Assembly);
             resourcesRetained = true;
 
+            RegisterBlueprintTypes();
             builder = Gtk.Builder.New();
             builder.AddFromResource(blueprint.ResourcePath);
             builtRoot = builder.GetObject(blueprint.RootId) as Gtk.Widget
@@ -98,6 +104,8 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
                 ?? throw new InvalidOperationException($"Root object '{blueprint.RootId}' is not a {typeof(TRoot).FullName}.");
 
             BindBlueprint(builder);
+            BindViewModel();
+            OnViewModelBound();
             initialized = true;
             OnInitialized();
         }
@@ -216,9 +224,32 @@ public abstract class Window<TRoot> : View<TRoot>, IWindowSource where TRoot : G
 
 public abstract class View<TRoot, TViewModel> : View<TRoot> where TRoot : Gtk.Widget
 {
+    private uint modelRevision;
+
     protected View(TViewModel viewModel) => ViewModel = viewModel;
 
-    protected TViewModel ViewModel { get; }
+    protected TViewModel ViewModel { get; private set; }
+
+    protected async ValueTask ReplaceViewModelAsync(TViewModel next)
+    {
+        var revision = ++modelRevision;
+        var previous = ReplaceBindingLifetimeAsync();
+        try
+        {
+            if (revision != modelRevision || !Lifetime.IsActive)
+                return;
+            ViewModel = next;
+            if (IsInitialized)
+            {
+                BindViewModel();
+                OnViewModelBound();
+            }
+        }
+        finally
+        {
+            await previous;
+        }
+    }
 }
 
 public abstract class Window<TRoot, TViewModel> : View<TRoot, TViewModel>, IWindowSource where TRoot : Gtk.Window

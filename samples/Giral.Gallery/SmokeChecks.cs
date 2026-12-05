@@ -9,6 +9,8 @@ internal static class SmokeChecks
             adwaitaWindow.GetContent() is not Adw.ToolbarView toolbar ||
             toolbar.GetContent() is not Gtk.Box box ||
             box.GetFirstChild() is not Gtk.Button button ||
+            button.GetNextSibling() is not Gtk.Entry entry ||
+            entry.GetNextSibling() is not Gtk.Label summary ||
             box.GetLastChild() is not Gtk.Label label ||
             label.GetLabel() != "Giral Gallery · Blueprint view ready")
         {
@@ -16,13 +18,38 @@ internal static class SmokeChecks
             return;
         }
 
-        _ = RunGuardedAsync(app, window, dispatcher, button, label);
+        _ = RunGuardedAsync(app, window, dispatcher, button, entry, summary, label);
     }
 
-    private static async Task RunGuardedAsync(RunningApplication app, Gtk.Window window, IUiDispatcher dispatcher, Gtk.Button button, Gtk.Label label)
+    private static async Task RunGuardedAsync(
+        RunningApplication app,
+        Gtk.Window window,
+        IUiDispatcher dispatcher,
+        Gtk.Button button,
+        Gtk.Entry entry,
+        Gtk.Label summary,
+        Gtk.Label label)
     {
         try
         {
+            await BindingChecks.RunAsync(dispatcher);
+            entry.SetText("Smoke query");
+            if (summary.GetLabel() != "Query: Smoke query")
+                throw new InvalidOperationException("Gtk.Entry changes did not update the Gallery model summary.");
+            await dispatcher.InvokeAsync(dispatcher.VerifyAccess);
+            if (summary.GetNextSibling() is not Gtk.Label presentation ||
+                presentation.GetLabel() != "Formatted: Smoke query")
+                throw new InvalidOperationException("The managed binding did not observe the native edit.");
+            if (presentation.GetNextSibling() is not Gtk.Button replace)
+                throw new InvalidOperationException("The Gallery form has no replacement control.");
+            await ReplaceFormAsync(summary, replace);
+            if (entry.GetText() != "Replacement" || presentation.GetLabel() != "Formatted: Replacement")
+                throw new InvalidOperationException("Replacing the model did not refresh both bindings.");
+            entry.SetText("After replacement");
+            await dispatcher.InvokeAsync(dispatcher.VerifyAccess);
+            if (summary.GetLabel() != "Query: After replacement" || presentation.GetLabel() != "Formatted: After replacement")
+                throw new InvalidOperationException("The replaced model no longer receives native edits.");
+
             var deferred = false;
             var returned = false;
             dispatcher.Post(() =>
@@ -50,8 +77,6 @@ internal static class SmokeChecks
             {
                 var consumed = false;
                 var dispatch = dispatcher.InvokeAsync(() => consumed = true, cancellation.Token);
-                // InvokeAsync from the GTK thread must queue, not run inline. Cancel while
-                // the queued operation is still pending, before yielding to the loop.
                 if (dispatch.IsCompleted)
                     throw new InvalidOperationException("UI-thread dispatch was not queued.");
 
@@ -113,6 +138,27 @@ internal static class SmokeChecks
         catch (Exception ex)
         {
             Fail(app, ex);
+        }
+    }
+
+    private static async Task ReplaceFormAsync(Gtk.Label summary, Gtk.Button replace)
+    {
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> notify = (sender, _) =>
+        {
+            if (((Gtk.Label)sender).GetLabel() == "Query: Replacement")
+                ready.TrySetResult();
+        };
+        GObject.Object.NotifySignal.Connect(summary, notify, detail: "label");
+        try
+        {
+            if (!replace.Activate())
+                throw new InvalidOperationException("GTK refused to activate the form replacement control.");
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            GObject.Object.NotifySignal.Disconnect(summary, notify);
         }
     }
 

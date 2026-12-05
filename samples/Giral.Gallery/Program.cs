@@ -2,8 +2,11 @@ using Giral;
 using Giral.Adwaita;
 using Microsoft.Extensions.DependencyInjection;
 
+[assembly: Giral.ProjectModel(typeof(GalleryForm), "GalleryModels", "Form")]
+
 var builder = AdwaitaApplication.CreateBuilder("org.giral.Gallery", args);
 builder.Services.AddScoped<GalleryScope>();
+builder.Services.AddScoped<GalleryForm>();
 builder.UseMainWindow<MainWindow>().UseCommandLine(RouteCommand);
 return builder.Build().Run();
 
@@ -28,7 +31,7 @@ static int RouteCommand(RunningApplication app, string[] arguments)
 }
 
 [View]
-internal sealed partial class MainWindow(GalleryScope scope) : Window<Adw.ApplicationWindow>
+internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, IUiDispatcher dispatcher) : Window<Adw.ApplicationWindow, GalleryForm>(form)
 {
     private int incrementCount;
 
@@ -38,6 +41,23 @@ internal sealed partial class MainWindow(GalleryScope scope) : Window<Adw.Applic
         GalleryStatus.SetLabel("Giral Gallery · Blueprint view ready");
         Console.WriteLine("window: opened");
     }
+
+    protected override void OnViewModelBound()
+    {
+        Binding.Connect(
+            BindingLifetime,
+            dispatcher,
+            BindingEndpoint<string>.ForProperty(ViewModel, static model => model.Query, propertyName: nameof(GalleryForm.Query)),
+            new BindingEndpoint<string>(() => PresentationLabel.GetLabel() ?? "", value => PresentationLabel.SetLabel(value)),
+            new BindingOptions<string, string>
+            {
+                Mode = BindingMode.OneWay,
+                Convert = query => $"Formatted: {query}"
+            });
+    }
+
+    private ValueTask OnReplaceForm() =>
+        ReplaceViewModelAsync(new GalleryForm { Query = "Replacement" });
 
     private void OnIncrement()
     {

@@ -16,6 +16,8 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
     [Required] public string ResourceCompiler { get; set; } = "";
     public ITaskItem[] Blueprints { get; set; } = [];
     public ITaskItem[] Assets { get; set; } = [];
+    public ITaskItem[] TypeMapFiles { get; set; } = [];
+    public ITaskItem[] TypelibFiles { get; set; } = [];
     [Output] public ITaskItem[] MetadataFiles { get; private set; } = [];
     [Output] public ITaskItem[] CompileFiles { get; private set; } = [];
     [Output] public ITaskItem[] Resource { get; private set; } = [];
@@ -31,7 +33,12 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
             var metadataDirectory = Path.Combine(output, "metadata");
             Directory.CreateDirectory(compiledDirectory);
             Directory.CreateDirectory(metadataDirectory);
+            var typelibPaths = TypelibFiles.Select(item => ResolveItem(item, project)).ToArray();
+            var managedTypes = ReadTypeMap(TypeMapFiles, project);
+            var typelibFingerprint = string.Join("\n", typelibPaths.OrderBy(path => path, PathComparer).Select(path => path + ":" + (File.Exists(path) ? Hash(File.ReadAllBytes(path)) : "missing")));
             var blueprintCompilerFingerprint = FileFingerprint(BlueprintCompiler);
+            var typeMapFingerprint = string.Join("\n", managedTypes.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Key + "=" + pair.Value));
+            var typelibDirectories = typelibPaths.Select(path => Path.GetDirectoryName(path)!).Distinct(PathComparer).ToArray();
             var records = new List<BlueprintRecord>(Blueprints.Length);
             foreach (var item in Blueprints)
             {
@@ -47,17 +54,25 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
                 Directory.CreateDirectory(Path.GetDirectoryName(runtimeXmlPath)!);
                 Directory.CreateDirectory(Path.GetDirectoryName(metadataPath)!);
                 var sourceBytes = File.ReadAllBytes(source);
-                var fingerprint = Hash(sourceBytes) + "\n" + blueprintCompilerFingerprint + "\ncompile\n" + logical + "\n" + source;
+                var fingerprint = Hash(sourceBytes) + "\n" + blueprintCompilerFingerprint + "\n" + typelibFingerprint + "\n" + typeMapFingerprint + "\ncompile\n" + logical + "\n" + source;
                 var stamp = compilerXmlPath + ".hash";
                 if (!File.Exists(compilerXmlPath) || !File.Exists(stamp) || File.ReadAllText(stamp) != fingerprint)
                 {
-                    Run(BlueprintCompiler, ["compile", "--output", compilerXmlPath, source], project, $"Blueprint compiler failed for '{logical}'.");
+                    var arguments = new List<string> { "compile", "--output", compilerXmlPath };
+                    foreach (var directory in typelibDirectories)
+                    {
+                        arguments.Add("--typelib-path");
+                        arguments.Add(directory);
+                    }
+                    arguments.Add(source);
+                    Run(BlueprintCompiler, arguments, project, $"Blueprint compiler failed for '{logical}'.");
                     if (!File.Exists(compilerXmlPath)) throw new InvalidOperationException($"Blueprint compiler did not produce '{compilerXmlPath}'.");
                     StableWrite(stamp, Encoding.UTF8.GetBytes(fingerprint));
                 }
                 var document = XDocument.Load(compilerXmlPath, LoadOptions.PreserveWhitespace);
                 if (document.Root?.Name != "interface") throw new InvalidOperationException($"Blueprint compiler output for '{logical}' has no interface root.");
                 var root = document.Root;
+                ApplyManagedTypes(root, managedTypes);
                 var hasTemplate = root.Elements("template").Any();
                 if (!hasTemplate)
                     AssignSyntheticIds(root);
@@ -67,6 +82,8 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
                 StableWrite(metadataPath, Serialize(document));
                 root.SetAttributeValue("giral-source", null);
                 root.SetAttributeValue("giral-resource", null);
+                foreach (var obj in root.DescendantsAndSelf("object"))
+                    obj.SetAttributeValue("giral-managed", null);
 
                 if (!hasTemplate)
                     foreach (var signal in root.Descendants("signal").ToArray())
@@ -119,6 +136,35 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
     }
 
     private sealed record BlueprintRecord(string Logical, string Source, string CompilerXmlPath, string RuntimeXmlPath, string MetadataPath);
+    private static Dictionary<string, string> ReadTypeMap(IEnumerable<ITaskItem> files, string project)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var item in files)
+        {
+            var path = ResolveItem(item, project);
+            if (!File.Exists(path)) throw new FileNotFoundException($"Native model type map '{path}' was not found.", path);
+            foreach (var line in File.ReadLines(path))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                var fields = line.Split('\t');
+                if (fields.Length != 2 || fields.Any(string.IsNullOrWhiteSpace))
+                    throw new InvalidOperationException($"Invalid native model type-map line in '{path}': '{line}'.");
+                if (!result.TryAdd(fields[0], fields[1]) && result[fields[0]] != fields[1])
+                    throw new InvalidOperationException($"Conflicting managed mappings for native type '{fields[0]}'.");
+            }
+        }
+        return result;
+    }
+
+    private static void ApplyManagedTypes(XElement root, IReadOnlyDictionary<string, string> managedTypes)
+    {
+        foreach (var obj in root.Descendants("object"))
+        {
+            var nativeType = (string?)obj.Attribute("class");
+            if (nativeType is not null && managedTypes.TryGetValue(nativeType, out var managedType))
+                obj.SetAttributeValue("giral-managed", managedType);
+        }
+    }
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     private static string LogicalPath(ITaskItem item, string project)
