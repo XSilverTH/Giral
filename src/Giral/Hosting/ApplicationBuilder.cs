@@ -1,0 +1,55 @@
+using System.Diagnostics.CodeAnalysis;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Giral;
+
+public sealed class ApplicationBuilder
+{
+    private Func<IServiceProvider, IWindowSource>? windowFactory;
+
+    public ApplicationBuilder(string applicationId, string[] args, Func<string, Gio.ApplicationFlags, Gtk.Application> factory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(applicationId);
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(factory);
+        ApplicationId = applicationId;
+        Args = args;
+        ApplicationFactory = factory;
+    }
+
+    public IServiceCollection Services { get; } = new ServiceCollection();
+
+    internal string ApplicationId { get; }
+    internal string[] Args { get; }
+    internal Func<string, Gio.ApplicationFlags, Gtk.Application> ApplicationFactory { get; }
+    internal Func<IServiceProvider, IWindowSource>? WindowFactory => windowFactory;
+    internal Func<RunningApplication, string[], int>? CommandLineHandler { get; private set; }
+
+    public ApplicationBuilder UseMainWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
+        where T : class, IWindowSource
+    {
+        Services.AddScoped<T>();
+        windowFactory = services => services.GetRequiredService<T>();
+        return this;
+    }
+
+    public ApplicationBuilder UseCommandLine(Func<RunningApplication, string[], int> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        CommandLineHandler = handler;
+        return this;
+    }
+
+    public RunningApplication Build() => new(this);
+}
+
+public interface IWindowSource
+{
+    Gtk.Window CreateWindow();
+}
+
+public static class GtkApplication
+{
+    public static ApplicationBuilder CreateBuilder(string applicationId, string[] args) =>
+        new(applicationId, args, static (id, flags) => Gtk.Application.New(id, flags));
+}

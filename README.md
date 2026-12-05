@@ -1,0 +1,40 @@
+# Giral
+
+Giral is a .NET application framework for GTK 4 and Libadwaita. Its goal is to make Blueprint, constructor injection, view ownership and native desktop integration work together while leaving the underlying Gir.Core widgets and APIs accessible. Giral does not provide its own widget toolkit or application loop.
+
+## Run the gallery
+
+The development target is Linux x64 with a .NET 10 SDK, GTK 4, Libadwaita and GLib 2.80 or later. For single-instance activation and command forwarding, use a desktop session with D-Bus. `Giral.Adwaita` is optional; see `samples/Giral.Hello` for a GTK-only example.
+
+```sh
+dotnet build Giral.slnx
+dotnet run --project samples/Giral.Gallery
+```
+
+Start an Adwaita app with ordinary top-level statements:
+
+```csharp
+using Giral.Adwaita;
+
+return AdwaitaApplication.CreateBuilder("org.example.MyApp", args)
+    .UseMainWindow<MainWindow>()
+    .Build()
+    .Run();
+```
+
+`MainWindow` is managed, accepts normal constructor dependencies, and supplies a native window. Register services on `builder.Services`. Each window has its own DI scope, while singleton services are shared. Call `RunningApplication.RequestStop()` for managed shutdown; `NativeApplication.Quit()` bypasses the async drain. Do not dispose GTK widget wrappers to close windows.
+
+Launches with no arguments activate the existing window or create the first one. Use `UseCommandLine` to route nonempty argument lists in the primary process.
+
+## Verify hosting
+
+The smoke script uses a private D-Bus session and a disposable GTK Broadway display. It requires `dbus-run-session`, `gtk4-broadwayd` and `timeout`.
+
+```sh
+bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Debug/net10.0/Giral.Gallery \
+  samples/Giral.Hello/bin/Debug/net10.0/Giral.Hello
+dotnet publish samples/Giral.Gallery -c Release -r linux-x64 -p:PublishAot=true
+bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Release/net10.0/linux-x64/publish/Giral.Gallery
+```
+
+See [implementation status](STATUS.md) for architectural decisions, supported versions and work not yet verified.

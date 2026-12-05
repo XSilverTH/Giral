@@ -1,0 +1,99 @@
+using Giral;
+
+internal static class SmokeChecks
+{
+    internal static void Start(RunningApplication app, Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        dispatcher.VerifyAccess();
+        if (window.Title != "Giral Gallery")
+        {
+            Fail(app, new InvalidOperationException($"Unexpected gallery window title: {window.Title}"));
+            return;
+        }
+
+        _ = RunGuardedAsync(app, window, dispatcher);
+    }
+
+    private static async Task RunGuardedAsync(RunningApplication app, Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        try
+        {
+            var deferred = false;
+            var returned = false;
+            dispatcher.Post(() =>
+            {
+                if (!returned)
+                    throw new InvalidOperationException("Posted UI work ran inline.");
+                dispatcher.VerifyAccess();
+                deferred = true;
+            });
+            returned = true;
+            await dispatcher.InvokeAsync(() => dispatcher.VerifyAccess());
+            if (!deferred)
+                throw new InvalidOperationException("Posted UI work was not deferred to the UI thread.");
+
+            var workerAccess = await Task.Run(async () =>
+            {
+                var onUi = false;
+                await dispatcher.InvokeAsync(() => onUi = dispatcher.CheckAccess());
+                return onUi;
+            });
+            if (!workerAccess)
+                throw new InvalidOperationException("Worker dispatch did not run on the UI thread.");
+
+            using (var cancellation = new CancellationTokenSource())
+            {
+                var consumed = false;
+                var dispatch = dispatcher.InvokeAsync(() => consumed = true, cancellation.Token);
+                // InvokeAsync from the GTK thread must queue, not run inline. Cancel while
+                // the queued operation is still pending, before yielding to the loop.
+                if (dispatch.IsCompleted)
+                    throw new InvalidOperationException("UI-thread dispatch was not queued.");
+
+                cancellation.Cancel();
+                try
+                {
+                    await dispatch;
+                    throw new InvalidOperationException("Canceled dispatch unexpectedly completed.");
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                    if (consumed)
+                        throw new InvalidOperationException("Canceled dispatch was consumed.");
+                }
+            }
+            var expected = new InvalidOperationException("dispatch-error-propagation");
+            try
+            {
+                await dispatcher.InvokeAsync(() => throw expected);
+                throw new InvalidOperationException("Dispatch callback error was not propagated.");
+            }
+            catch (InvalidOperationException ex) when (ReferenceEquals(ex, expected))
+            {
+            }
+
+            Console.WriteLine("smoke: ui-dispatch");
+            window.Destroy();
+        }
+        catch (Exception ex)
+        {
+            Fail(app, ex);
+        }
+    }
+
+    private static void Fail(RunningApplication app, Exception exception)
+    {
+        Console.Error.WriteLine(exception);
+        app.RequestStop();
+    }
+}
+
+internal sealed class GalleryScope(IUiDispatcher dispatcher) : IAsyncDisposable
+{
+    public async ValueTask DisposeAsync()
+    {
+        await Task.Yield();
+        dispatcher.VerifyAccess();
+        Console.WriteLine("smoke: async-disposed");
+    }
+}

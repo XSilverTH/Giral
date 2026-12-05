@@ -1,0 +1,15 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+artifacts/
+
+# IDE state
+.vs/
+.idea/
+*.user
+*.suo
+
+# Crash dumps
+core
+core.*
+*.core
