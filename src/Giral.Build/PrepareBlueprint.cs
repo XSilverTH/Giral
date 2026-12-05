@@ -57,11 +57,21 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
                 }
                 var document = XDocument.Load(compilerXmlPath, LoadOptions.PreserveWhitespace);
                 if (document.Root?.Name != "interface") throw new InvalidOperationException($"Blueprint compiler output for '{logical}' has no interface root.");
-                AssignSyntheticIds(document.Root);
-                StableWrite(runtimeXmlPath, Serialize(document));
-                document.Root.SetAttributeValue("giral-source", logical.Replace('\\', '/'));
-                document.Root.SetAttributeValue("giral-resource", ResourcePath(Prefix, logical));
+                var root = document.Root;
+                var hasTemplate = root.Elements("template").Any();
+                if (!hasTemplate)
+                    AssignSyntheticIds(root);
+
+                root.SetAttributeValue("giral-source", logical.Replace('\\', '/'));
+                root.SetAttributeValue("giral-resource", ResourcePath(Prefix, logical));
                 StableWrite(metadataPath, Serialize(document));
+                root.SetAttributeValue("giral-source", null);
+                root.SetAttributeValue("giral-resource", null);
+
+                if (!hasTemplate)
+                    foreach (var signal in root.Descendants("signal").ToArray())
+                        signal.Remove();
+                StableWrite(runtimeXmlPath, Serialize(document));
                 records.Add(new BlueprintRecord(logical, source, compilerXmlPath, runtimeXmlPath, metadataPath));
             }
 
@@ -150,8 +160,11 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
     {
         var used = new HashSet<string>(iface.DescendantsAndSelf().Attributes("id").Select(a => a.Value), StringComparer.Ordinal);
         var index = 0;
-        foreach (var element in iface.Elements("object").Where(e => e.Attribute("id") is null))
+        foreach (var element in iface.Descendants("object"))
         {
+            if (element.Attribute("id") is not null || (element.Parent != iface && element.Element("signal") is null))
+                continue;
+
             string id;
             do id = "__giral_" + index++; while (!used.Add(id));
             element.SetAttributeValue("id", id);

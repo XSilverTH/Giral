@@ -4,15 +4,27 @@ namespace Giral;
 
 public readonly record struct ViewBlueprint(Assembly Assembly, string ResourcePath, string RootId);
 
-public abstract class View<TRoot> : IDisposable where TRoot : Gtk.Widget
+public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.Widget
 {
     private readonly int creationThreadId = Environment.CurrentManagedThreadId;
     private TRoot? root;
     private bool initialized;
+    private bool initializing;
     private bool disposed;
     private bool resourcesRetained;
+    private Task? releaseTask;
 
-    protected View() { }
+    protected View()
+    {
+        Lifetime = new LifetimeScope();
+        BindingLifetime = Lifetime.CreateChild();
+    }
+
+    protected LifetimeScope Lifetime { get; }
+
+    protected LifetimeScope BindingLifetime { get; private set; }
+
+    protected LifetimeScope? ActivationLifetime { get; private set; }
 
     protected abstract ViewBlueprint Blueprint { get; }
 
@@ -20,7 +32,7 @@ public abstract class View<TRoot> : IDisposable where TRoot : Gtk.Widget
     {
         get
         {
-            EnsureUsable();
+            EnsureThread();
             return root ?? throw new InvalidOperationException("The view has not been initialized.");
         }
     }
@@ -39,9 +51,37 @@ public abstract class View<TRoot> : IDisposable where TRoot : Gtk.Widget
             ?? throw new InvalidOperationException($"Object '{id}' is missing or is not a {typeof(T).FullName}.");
     }
 
+    protected async ValueTask ReplaceBindingLifetimeAsync()
+    {
+        EnsureUsable();
+        var previous = BindingLifetime;
+        BindingLifetime = Lifetime.CreateChild();
+        await previous.DisposeAsync();
+        EnsureUsable();
+    }
+    public void Activate()
+    {
+        EnsureUsable();
+        if (ActivationLifetime is null)
+            ActivationLifetime = Lifetime.CreateChild();
+    }
+
+    public async ValueTask DeactivateAsync()
+    {
+        EnsureThread();
+        var previous = ActivationLifetime;
+        if (previous is null)
+            return;
+        ActivationLifetime = null;
+        await previous.DisposeAsync();
+    }
+
     private void InitializeBlueprint()
     {
+        if (initializing)
+            throw new InvalidOperationException("View initialization cannot be reentered.");
 
+        initializing = true;
         Gtk.Builder? builder = null;
         Gtk.Widget? builtRoot = null;
         try
@@ -63,6 +103,79 @@ public abstract class View<TRoot> : IDisposable where TRoot : Gtk.Widget
         }
         catch
         {
+            BeginRelease();
+            if (builtRoot is Gtk.Window window)
+                window.Destroy();
+            throw;
+        }
+        finally
+        {
+            builder?.Dispose();
+            initializing = false;
+        }
+    }
+
+    public TRoot CreateWidget()
+    {
+        EnsureUsable();
+        if (initializing)
+            throw new InvalidOperationException("View initialization cannot be reentered.");
+        if (!initialized)
+            InitializeBlueprint();
+        return Root;
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        EnsureThread();
+        var task = BeginRelease();
+        GC.SuppressFinalize(this);
+        return new ValueTask(task);
+    }
+
+    private Task BeginRelease()
+    {
+        if (releaseTask is not null)
+            return releaseTask;
+
+        disposed = true;
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        releaseTask = completion.Task;
+
+        Task lifetimeDrain;
+        try
+        {
+            lifetimeDrain = Lifetime.DisposeAsync().AsTask();
+        }
+        catch (Exception ex)
+        {
+            lifetimeDrain = Task.FromException(ex);
+        }
+        _ = CompleteReleaseAsync(lifetimeDrain, completion);
+        return releaseTask;
+    }
+
+    private async Task CompleteReleaseAsync(Task lifetimeDrain, TaskCompletionSource completion)
+    {
+        try
+        {
+            await ReleaseAfterLifetimeAsync(lifetimeDrain);
+            completion.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            completion.TrySetException(ex);
+        }
+    }
+
+    private async Task ReleaseAfterLifetimeAsync(Task lifetimeDrain)
+    {
+        try
+        {
+            await lifetimeDrain;
+        }
+        finally
+        {
             try
             {
                 ClearBlueprint();
@@ -71,52 +184,14 @@ public abstract class View<TRoot> : IDisposable where TRoot : Gtk.Widget
             {
                 root = null;
                 initialized = false;
-                if (builtRoot is Gtk.Window window)
-                    window.Destroy();
+                ActivationLifetime = null;
                 if (resourcesRetained)
                 {
                     BlueprintResources.Release(Blueprint.Assembly);
                     resourcesRetained = false;
                 }
             }
-            throw;
         }
-        finally
-        {
-            builder?.Dispose();
-        }
-    }
-
-    public TRoot CreateWidget()
-    {
-        EnsureUsable();
-        if (!initialized)
-            InitializeBlueprint();
-        return Root;
-    }
-
-    public void Dispose()
-    {
-        EnsureThread();
-        if (disposed)
-            return;
-
-        disposed = true;
-        try
-        {
-            ClearBlueprint();
-        }
-        finally
-        {
-            root = null;
-            initialized = false;
-            if (resourcesRetained)
-            {
-                BlueprintResources.Release(Blueprint.Assembly);
-                resourcesRetained = false;
-            }
-        }
-        GC.SuppressFinalize(this);
     }
 
     private void EnsureUsable()

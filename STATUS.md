@@ -22,6 +22,8 @@ Each line names a deliverable surface; unmarked work is not claimed. The gallery
 
 `tests/blueprint-smoke.sh` verifies the compiler and generator diagnostics, builds in a path containing spaces, stable incremental outputs, added/renamed/removed inputs, cached design-time metadata, and source asset preservation through clean. Both sample apps load their own compiled Blueprint GResources. The Gallery smoke also checks the typed label updated in `OnInitialized`.
 
+The Gallery signal smoke covers native button activation, ordinary and after-handler ordering, typed sender and connect-object identity (both swapped and non-swapped), a scoped async handler, detailed property notifications, and the synchronous close result. The same smoke checks independent child cancellation, parent gating, early release collectibility, and task draining. Native templates and computed-expression CScope callbacks are not implemented.
+
 - [x] Repository and Gallery: centrally versioned .NET 10 solution, GTK and optional Adwaita builder startup, Adw gallery and separate GTK-only example.
 - [ ] Application lifecycle: metadata/ID, initialization, resources, GTypes, CSS/icons, single instance, forwarded commands and statuses, repeated activation, multiple independently scoped windows, async startup/shutdown, exception reporting, native escape hatch.
 - [ ] Build pipeline: discovery and overrides, early C# contract extraction, GType declarations, matching GIR/typelibs, official Blueprint compilation, generator inputs, resources and assets, parallel peer generators, and project-reference metadata.

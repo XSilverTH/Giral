@@ -5,11 +5,27 @@ Adw.ApplicationWindow {
   title: "Giral Gallery";
   default-width: 640;
   default-height: 480;
+  close-request => $OnCloseRequest();
   content: Adw.ToolbarView {
     [top]
     Adw.HeaderBar {}
-    content: Gtk.Label gallery_status {
-      label: "Giral Gallery";
+    content: Gtk.Box {
+      orientation: vertical;
+      spacing: 12;
+      margin-top: 24;
+      margin-bottom: 24;
+      margin-start: 24;
+      margin-end: 24;
+      Gtk.Button increment_button {
+        label: "Increment";
+        clicked => $OnIncrement();
+        clicked => $OnIncrementAsync(gallery_status) not-swapped;
+        clicked => $OnIncrementAfter(gallery_status) after;
+      }
+      Gtk.Label gallery_status {
+        label: "Giral Gallery";
+        notify::label => $OnStatusChanged();
+      }
     };
   };
 }

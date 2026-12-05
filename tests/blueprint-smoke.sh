@@ -54,6 +54,29 @@ expect_absent() {
 }
 expect_resource /giral/Giral.Hello/HelloWindow.ui
 expect_resource '/giral/Giral.Hello/Assets/smoke payload.txt'
+# Ordinary Gallery view resources are signal-free, while generator metadata keeps
+# the original Blueprint signal declarations intact.
+gallery_output=samples/Giral.Gallery/obj/Debug/net10.0/giral
+gallery_resources=()
+while IFS= read -r -d '' file; do gallery_resources+=("$file"); done \
+  < <(find "$gallery_output" -type f -name 'Giral.gresource' -print0)
+((${#gallery_resources[@]} == 1)) || { echo "expected one Gallery resource, found ${#gallery_resources[@]}" >&2; exit 1; }
+gallery_resource=${gallery_resources[0]}
+gallery_metadata=$(find "$gallery_output/metadata" -type f -name 'MainWindow.blp.giral.xml' -print -quit)
+[[ -n $gallery_metadata ]] || { echo 'no Gallery Blueprint metadata found' >&2; exit 1; }
+gallery_ui=$(mktemp "$work/gallery-ui.XXXXXX")
+gresource extract "$gallery_resource" /giral/Giral.Gallery/MainWindow.ui >"$gallery_ui"
+if grep -Eq '<signal([[:space:]>])' "$gallery_ui"; then
+  echo 'Gallery runtime resource retained a Builder signal' >&2
+  exit 1
+fi
+# Metadata is retained separately from the signal-free ordinary runtime XML.
+grep -Fq 'giral-source="MainWindow.blp"' "$gallery_metadata" || { echo 'Gallery metadata omitted its source name' >&2; exit 1; }
+grep -Eq '<signal[^>]*handler="OnIncrement"' "$gallery_metadata" ||
+  { echo 'Gallery metadata lost the clicked handler' >&2; exit 1; }
+grep -Eiq '<signal[^>]*handler="OnIncrementAfter"[^>]*after="(true|yes|1)"|<signal[^>]*after="(true|yes|1)"[^>]*handler="OnIncrementAfter"' "$gallery_metadata" ||
+  { echo 'Gallery metadata lost the after-handler flag' >&2; exit 1; }
+
 
 
 # An unchanged second build must leave the Blueprint intermediate outputs untouched.
@@ -125,6 +148,37 @@ if grep -Eq 'error CS[0-9]+' "$work/invalid-blueprint.log"; then
   exit 1
 fi
 rm samples/Giral.Hello/Invalid.blp
+# Missing and incompatible signal handlers are diagnosed in a disposable GTK Hello fixture.
+cat > samples/Giral.Hello/SignalFailure.blp <<'EOF'
+using Gtk 4.0;
+Gtk.Button {
+  label: "Signal failure";
+  clicked => $MissingSignalHandler();
+}
+EOF
+cat > samples/Giral.Hello/SignalFailure.cs <<'EOF'
+using Giral;
+
+[View]
+abstract partial class SignalFailure : View<Gtk.Button> { }
+EOF
+if dotnet build samples/Giral.Hello/Giral.Hello.csproj --no-restore >"$work/invalid-signal.log" 2>&1; then
+  echo 'missing Blueprint signal handler unexpectedly built successfully' >&2
+  cat "$work/invalid-signal.log" >&2
+  exit 1
+fi
+if ! grep -Fq 'error GIRAL006:' "$work/invalid-signal.log"; then
+  echo 'missing Blueprint signal handler did not produce GIRAL006' >&2
+  cat "$work/invalid-signal.log" >&2
+  exit 1
+fi
+if grep -Eq 'error CS[0-9]+' "$work/invalid-signal.log"; then
+  echo 'invalid Blueprint signal handler caused an unrelated C# compiler failure' >&2
+  cat "$work/invalid-signal.log" >&2
+  exit 1
+fi
+rm samples/Giral.Hello/SignalFailure.blp samples/Giral.Hello/SignalFailure.cs
+
 
 # A bad View path is a generator diagnostic, not a C# compilation failure.
 cat > samples/Giral.Hello/InvalidView.cs <<'EOF'

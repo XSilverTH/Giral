@@ -7,17 +7,19 @@ internal static class SmokeChecks
         dispatcher.VerifyAccess();
         if (window is not Adw.ApplicationWindow adwaitaWindow || window.Title != "Giral Gallery" ||
             adwaitaWindow.GetContent() is not Adw.ToolbarView toolbar ||
-            toolbar.GetContent() is not Gtk.Label label ||
+            toolbar.GetContent() is not Gtk.Box box ||
+            box.GetFirstChild() is not Gtk.Button button ||
+            box.GetLastChild() is not Gtk.Label label ||
             label.GetLabel() != "Giral Gallery · Blueprint view ready")
         {
             Fail(app, new InvalidOperationException("The Gallery Blueprint did not initialize its native widgets."));
             return;
         }
 
-        _ = RunGuardedAsync(app, window, dispatcher);
+        _ = RunGuardedAsync(app, window, dispatcher, button, label);
     }
 
-    private static async Task RunGuardedAsync(RunningApplication app, Gtk.Window window, IUiDispatcher dispatcher)
+    private static async Task RunGuardedAsync(RunningApplication app, Gtk.Window window, IUiDispatcher dispatcher, Gtk.Button button, Gtk.Label label)
     {
         try
         {
@@ -75,8 +77,38 @@ internal static class SmokeChecks
             {
             }
 
+            var handled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var afterSeen = false;
+            GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> changed = (_, _) =>
+            {
+                switch (label.GetLabel())
+                {
+                    case "Increment 1 handled":
+                        afterSeen = true;
+                        break;
+                    case "Increment 1 complete" when afterSeen:
+                        handled.TrySetResult();
+                        break;
+                }
+            };
+            GObject.Object.NotifySignal.Connect(label, changed, detail: "label");
+            try
+            {
+                if (!button.Activate())
+                    throw new InvalidOperationException("GTK refused to activate the Gallery button.");
+                await handled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                if (button.GetTooltipText() != "Increment 1 complete")
+                    throw new InvalidOperationException("The detailed label notification did not update the button.");
+            }
+            finally
+            {
+                GObject.Object.NotifySignal.Disconnect(label, changed);
+            }
+
+            await LifetimeChecks.RunAsync();
+
             Console.WriteLine("smoke: ui-dispatch");
-            window.Destroy();
+            window.Close();
         }
         catch (Exception ex)
         {

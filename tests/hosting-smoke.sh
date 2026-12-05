@@ -108,6 +108,7 @@ if dbus-run-session -- bash -Eeuo pipefail -c '
   status_of cold-smoke "$app" --smoke
   [[ $status == 0 ]] || fail "cold --smoke exit status was $status, expected 0"
   grep -Fxq "smoke: ui-dispatch" "$work/cold-smoke.out" || fail "cold --smoke missed ui-dispatch"
+  grep -Fxq "signal: close-request" "$work/cold-smoke.out" || fail "cold --smoke skipped the returning GTK signal"
   grep -Fxq "smoke: async-disposed" "$work/cold-smoke.out" || fail "cold --smoke missed async-disposed"
 
   if [[ -n $gtk_app ]]; then
