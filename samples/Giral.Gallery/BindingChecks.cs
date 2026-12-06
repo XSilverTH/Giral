@@ -13,6 +13,7 @@ internal static class BindingChecks
         await CheckConversionsAndNullAsync(dispatcher);
         await CheckNestedAndCombinedAsync(dispatcher);
         await CheckWorkerAndStaleCallbacksAsync(dispatcher);
+        await CheckAsyncLatestAsync(dispatcher);
     }
 
     private static async Task CheckOneWayAsync(IUiDispatcher dispatcher)
@@ -201,6 +202,42 @@ internal static class BindingChecks
         await DrainAsync(dispatcher);
         Require(target.Value == 3, "A queued binding update ran after its lifetime was released.");
         binding.Dispose();
+    }
+
+    private static async Task CheckAsyncLatestAsync(IUiDispatcher dispatcher)
+    {
+        await using var lifetime = new LifetimeScope();
+        var source = new MutableEndpoint<int>(1);
+        var first = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var released = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var displayed = 0;
+        using var binding = AsyncBinding.Connect(lifetime, dispatcher, source.Endpoint,
+            new BindingEndpoint<int>(() => displayed, value =>
+            {
+                displayed = value;
+                delivered.TrySetResult(value);
+            }),
+            (request, _) => new ValueTask<int>(request == 1 ? first.Task : second.Task),
+            value => released.TrySetResult(value));
+
+        try
+        {
+            source.Set(2);
+            await DrainAsync(dispatcher);
+            second.SetResult(22);
+            Require(await delivered.Task.WaitAsync(TimeSpan.FromSeconds(2)) == 22,
+                "The current async binding result was not applied.");
+            first.SetResult(11);
+            Require(await released.Task.WaitAsync(TimeSpan.FromSeconds(2)) == 11 && displayed == 22,
+                "A superseded async binding result was published instead of released.");
+        }
+        finally
+        {
+            first.TrySetCanceled();
+            second.TrySetCanceled();
+        }
     }
 
     private static async Task DrainAsync(IUiDispatcher dispatcher) =>

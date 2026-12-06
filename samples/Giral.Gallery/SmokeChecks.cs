@@ -42,13 +42,17 @@ internal static class SmokeChecks
                 throw new InvalidOperationException("The managed binding did not observe the native edit.");
             if (presentation.GetNextSibling() is not Gtk.Button replace)
                 throw new InvalidOperationException("The Gallery form has no replacement control.");
-            await ReplaceFormAsync(summary, replace);
+            await WaitForLabelAsync(summary, "Query: Replacement", replace.Activate);
             if (entry.GetText() != "Replacement" || presentation.GetLabel() != "Formatted: Replacement")
                 throw new InvalidOperationException("Replacing the model did not refresh both bindings.");
             entry.SetText("After replacement");
             await dispatcher.InvokeAsync(dispatcher.VerifyAccess);
             if (summary.GetLabel() != "Query: After replacement" || presentation.GetLabel() != "Formatted: After replacement")
                 throw new InvalidOperationException("The replaced model no longer receives native edits.");
+            if (replace.GetNextSibling() is not Gtk.Label asyncPreview ||
+                asyncPreview.GetNextSibling() is not Gtk.Button previewButton)
+                throw new InvalidOperationException("The Gallery async preview controls are missing.");
+            await WaitForLabelAsync(asyncPreview, "Preview: After replacement");
 
             var deferred = false;
             var returned = false;
@@ -130,7 +134,11 @@ internal static class SmokeChecks
                 GObject.Object.NotifySignal.Disconnect(label, changed);
             }
 
+            await WaitForLabelAsync(label, "Action preview: After replacement", previewButton.Activate);
+
             await LifetimeChecks.RunAsync();
+            await OperationChecks.RunAsync(dispatcher);
+            await ActionChecks.RunAsync(window, dispatcher);
 
             Console.WriteLine("smoke: ui-dispatch");
             window.Close();
@@ -141,24 +149,27 @@ internal static class SmokeChecks
         }
     }
 
-    private static async Task ReplaceFormAsync(Gtk.Label summary, Gtk.Button replace)
+    private static async Task WaitForLabelAsync(Gtk.Label label, string expected, Func<bool>? start = null)
     {
+        if (start is null && label.GetLabel() == expected)
+            return;
+
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> notify = (sender, _) =>
         {
-            if (((Gtk.Label)sender).GetLabel() == "Query: Replacement")
+            if (((Gtk.Label)sender).GetLabel() == expected)
                 ready.TrySetResult();
         };
-        GObject.Object.NotifySignal.Connect(summary, notify, detail: "label");
+        GObject.Object.NotifySignal.Connect(label, notify, detail: "label");
         try
         {
-            if (!replace.Activate())
-                throw new InvalidOperationException("GTK refused to activate the form replacement control.");
+            if (start is not null && !start())
+                throw new InvalidOperationException("GTK refused to activate the Gallery control.");
             await ready.Task.WaitAsync(TimeSpan.FromSeconds(2));
         }
         finally
         {
-            GObject.Object.NotifySignal.Disconnect(summary, notify);
+            GObject.Object.NotifySignal.Disconnect(label, notify);
         }
     }
 

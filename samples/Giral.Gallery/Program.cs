@@ -39,6 +39,16 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
     {
         _ = scope;
         GalleryStatus.SetLabel("Giral Gallery · Blueprint view ready");
+        var actions = ActionScope.ForWidget(Root, "gallery", Lifetime, dispatcher);
+        actions.AddAsync("preview", async cancellationToken =>
+        {
+            var query = ViewModel.Query;
+            await Task.Delay(TimeSpan.FromMilliseconds(150), cancellationToken);
+            if (!cancellationToken.IsCancellationRequested)
+                GalleryStatus.SetLabel($"Action preview: {query}");
+        });
+        var shortcuts = new Shortcuts(Root, Lifetime);
+        shortcuts.Set("preview", "<Alt>p", "gallery.preview");
         Console.WriteLine("window: opened");
     }
 
@@ -53,6 +63,17 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
             {
                 Mode = BindingMode.OneWay,
                 Convert = query => $"Formatted: {query}"
+            });
+
+        AsyncBinding.Connect(
+            BindingLifetime,
+            dispatcher,
+            BindingEndpoint<string>.ForProperty(ViewModel, static model => model.Query, propertyName: nameof(GalleryForm.Query)),
+            new BindingEndpoint<string>(() => AsyncPreview.GetLabel() ?? "", value => AsyncPreview.SetLabel(value)),
+            async (query, cancellationToken) =>
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(350), cancellationToken);
+                return $"Preview: {query}";
             });
     }
 

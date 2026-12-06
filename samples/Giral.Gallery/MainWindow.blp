@@ -39,6 +39,13 @@ Adw.ApplicationWindow {
         label: "Replace form";
         clicked => $OnReplaceForm();
       }
+      Gtk.Label async_preview {
+        label: "Async preview";
+      }
+      Gtk.Button preview_button {
+        label: "Preview";
+        action-name: "gallery.preview";
+      }
       Gtk.Label gallery_status {
         label: "Giral Gallery";
         notify::label => $OnStatusChanged();

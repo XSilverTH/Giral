@@ -28,8 +28,7 @@ public sealed class ApplicationBuilder
     public ApplicationBuilder UseMainWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
         where T : class, IWindowSource
     {
-        Services.AddScoped<T>();
-        windowFactory = services => services.GetRequiredService<T>();
+        windowFactory = static services => ActivatorUtilities.CreateInstance<T>(services);
         return this;
     }
 

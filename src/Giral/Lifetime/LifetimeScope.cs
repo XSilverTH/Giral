@@ -206,7 +206,7 @@ public sealed class LifetimeScope : IAsyncDisposable
             releases.Remove(entry);
     }
 
-    private void VerifyAccess()
+    internal void VerifyAccess()
     {
         if (Environment.CurrentManagedThreadId != ownerThread)
             throw new InvalidOperationException("Lifetime scopes must be used on their owning UI thread.");
