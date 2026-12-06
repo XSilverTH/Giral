@@ -72,7 +72,16 @@ Adw.ApplicationWindow {
       Gtk.Box {
         orientation: horizontal;
         spacing: 12;
-        GalleryControls.Badge template_badge {}
+        GalleryControls.FeaturedBadge template_badge {
+          caption-text: "Library badge";
+          toggled => $OnTemplateBadgeToggled();
+        }
+        Gtk.Label {
+          label: bind template_badge.caption-text;
+        }
+        Gtk.Label {
+          label: bind $FormatBadge(template_badge.caption-text) as <string>;
+        }
         Gtk.Box composed_panel_slot {}
       }
       Gtk.Label gallery_status {

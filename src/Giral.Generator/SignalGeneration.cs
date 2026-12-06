@@ -22,12 +22,6 @@ public sealed partial class ViewGenerator
         var success = true;
         foreach (var element in root.DescendantsAndSelf())
         {
-            if (element.Name.LocalName == "closure")
-            {
-                ReportUnsupported(context, view, "closure", (string?)element.Parent?.Attribute("id"));
-                success = false;
-                continue;
-            }
             if (element.Name.LocalName != "signal")
                 continue;
 

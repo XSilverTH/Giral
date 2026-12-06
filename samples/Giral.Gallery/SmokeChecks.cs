@@ -140,7 +140,7 @@ internal static class SmokeChecks
             await OperationChecks.RunAsync(dispatcher);
             await ActionChecks.RunAsync(window, dispatcher);
             await CollectionChecks.RunAsync(window, dispatcher);
-            await ComponentChecks.RunAsync(dispatcher);
+            ComponentChecks.Run(label, dispatcher);
             await CompositionChecks.RunAsync(dispatcher);
 
             Console.WriteLine("smoke: ui-dispatch");

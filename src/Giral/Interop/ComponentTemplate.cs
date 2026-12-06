@@ -56,4 +56,10 @@ public static partial class ComponentTemplate
 
     [LibraryImport("libgtk-4.so.1", EntryPoint = "gtk_builder_cscope_add_callback_symbol", StringMarshalling = StringMarshalling.Utf8)]
     private static partial void AddCallbackSymbol(ObjectHandle scope, string name, nint callback);
+
+    /// <summary>Duplicates a UTF-8 string with GLib's allocator for native string ownership.</summary>
+    public static nint DuplicateUtf8(string? value) => value is null ? 0 : g_strdup(value);
+
+    [LibraryImport("libglib-2.0.so.0", EntryPoint = "g_strdup", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial nint g_strdup(string value);
 }

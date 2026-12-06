@@ -16,6 +16,7 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
     [Required] public string GirCompiler { get; set; } = "";
     public string DefineConstants { get; set; } = "";
     public ITaskItem[] Sources { get; set; } = [];
+    public ITaskItem[] ReferencedTypelibFiles { get; set; } = [];
     public ITaskItem[] References { get; set; } = [];
     [Output] public ITaskItem[] CompileFiles { get; private set; } = [];
     [Output] public ITaskItem[] TypeMapFiles { get; private set; } = [];
@@ -37,10 +38,13 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             var mapPath = Path.Combine(output, "NativeModels.giral-types");
             var sourcePaths = Sources.Select(item => ResolveItem(item, project)).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
             var referencePaths = References.Select(item => ResolveItem(item, project)).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
+            var referencedTypelibPaths = ReferencedTypelibFiles.Select(item => ResolveItem(item, project)).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
             foreach (var source in sourcePaths)
                 if (!File.Exists(source)) throw new FileNotFoundException($"C# source '{source}' was not found.", source);
             foreach (var reference in referencePaths)
                 if (!File.Exists(reference)) throw new FileNotFoundException($"C# reference '{reference}' was not found.", reference);
+            foreach (var typelib in referencedTypelibPaths)
+                if (!File.Exists(typelib)) throw new FileNotFoundException($"Referenced typelib '{typelib}' was not found.", typelib);
 
             var parseOptions = new CSharpParseOptions(LanguageVersion.Preview, preprocessorSymbols: ParseConstants(DefineConstants));
             var syntaxTrees = sourcePaths.Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), parseOptions, path)).ToArray();
@@ -51,6 +55,10 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             var components = NativeComponentSchema.Read(compilation);
             var expected = new HashSet<string>(PathComparer);
             var typelibPaths = new List<string>();
+            var includedDirectories = referencedTypelibPaths.Select(path => Path.GetDirectoryName(path)!).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
+            var referencedFingerprint = referencedTypelibPaths.Length == 0 ? "" : string.Join("\n", referencedTypelibPaths.Select(path =>
+                path + ":" + Hash(File.ReadAllBytes(path)) + ":" +
+                (File.Exists(Path.ChangeExtension(path, ".gir")) ? Hash(File.ReadAllBytes(Path.ChangeExtension(path, ".gir"))) : "missing")));
 
             if (models.Count != 0 || components.Count != 0)
             {
@@ -89,12 +97,12 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
                     var typelibPath = Path.Combine(typelibDirectory, stem + ".typelib");
                     var stampPath = Path.Combine(typelibDirectory, stem + ".hash");
                     var girBytes = Encoding.UTF8.GetBytes(girText);
-                    var fingerprint = Hash(compilerFingerprint.Concat(girBytes).ToArray());
+                    var fingerprint = Hash(compilerFingerprint.Concat(Encoding.UTF8.GetBytes(referencedFingerprint)).Concat(girBytes).ToArray());
                     StableWrite(girPath, girBytes);
                     expected.UnionWith([girPath, typelibPath, stampPath]);
                     if (!File.Exists(typelibPath) || !File.Exists(stampPath) || File.ReadAllText(stampPath) != fingerprint)
                     {
-                        RunCompiler(girPath, typelibPath, project);
+                        RunCompiler(girPath, typelibPath, project, includedDirectories);
                         if (!File.Exists(typelibPath)) throw new InvalidOperationException($"g-ir-compiler did not produce '{typelibPath}'.");
                         StableWrite(stampPath, Encoding.UTF8.GetBytes(fingerprint));
                     }
@@ -153,11 +161,16 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
     }
 
 
-    private void RunCompiler(string gir, string typelib, string workingDirectory)
+    private void RunCompiler(string gir, string typelib, string workingDirectory, IReadOnlyList<string> includedDirectories)
     {
         var start = new ProcessStartInfo(GirCompiler) { WorkingDirectory = workingDirectory, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
         start.ArgumentList.Add("--output");
         start.ArgumentList.Add(typelib);
+        foreach (var directory in includedDirectories)
+        {
+            start.ArgumentList.Add("--includedir");
+            start.ArgumentList.Add(directory);
+        }
         start.ArgumentList.Add(gir);
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start g-ir-compiler '{GirCompiler}'.");
         var stdoutTask = process.StandardOutput.ReadToEndAsync();

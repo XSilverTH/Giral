@@ -20,7 +20,8 @@ public sealed class ComponentGeneration : IIncrementalGenerator
     private static readonly DiagnosticDescriptor MissingMetadata = Rule("GIRAL021", "Component Blueprint was not found", "No compiled Blueprint metadata matches component '{0}' (requested path: '{1}')");
     private static readonly DiagnosticDescriptor InvalidMetadata = Rule("GIRAL022", "Invalid component metadata", "Could not read compiled Blueprint metadata '{0}': {1}");
     private static readonly DiagnosticDescriptor UnsupportedCallback = Rule("GIRAL023", "Unsupported component callback", "Component '{0}' contains unsupported Blueprint callback declaration '{1}'");
-    private static readonly DiagnosticDescriptor UnsupportedType = Rule("GIRAL024", "Unsupported component object type", "Template object '{0}' has unresolved or unsupported native type '{1}'");
+    private static readonly DiagnosticDescriptor UnsupportedType = Rule("GIRAL024", "Unsupported template object", "Template object '{0}' has unsupported native type '{1}'");
+    private static readonly DiagnosticDescriptor InvalidMember = Rule("GIRAL025", "Invalid component member", "{0}");
     private static readonly string[] NativeNamespaces = { "Gtk", "Adw", "Gio", "Gdk", "Gsk", "Pango", "GObject", "GLib", "GdkPixbuf", "Graphene", "Atk", "Soup", "Cairo" };
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
@@ -99,12 +100,39 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         }
 
         var objects = template.DescendantsAndSelf().Where(e => e.Name.LocalName == "object").ToArray();
-        var children = new List<Child>();
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        var memberNames = new HashSet<string>(component.GetMembers().Select(m => m.Name.TrimStart('@')), StringComparer.Ordinal)
+        var properties = new List<ComponentProperty>();
+        var signals = new List<ComponentSignal>();
+        if (!TryDiscoverMembers(context, component, properties, signals))
+            return;
+        var memberNames = new HashSet<string>(component.GetMembers()
+            .Where(m => !m.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "Giral.ComponentPropertyAttribute"))
+            .Select(m => m.Name.TrimStart('@')), StringComparer.Ordinal)
         {
             "CompositeTemplateClassInit", "CompositeTemplateInstanceInit", "CompositeTemplateDispose", "CompositeTemplateInitialize"
         };
+        for (var baseType = component.BaseType; baseType != null; baseType = baseType.BaseType)
+            foreach (var inherited in baseType.GetMembers())
+                if (inherited.Name != "Create" && inherited.DeclaredAccessibility != Microsoft.CodeAnalysis.Accessibility.Private)
+                    memberNames.Add(inherited.Name.TrimStart('@'));
+        foreach (var property in properties)
+            if (!memberNames.Add(property.Name))
+            {
+                context.ReportDiagnostic(Diagnostic.Create(InvalidMember, location, $"Component property '{property.Name}' conflicts with another member."));
+                return;
+            }
+        foreach (var signal in signals)
+            if (!memberNames.Add(signal.EventName) || !memberNames.Add(signal.EmitName) || !memberNames.Add(signal.FieldName))
+            {
+                context.ReportDiagnostic(Diagnostic.Create(InvalidMember, location, $"Component signal '{signal.NativeName}' generates a conflicting member."));
+                return;
+            }
+        if (component.GetMembers("Create").Any())
+        {
+            context.ReportDiagnostic(Diagnostic.Create(InvalidMember, location, $"Component '{component.Name}' declares 'Create', which is reserved for generated native construction."));
+            return;
+        }
+        var children = new List<Child>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var element in objects)
         {
             var id = (string?)element.Attribute("id");
@@ -129,14 +157,13 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             }
             children.Add(new Child(id, name, type));
         }
-
         var callbacks = new List<Callback>();
         foreach (var signal in template.Descendants().Where(e => e.Name.LocalName == "signal"))
         {
             if (!TryCreateCallback(context, component, signal, compilation, callbacks.Count, out var callback))
                 return;
             var existingCallback = callbacks.FirstOrDefault(c => string.Equals(c.Handler, callback.Handler, StringComparison.Ordinal));
-            if (callbacks.Any(c => string.Equals(c.Handler, callback.Handler, StringComparison.Ordinal)))
+            if (existingCallback != null)
             {
                 if (existingCallback.TakesSender != callback.TakesSender || existingCallback.Swapped != callback.Swapped ||
                     existingCallback.TakesSender && !SymbolEqualityComparer.Default.Equals(existingCallback.SenderType, callback.SenderType))
@@ -148,14 +175,15 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             }
             callbacks.Add(callback);
         }
-        foreach (var element in template.DescendantsAndSelf())
+        if (!ComputedClosures.TryCreate(context, component, template,
+                element => ReferenceEquals(element, template) ? component :
+                    TryResolveObjectType(element, compilation, out var resolved) ? resolved : null,
+                out var closures))
+            return;
+        if (closures.Any(closure => callbacks.Any(callback => callback.Handler == closure.Handler)))
         {
-            if (element.Name.LocalName is "lookup" or "constant" or "binding" or "expression" or "closure" or "evaluate" ||
-                element.Attributes().Any(a => a.Name.LocalName is "bind" or "closure"))
-            {
-                context.ReportDiagnostic(Diagnostic.Create(UnsupportedCallback, location, component.Name, element.ToString(SaveOptions.DisableFormatting)));
-                return;
-            }
+            context.ReportDiagnostic(Diagnostic.Create(Invalid, location, "A native callback name cannot be shared by a signal and a computed expression."));
+            return;
         }
 
         var nestedComponents = objects.Select(e => (string?)e.Attribute("giral-managed"))
@@ -164,7 +192,8 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
-        Emit(context, component, selected.Resource, children, callbacks, nestedComponents);
+        var inheritedCreate = IsNativeComponent(component.BaseType);
+        Emit(context, component, selected.Resource, children, callbacks, closures, nestedComponents, properties, signals, inheritedCreate);
     }
 
     private static List<BlueprintMetadata> ParseMetadata(SourceProductionContext context, ImmutableArray<AdditionalText> files)
@@ -270,26 +299,46 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         return true;
     }
 
-    private static void Emit(SourceProductionContext context, INamedTypeSymbol component, string resource, List<Child> children, List<Callback> callbacks, string[] nestedComponents)
+    private static void Emit(SourceProductionContext context, INamedTypeSymbol component, string resource, List<Child> children,
+        List<Callback> callbacks, List<ComputedClosures.Callback> closures, string[] nestedComponents,
+        List<ComponentProperty> properties, List<ComponentSignal> signals, bool inheritedCreate)
     {
         var typeName = component.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         var builder = new StringBuilder();
+        var hasScope = callbacks.Count != 0 || closures.Count != 0;
         builder.AppendLine("// <auto-generated />").AppendLine("#nullable enable");
         if (!component.ContainingNamespace.IsGlobalNamespace)
             builder.Append("namespace ").Append(component.ContainingNamespace.ToDisplayString()).AppendLine(";");
-        builder.Append(Accessibility(component)).Append(callbacks.Count == 0 ? "partial class " : "unsafe partial class ").Append(Escape(component.Name)).AppendLine().AppendLine("{");
+        builder.Append(Accessibility(component)).Append(hasScope ? "unsafe " : "").Append("partial class ").Append(Escape(component.Name)).AppendLine().AppendLine("{");
+        foreach (var signal in signals)
+        {
+            builder.Append("    public static readonly global::GObject.Signal<").Append(typeName).Append("> ").Append(signal.DescriptorName).Append(" = new(").Append(Literal(signal.NativeName)).Append(", nameof(").Append(Escape(signal.EventName)).AppendLine("));");
+            builder.Append("    private static uint ").Append(signal.FieldName).AppendLine(";");
+        }
         builder.AppendLine("    static partial void CompositeTemplateClassInit(nint cls, nint clsData)");
         builder.AppendLine("    {");
-        if (callbacks.Count != 0)
+        if (hasScope)
         {
             builder.AppendLine("        using var scope = global::Gtk.BuilderCScope.New();");
             foreach (var callback in callbacks)
                 builder.Append("        global::Giral.ComponentTemplate.AddCallback(scope, ").Append(Literal(callback.Handler)).Append(", (nint)(delegate* unmanaged<nint, nint, void>)&").Append(CallbackName(callback)).AppendLine(");");
+            ComputedClosures.AppendRegistrations(builder, closures, "scope", "        ");
         }
         foreach (var nested in nestedComponents)
             builder.Append("        global::").Append(nested).AppendLine(".GetGType();");
+        if (properties.Count != 0)
+        {
+            var nativeName = (string?)component.GetAttributes().FirstOrDefault(IsSubclassAttribute)?.ConstructorArguments.FirstOrDefault().Value ?? "";
+            builder.Append("        global::Giral.NativeComponentMembers.InstallProperties(cls, ").Append(Literal(nativeName)).AppendLine(", new global::Giral.NativeComponentMembers.NativeComponentProperty[]");
+            builder.AppendLine("        {");
+            foreach (var property in properties)
+                builder.Append("            new(").Append(Literal(property.NativeName)).Append(", global::Giral.NativeValueKind.").Append(property.Kind).Append(", ").Append(property.Nullable ? "true" : "false").Append(", ").Append(property.Construct ? "true" : "false").AppendLine("),");
+            builder.AppendLine("        });");
+        }
+        foreach (var signal in signals)
+            builder.Append("        ").Append(signal.FieldName).Append(" = global::Giral.NativeComponentMembers.RegisterSignal(GetGType(), ").Append(Literal(signal.NativeName)).AppendLine(");");
         builder.Append("        global::Giral.ComponentTemplate.SetTemplate(cls, typeof(").Append(typeName).Append(" ).Assembly, ").Append(Literal(resource));
-        if (callbacks.Count != 0)
+        if (hasScope)
             builder.Append(", scope");
         builder.AppendLine(");");
         foreach (var child in children)
@@ -335,10 +384,144 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             builder.AppendLine("        }");
             builder.AppendLine("    }");
         }
+        ComputedClosures.AppendTrampolines(builder, closures);
+        foreach (var property in properties)
+        {
+            builder.Append("    public partial ").Append(property.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat
+                .WithMiscellaneousOptions(SymbolDisplayFormat.FullyQualifiedFormat.MiscellaneousOptions |
+                    SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier))).Append(' ').Append(Escape(property.Name)).AppendLine();
+            builder.AppendLine("    {");
+            builder.AppendLine("        get");
+            builder.AppendLine("        {");
+            builder.Append("            using var value = new global::GObject.Value(global::GObject.Type.").Append(GObjectType(property.Kind)).AppendLine(");");
+            builder.Append("            GetProperty(").Append(Literal(property.NativeName)).AppendLine(", value);");
+            builder.Append("            return value.Get").Append(ValueGetter(property.Kind)).Append("()").Append(property.Kind == "String" && !property.Nullable ? " ?? \"\"" : "").AppendLine(";");
+            builder.AppendLine("        }");
+            builder.AppendLine("        set");
+            builder.AppendLine("        {");
+            builder.Append("            using var native = new global::GObject.Value(global::GObject.Type.").Append(GObjectType(property.Kind)).AppendLine(");");
+            builder.Append("            native.Set").Append(ValueGetter(property.Kind)).AppendLine("(value);");
+            builder.Append("            SetProperty(").Append(Literal(property.NativeName)).AppendLine(", native);");
+            builder.AppendLine("        }");
+            builder.AppendLine("    }");
+        }
+        foreach (var signal in signals)
+        {
+            builder.Append("    ").Append(Accessibility(component)).Append("event global::GObject.SignalHandler<").Append(typeName).Append("> ").Append(Escape(signal.EventName)).AppendLine();
+            builder.AppendLine("    {");
+            builder.Append("        add => ").Append(signal.DescriptorName).AppendLine(".Connect(this, value);");
+            builder.Append("        remove => ").Append(signal.DescriptorName).AppendLine(".Disconnect(this, value);");
+            builder.AppendLine("    }");
+            builder.Append("    ").Append(component.IsSealed ? "private" : "protected").Append(" void ").Append(Escape(signal.EmitName)).Append("() => global::Giral.NativeComponentMembers.EmitSignal(this, GetGType(), ").Append(signal.FieldName).AppendLine(");");
+        }
+        builder.Append("    public static ").Append(inheritedCreate ? "new " : "").Append(typeName).AppendLine(" Create(params global::GObject.ConstructArgument[] arguments)");
+        builder.AppendLine("    {");
+        builder.AppendLine("        return global::Giral.NativeComponentMembers.NormalizeFloating(NewWithProperties(arguments));");
+        builder.AppendLine("    }");
         foreach (var child in children)
-            builder.Append("    public ").Append(child.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(' ').Append(Escape(child.Name)).AppendLine(" { get; private set; } = null!;");
+            builder.Append("    public ").Append(child.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(' ')
+                .Append(Escape(child.Name)).AppendLine(" { get; private set; } = null!;");
         builder.AppendLine("}");
         context.AddSource(HintName(component), SourceText.From(builder.ToString(), Encoding.UTF8));
+    }
+
+    private static bool TryDiscoverMembers(SourceProductionContext context, INamedTypeSymbol component, List<ComponentProperty> properties, List<ComponentSignal> signals)
+    {
+        var location = component.Locations.FirstOrDefault() ?? Location.None;
+        foreach (var member in component.GetMembers().OfType<IPropertySymbol>())
+        {
+            var attribute = member.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "Giral.ComponentPropertyAttribute");
+            if (attribute == null)
+                continue;
+            var nativeName = attribute.ConstructorArguments.FirstOrDefault().Value as string;
+            var constructArgument = attribute.NamedArguments.FirstOrDefault(a => a.Key == "Construct");
+            var construct = constructArgument.Value.Value is bool value && value;
+            var syntax = member.DeclaringSyntaxReferences.Select(r => r.GetSyntax()).OfType<PropertyDeclarationSyntax>().FirstOrDefault();
+            var kind = PropertyKind(member.Type, out var nullable);
+            if (string.IsNullOrWhiteSpace(nativeName) || member.IsStatic ||
+                member.DeclaredAccessibility != Microsoft.CodeAnalysis.Accessibility.Public ||
+                syntax == null || !syntax.Modifiers.Any(SyntaxKind.PartialKeyword) || kind == null ||
+                member.GetMethod == null || member.SetMethod == null || member.SetMethod.IsInitOnly ||
+                member.GetMethod.DeclaredAccessibility != Microsoft.CodeAnalysis.Accessibility.Public ||
+                member.SetMethod.DeclaredAccessibility != Microsoft.CodeAnalysis.Accessibility.Public)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(InvalidMember, location, $"Component property '{member.Name}' must be a public partial read/write property of string, bool, int, uint, or double with a nonempty native name."));
+                return false;
+            }
+            if (properties.Any(p => p.Name == member.Name || p.NativeName == nativeName))
+            {
+                context.ReportDiagnostic(Diagnostic.Create(InvalidMember, location, $"Component property '{member.Name}' or native property '{nativeName}' is declared more than once."));
+                return false;
+            }
+            properties.Add(new ComponentProperty(member.Name, nativeName!, kind, nullable, construct, member.Type));
+        }
+        foreach (var attribute in component.GetAttributes().Where(a => a.AttributeClass?.ToDisplayString() == "Giral.ComponentSignalAttribute"))
+        {
+            var nativeName = attribute.ConstructorArguments.FirstOrDefault().Value as string;
+            var eventName = "On" + ToPascalCase(nativeName ?? "");
+            if (string.IsNullOrWhiteSpace(nativeName) || eventName == "On" ||
+                signals.Any(s => s.NativeName == nativeName || s.EventName == eventName))
+            {
+                context.ReportDiagnostic(Diagnostic.Create(InvalidMember, location, $"Component signal '{nativeName ?? "(missing)"}' is empty, invalid, or duplicated."));
+                return false;
+            }
+            signals.Add(new ComponentSignal(nativeName!, eventName));
+        }
+        return true;
+    }
+
+    private static string? PropertyKind(ITypeSymbol type, out bool nullable)
+    {
+        nullable = type.NullableAnnotation == NullableAnnotation.Annotated;
+        if (type.SpecialType == SpecialType.System_String) return "String";
+        if (type.SpecialType == SpecialType.System_Boolean) return "Boolean";
+        if (type.SpecialType == SpecialType.System_Int32) return "Int32";
+        if (type.SpecialType == SpecialType.System_UInt32) return "UInt32";
+        if (type.SpecialType == SpecialType.System_Double) return "Double";
+        return null;
+    }
+    private static string GObjectType(string kind) => kind switch
+    {
+        "String" => "String",
+        "Boolean" => "Boolean",
+        "Int32" => "Int",
+        "UInt32" => "UInt",
+        "Double" => "Double",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
+
+    private static string ValueGetter(string kind) => kind switch
+    {
+        "String" => "String",
+        "Boolean" => "Boolean",
+        "Int32" => "Int",
+        "UInt32" => "Uint",
+        "Double" => "Double",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
+
+
+    private sealed class ComponentProperty
+    {
+        public ComponentProperty(string name, string nativeName, string kind, bool nullable, bool construct, ITypeSymbol type)
+        { Name = name; NativeName = nativeName; Kind = kind; Nullable = nullable; Construct = construct; Type = type; }
+        public string Name { get; }
+        public string NativeName { get; }
+        public string Kind { get; }
+        public bool Nullable { get; }
+        public bool Construct { get; }
+        public ITypeSymbol Type { get; }
+    }
+
+    private sealed class ComponentSignal
+    {
+        public ComponentSignal(string nativeName, string eventName)
+        { NativeName = nativeName; EventName = eventName; EmitName = "Emit" + eventName.Substring(2); FieldName = "_giral_signal_id_" + ToPascalCase(nativeName); DescriptorName = ToPascalCase(nativeName) + "Signal"; }
+        public string NativeName { get; }
+        public string EventName { get; }
+        public string EmitName { get; }
+        public string FieldName { get; }
+        public string DescriptorName { get; }
     }
 
     private static bool TryResolveObjectType(XElement element, Compilation compilation, out ITypeSymbol type)

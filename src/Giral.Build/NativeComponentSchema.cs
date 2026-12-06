@@ -11,7 +11,10 @@ internal sealed record NativeComponentContract(
     string ManagedType,
     string ParentNamespace,
     string ParentName,
-    string NativeType);
+    string NativeType,
+    IReadOnlyList<NativeComponentProperty> Properties,
+    IReadOnlyList<string> Signals);
+internal sealed record NativeComponentProperty(string Name, string Kind, bool Nullable, bool Construct);
 
 internal static class NativeComponentSchema
 {
@@ -78,7 +81,8 @@ internal static class NativeComponentSchema
                 throw Error(location, "Component parent must be a top-level type in a valid GIR namespace.");
 
             result.Add(new NativeComponentContract(componentNamespace, componentName,
-                componentType.ToDisplayString(ManagedTypeFormat), parentNamespace, parentName, nativeType));
+                componentType.ToDisplayString(ManagedTypeFormat), parentNamespace, parentName, nativeType,
+                ReadProperties(componentType), ReadSignals(componentType)));
         }
 
         var duplicate = result.GroupBy(component => (component.Namespace, component.Name))
@@ -107,12 +111,31 @@ internal static class NativeComponentSchema
             new XAttribute("name", componentNamespace), new XAttribute("version", "1.0"));
         foreach (var component in components.OrderBy(component => component.Name, StringComparer.Ordinal))
         {
-            namespaceElement.Add(new XElement(gir + "class",
+            var nativeClass = new XElement(gir + "class",
                 new XAttribute("name", component.Name),
                 new XAttribute(c + "type", component.NativeType),
                 new XAttribute(glib + "type-name", component.NativeType),
                 new XAttribute(glib + "get-type", "giral_" + ToSnakeCase(component.Namespace) + "_" + ToSnakeCase(component.Name) + "_get_type"),
-                new XAttribute("parent", component.ParentNamespace + "." + component.ParentName)));
+                new XAttribute("parent", component.ParentNamespace + "." + component.ParentName));
+            foreach (var property in component.Properties)
+            {
+                var (girType, cType, nullable) = GirType(property.Kind, property.Nullable);
+                nativeClass.Add(new XElement(gir + "property",
+                    new XAttribute("name", property.Name),
+                    new XAttribute("writable", "1"),
+                    new XAttribute("construct", property.Construct ? "1" : "0"),
+                    new XAttribute("transfer-ownership", "none"),
+                    new XElement(gir + "type", new XAttribute("name", girType), new XAttribute(c + "type", cType),
+                        nullable ? new XAttribute("nullable", "1") : null)));
+            }
+            foreach (var signal in component.Signals)
+                nativeClass.Add(new XElement(glib + "signal",
+                    new XAttribute("name", signal),
+                    new XAttribute("when", "last"),
+                    new XElement(gir + "return-value",
+                        new XAttribute("transfer-ownership", "none"),
+                        new XElement(gir + "type", new XAttribute("name", "none"), new XAttribute(c + "type", "void")))));
+            namespaceElement.Add(nativeClass);
         }
 
         var parents = components.Select(component => component.ParentNamespace).ToHashSet(StringComparer.Ordinal);
@@ -126,13 +149,106 @@ internal static class NativeComponentSchema
             if (parents.Contains(include.Name) && include.Name != componentNamespace)
                 repository.Add(new XElement(gir + "include", new XAttribute("name", include.Name), new XAttribute("version", include.Version)));
         foreach (var parentNamespace in parents.Where(parent => parent != componentNamespace &&
-                     parent is not "Gtk" and not "Adw" and not "GObject" and not "GLib" &&
-                     localNamespaces.Contains(parent)).OrderBy(parent => parent, StringComparer.Ordinal))
+                     parent is not "Gtk" and not "Adw" and not "GObject" and not "GLib")
+                 .OrderBy(parent => parent, StringComparer.Ordinal))
             repository.Add(new XElement(gir + "include", new XAttribute("name", parentNamespace), new XAttribute("version", "1.0")));
         repository.Add(namespaceElement);
         return new XDocument(new XDeclaration("1.0", "UTF-8", null), repository)
             .ToString(SaveOptions.DisableFormatting) + "\n";
     }
+
+    private static IReadOnlyList<NativeComponentProperty> ReadProperties(INamedTypeSymbol componentType)
+    {
+        var properties = new List<NativeComponentProperty>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in componentType.GetMembers().OfType<IPropertySymbol>())
+        {
+            var attribute = property.GetAttributes().FirstOrDefault(candidate =>
+                candidate.AttributeClass?.ToDisplayString() == "Giral.ComponentPropertyAttribute");
+            if (attribute is null)
+                continue;
+            var location = attribute.ApplicationSyntaxReference?.GetSyntax().GetLocation() ??
+                property.Locations.FirstOrDefault();
+            if (attribute.ConstructorArguments.Length != 1 ||
+                attribute.ConstructorArguments[0].Value is not string nativeName)
+                throw Error(location, "Component properties require [Giral.ComponentProperty(nativeName)].");
+            if (!IsNativeMemberName(nativeName))
+                throw Error(location, $"Component property name '{nativeName}' must be a lowercase ASCII GObject name.");
+            if (!names.Add(nativeName))
+                throw Error(location, $"Component property name '{nativeName}' is declared more than once.");
+            if (property.IsStatic || property.IsIndexer ||
+                property.DeclaredAccessibility != Accessibility.Public ||
+                property.GetMethod?.DeclaredAccessibility != Accessibility.Public ||
+                property.SetMethod is not { DeclaredAccessibility: Accessibility.Public, IsInitOnly: false } ||
+                property.DeclaringSyntaxReferences.Length == 0 ||
+                property.DeclaringSyntaxReferences.Any(reference =>
+                    reference.GetSyntax() is not Microsoft.CodeAnalysis.CSharp.Syntax.PropertyDeclarationSyntax declaration ||
+                    !declaration.Modifiers.Any(SyntaxKind.PartialKeyword)))
+                throw Error(location, $"Component property '{property.Name}' must be a public, non-static partial get/set property.");
+            if (!TryGetKind(property.Type, out var kind, out var nullable))
+                throw Error(location,
+                    $"Component property '{property.Name}' has unsupported type '{property.Type.ToDisplayString()}'. Supported types are string, bool, int, uint, and double.");
+            var construct = attribute.NamedArguments.FirstOrDefault(argument => argument.Key == "Construct").Value.Value is true;
+            properties.Add(new NativeComponentProperty(nativeName, kind, nullable, construct));
+        }
+        return properties.OrderBy(property => property.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    private static IReadOnlyList<string> ReadSignals(INamedTypeSymbol componentType)
+    {
+        var signals = new List<string>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var attribute in componentType.GetAttributes().Where(candidate =>
+                     candidate.AttributeClass?.ToDisplayString() == "Giral.ComponentSignalAttribute"))
+        {
+            var location = attribute.ApplicationSyntaxReference?.GetSyntax().GetLocation() ??
+                componentType.Locations.FirstOrDefault();
+            if (attribute.ConstructorArguments.Length != 1 ||
+                attribute.ConstructorArguments[0].Value is not string name)
+                throw Error(location, "Component signals require [Giral.ComponentSignal(name)].");
+            if (!IsNativeMemberName(name))
+                throw Error(location, $"Component signal name '{name}' must be a lowercase ASCII GObject name.");
+            if (!names.Add(name))
+                throw Error(location, $"Component signal name '{name}' is declared more than once.");
+            signals.Add(name);
+        }
+        return signals.OrderBy(name => name, StringComparer.Ordinal).ToArray();
+    }
+
+    private static bool TryGetKind(ITypeSymbol type, out string kind, out bool nullable)
+    {
+        nullable = false;
+        if (type.SpecialType == SpecialType.System_String)
+        {
+            nullable = type.NullableAnnotation == NullableAnnotation.Annotated;
+            kind = "String";
+            return true;
+        }
+        kind = type.SpecialType switch
+        {
+            SpecialType.System_Boolean => "Boolean",
+            SpecialType.System_Int32 => "Int32",
+            SpecialType.System_UInt32 => "UInt32",
+            SpecialType.System_Double => "Double",
+            _ => ""
+        };
+        return kind.Length != 0;
+    }
+
+    private static (string GirType, string CType, bool Nullable) GirType(string kind, bool nullable) => kind switch
+    {
+        "String" => ("utf8", "const gchar*", nullable),
+        "Boolean" => ("gboolean", "gboolean", false),
+        "Int32" => ("gint", "gint", false),
+        "UInt32" => ("guint", "guint", false),
+        "Double" => ("gdouble", "gdouble", false),
+        _ => throw new InvalidOperationException($"Unsupported native component property kind '{kind}'.")
+    };
+
+    private static bool IsNativeMemberName(string value) => value.Length > 0 &&
+        value[0] is >= 'a' and <= 'z' &&
+        value.All(character => character is >= 'a' and <= 'z' or >= '0' and <= '9' or '-') &&
+        !value.Contains("--", StringComparison.Ordinal) && value[^1] != '-';
 
     private static IEnumerable<INamedTypeSymbol> GetTypesRecursively(INamespaceSymbol namespaceSymbol)
     {

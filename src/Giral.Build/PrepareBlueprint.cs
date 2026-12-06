@@ -33,9 +33,9 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
             var metadataDirectory = Path.Combine(output, "metadata");
             Directory.CreateDirectory(compiledDirectory);
             Directory.CreateDirectory(metadataDirectory);
-            var typelibPaths = TypelibFiles.Select(item => ResolveItem(item, project)).ToArray();
+            var typelibPaths = TypelibFiles.Select(item => ResolveItem(item, project)).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
             var managedTypes = ReadTypeMap(TypeMapFiles, project);
-            var typelibFingerprint = string.Join("\n", typelibPaths.OrderBy(path => path, PathComparer).Select(path => path + ":" + (File.Exists(path) ? Hash(File.ReadAllBytes(path)) : "missing")));
+            var typelibFingerprint = string.Join("\n", typelibPaths.Select(path => path + ":" + (File.Exists(path) ? Hash(File.ReadAllBytes(path)) : "missing")));
             var blueprintCompilerFingerprint = FileFingerprint(BlueprintCompiler);
             var typeMapFingerprint = string.Join("\n", managedTypes.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Key + "=" + pair.Value));
             var typelibDirectories = typelibPaths.Select(path => Path.GetDirectoryName(path)!).Distinct(PathComparer).ToArray();
@@ -105,7 +105,7 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
             StableWrite(manifest, Encoding.UTF8.GetBytes(manifestText));
             var resourceInputs = string.Join("\n", records.Select(r => r.Logical + ":" + Hash(File.ReadAllBytes(r.RuntimeXmlPath))))
                 + "\n" + string.Join("\n", assetRecords.Select(a => a.Logical + ":" + Hash(File.ReadAllBytes(a.Source))));
-            var resourceFingerprint = Hash(Encoding.UTF8.GetBytes(manifestText + "\n" + FileFingerprint(ResourceCompiler) + "\n" + resourceInputs));
+            var resourceFingerprint = Hash(Encoding.UTF8.GetBytes(manifestText + "\n" + FileFingerprint(ResourceCompiler) + "\n" + typelibFingerprint + "\n" + resourceInputs));
             var resourceStamp = resource + ".hash";
             if (!File.Exists(resource) || !File.Exists(resourceStamp) || File.ReadAllText(resourceStamp) != resourceFingerprint)
             {
@@ -139,9 +139,11 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
     private static Dictionary<string, string> ReadTypeMap(IEnumerable<ITaskItem> files, string project)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var seenPaths = new HashSet<string>(PathComparer);
         foreach (var item in files)
         {
             var path = ResolveItem(item, project);
+            if (!seenPaths.Add(path)) continue;
             if (!File.Exists(path)) throw new FileNotFoundException($"Native model type map '{path}' was not found.", path);
             foreach (var line in File.ReadLines(path))
             {

@@ -242,6 +242,28 @@ if dotnet build samples/Giral.Gallery/Giral.Gallery.csproj --no-restore >"$work/
 fi
 rm samples/Giral.Gallery/InvalidComponent.blp
 
+cat > samples/Giral.Hello/InvalidClosure.blp <<'EOF'
+using Gtk 4.0;
+Gtk.Box {
+  Gtk.Label source { label: "Text"; }
+  Gtk.Label { label: bind $WrongType(source.label) as <string>; }
+}
+EOF
+cat > samples/Giral.Hello/InvalidClosure.cs <<'EOF'
+using Giral;
+[View]
+abstract partial class InvalidClosure : View<Gtk.Box>
+{
+    private static string WrongType(int value) => value.ToString();
+}
+EOF
+if dotnet build samples/Giral.Hello/Giral.Hello.csproj --no-restore >"$work/invalid-closure.log" 2>&1 ||
+   ! grep -Eq 'error GIRAL026:.*WrongType' "$work/invalid-closure.log"; then
+  echo 'computed expression with a wrong C ABI did not produce the closure diagnostic' >&2
+  cat "$work/invalid-closure.log" >&2
+  exit 1
+fi
+
 cat > samples/Giral.Gallery/UnsupportedNativeContract.cs <<'EOF'
 [assembly: Giral.ProjectModel(typeof(UnsupportedNativeContract), "GalleryModels", "Unsupported")]
 internal sealed class UnsupportedNativeContract

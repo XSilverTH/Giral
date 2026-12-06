@@ -1,17 +1,21 @@
 using Giral;
+using Giral.Controls;
 using System.Runtime.InteropServices;
 
 internal static partial class ComponentChecks
 {
-    internal static async Task RunAsync(IUiDispatcher dispatcher)
+    internal static void Run(Gtk.Label galleryStatus, IUiDispatcher dispatcher)
     {
         dispatcher.VerifyAccess();
 
-        using var managed = Badge.NewWithProperties([]);
+        using var argument = new GObject.ConstructArgument("caption-text", new GObject.Value("Managed caption"));
+        using var managed = Badge.Create(argument);
         using var builder = Gtk.Builder.New();
         builder.AddFromString("""
             <interface>
-              <object class="GiralGalleryControlsBadge" id="native"/>
+              <object class="GiralGalleryControlsBadge" id="native">
+                <property name="caption-text">Native caption</property>
+              </object>
             </interface>
             """, -1);
         using var native = builder.GetObject("native") as Badge
@@ -20,30 +24,53 @@ internal static partial class ComponentChecks
             "Gtk.Builder did not return the shared managed wrapper for the native Badge instance.");
         Require(!ReferenceEquals(managed, native),
             "Managed and Gtk.Builder construction unexpectedly shared a Badge instance.");
-        Require(managed.Caption.GetLabel() == "Caption" && native.Caption.GetLabel() == "Caption",
-            "A Badge template caption was not initialized.");
+        Require(managed.Caption.GetLabel() == "Managed caption" && native.Caption.GetLabel() == "Native caption",
+            "A native construct property did not reach the composite template binding.");
         Require(managed.Toggle.GetLabel() == "Toggle" && native.Toggle.GetLabel() == "Toggle",
             "A Badge template button was not initialized.");
 
-        var buttonType = Gtk.Button.GetGType();
-        using var buttonValue = new GObject.Value(buttonType);
-        buttonValue.SetObject(managed.Toggle);
-        Emit(buttonValue.Handle, GObject.Functions.SignalLookup("clicked", buttonType), 0, 0);
-        Require(managed.Caption.GetLabel() == "Toggled" && native.Caption.GetLabel() == "Caption",
-            "The native template signal did not reach the correct managed component and sender.");
+        var calls = 0;
+        GObject.SignalHandler<Badge> handler = (sender, _) =>
+        {
+            if (ReferenceEquals(sender, managed))
+                calls++;
+        };
+        managed.OnToggled += handler;
+        Click(managed.Toggle);
+        Require(managed.Caption.GetLabel() == "Toggled" && native.Caption.GetLabel() == "Native caption" && calls == 1,
+            "The template callback did not update the native property and emit the component signal.");
+        managed.OnToggled -= handler;
+        native.CaptionText = "Changed via managed property";
+        Require(native.Caption.GetLabel() == "Changed via managed property" && managed.CaptionText == "Toggled",
+            "Writing the managed property did not update its own native binding.");
 
-        managed.Caption.SetLabel("Managed caption");
-        managed.Toggle.SetLabel("Managed button");
-        Require(native.Caption.GetLabel() == "Caption" && native.Toggle.GetLabel() == "Toggle",
-            "Changing managed Badge children changed native Badge state.");
+        using var derived = FeaturedBadge.Create(argument);
+        Require(IsFloating(derived.Handle) == 0 && derived.Caption.GetLabel() == "Managed caption" &&
+            derived.FeatureIndicator.GetLabel() == "Featured · Managed caption",
+            "A derived template did not initialize its base and derived children or retained a floating reference.");
 
-        native.Caption.SetLabel("Native caption");
-        native.Toggle.SetLabel("Native button");
-        Require(managed.Caption.GetLabel() == "Managed caption" && managed.Toggle.GetLabel() == "Managed button",
-            "Changing native Badge children changed managed Badge state.");
-
-        await dispatcher.InvokeAsync(() => dispatcher.VerifyAccess());
+        if (galleryStatus.GetPrevSibling() is not Gtk.Box slot ||
+            slot.GetFirstChild() is not FeaturedBadge { CaptionText: "Library badge" } galleryBadge ||
+            galleryBadge.GetNextSibling() is not Gtk.Label { } mirror || mirror.GetLabel() != "Library badge" ||
+            mirror.GetNextSibling() is not Gtk.Label { } computed || computed.GetLabel() != "Formatted badge: Library badge")
+            throw new InvalidOperationException("The consuming project's strict Blueprint did not build or bind the referenced component.");
+        Click(galleryBadge.Toggle);
+        Require(galleryStatus.GetLabel() == "Component: Toggled" && mirror.GetLabel() == "Toggled" &&
+            computed.GetLabel() == "Formatted badge: Toggled" &&
+            galleryBadge.FeatureIndicator.GetLabel() == "Featured · Toggled",
+            "The consuming Blueprint did not receive the native custom signal and property change.");
     }
+
+    private static void Click(Gtk.Button button)
+    {
+        var type = Gtk.Button.GetGType();
+        using var value = new GObject.Value(type);
+        value.SetObject(button);
+        Emit(value.Handle, GObject.Functions.SignalLookup("clicked", type), 0, 0);
+    }
+
+    [LibraryImport("libgobject-2.0.so.0", EntryPoint = "g_object_is_floating")]
+    private static partial int IsFloating(GObject.Internal.ObjectHandle instance);
 
     [LibraryImport("libgobject-2.0.so.0", EntryPoint = "g_signal_emitv")]
     private static partial void Emit(GObject.Internal.ValueHandle values, uint signal, uint detail, nint result);

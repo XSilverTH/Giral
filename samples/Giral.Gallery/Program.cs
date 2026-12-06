@@ -90,6 +90,11 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
 
     private void OnCollectionFilter() => collection?.ToggleFilter();
 
+    private void OnTemplateBadgeToggled() =>
+        GalleryStatus.SetLabel($"Component: {TemplateBadge.CaptionText}");
+
+    private static string FormatBadge(string caption) => $"Formatted badge: {caption}";
+
     private void OnIncrement()
     {
         incrementCount++;

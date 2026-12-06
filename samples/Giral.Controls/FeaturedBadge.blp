@@ -1,0 +1,7 @@
+using Gtk 4.0;
+
+template $GiralGalleryControlsFeaturedBadge : $GiralGalleryControlsBadge {
+    Gtk.Label FeatureIndicator {
+        label: bind $FormatFeature(template.caption-text) as <string>;
+    }
+}

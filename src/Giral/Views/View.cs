@@ -52,6 +52,7 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
     }
 
     protected abstract void BindBlueprint(Gtk.Builder builder);
+    protected virtual void ConfigureBuilder(Gtk.Builder builder) { }
 
     protected virtual void RegisterBlueprintTypes() { }
 
@@ -110,6 +111,7 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
 
             RegisterBlueprintTypes();
             builder = Gtk.Builder.New();
+            ConfigureBuilder(builder);
             builder.AddFromResource(blueprint.ResourcePath);
             builtRoot = builder.GetObject(blueprint.RootId) as Gtk.Widget
                 ?? throw new InvalidOperationException($"Root object '{blueprint.RootId}' is missing or is not a Gtk.Widget.");

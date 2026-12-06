@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Giral.Adwaita/Giral.Adwaita.csproj" />
+    <ProjectReference Include="../Giral.Controls/Giral.Controls.csproj" />
   </ItemGroup>
 </Project>
