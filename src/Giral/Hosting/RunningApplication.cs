@@ -5,7 +5,7 @@ namespace Giral;
 public sealed class RunningApplication
 {
     private enum State { Created, Starting, Running, Stopping, Stopped }
-    private sealed record OwnedWindow(AsyncServiceScope Scope, IWindowSource Controller);
+    private sealed record OwnedWindow(AsyncServiceScope Scope, IWindowSource Controller, LifetimeScope Lifetime);
     private sealed class SignalRelay(RunningApplication target)
     {
         public RunningApplication? Target { get; set; } = target;
@@ -87,13 +87,17 @@ public sealed class RunningApplication
             throw new InvalidOperationException("Windows can only be opened while the application is running.");
         var factory = builder.WindowFactory ?? throw new InvalidOperationException("No main window has been configured.");
         var scope = root!.CreateAsyncScope();
+        var lifetime = new LifetimeScope();
         Gtk.Window? window = null;
         IWindowSource? controller = null;
         try
         {
             controller = factory(scope.ServiceProvider);
+            var managed = controller as IManagedView;
+            managed?.AttachContext(new ViewContext(scope.ServiceProvider, lifetime, dispatcher!));
             window = controller.CreateWindow();
-            windows.Add(window, new OwnedWindow(scope, controller));
+            managed?.Activate();
+            windows.Add(window, new OwnedWindow(scope, controller, lifetime));
             window.Application = application;
             window.Present();
             return window;
@@ -105,7 +109,7 @@ public sealed class RunningApplication
                 windows.Remove(window);
                 try { window.Destroy(); } catch (Exception ex) { Report(ex); }
             }
-            windowClosures.Add(CloseWindowAsync(scope, controller));
+            windowClosures.Add(CloseWindowAsync(scope, controller, lifetime));
             throw;
         }
     }
@@ -188,11 +192,11 @@ public sealed class RunningApplication
     {
         if (!windows.Remove(args.Window, out var owned)) return;
         windowClosures.RemoveAll(task => task.IsCompleted);
-        windowClosures.Add(CloseWindowAsync(owned.Scope, owned.Controller));
+        windowClosures.Add(CloseWindowAsync(owned.Scope, owned.Controller, owned.Lifetime));
         if (windows.Count == 0) RequestStop();
     });
 
-    private async Task CloseWindowAsync(AsyncServiceScope scope, IWindowSource? controller)
+    private async Task CloseWindowAsync(AsyncServiceScope scope, IWindowSource? controller, LifetimeScope lifetime)
     {
         await Task.Yield();
         // Microsoft DI may dispose subsequent services on a worker after its first async await.
@@ -204,6 +208,9 @@ public sealed class RunningApplication
             else if (controller is IDisposable synchronous)
                 synchronous.Dispose();
         }
+        catch (Exception ex) { Fail(ex); }
+
+        try { await lifetime.DisposeAsync(); }
         catch (Exception ex) { Fail(ex); }
 
         try { await scope.DisposeAsync(); }
@@ -219,7 +226,7 @@ public sealed class RunningApplication
             foreach (var (window, owned) in windows.ToArray())
             {
                 windows.Remove(window);
-                windowClosures.Add(CloseWindowAsync(owned.Scope, owned.Controller));
+                windowClosures.Add(CloseWindowAsync(owned.Scope, owned.Controller, owned.Lifetime));
             }
             await Task.WhenAll(windowClosures.ToArray());
             if (root is not null)

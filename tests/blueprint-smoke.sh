@@ -227,6 +227,21 @@ if dotnet build samples/Giral.Gallery/Giral.Gallery.csproj --no-restore >"$work/
 fi
 rm samples/Giral.Gallery/InvalidNativeBinding.blp
 
+# Native components participate in strict Blueprint validation as well.
+cat > samples/Giral.Gallery/InvalidComponent.blp <<'EOF'
+using Gtk 4.0;
+using GalleryControls 1.0;
+
+GalleryControls.Badge { not-a-component-property: "invalid"; }
+EOF
+if dotnet build samples/Giral.Gallery/Giral.Gallery.csproj --no-restore >"$work/invalid-component.log" 2>&1 ||
+   ! grep -Eq 'error.*not-a-component-property' "$work/invalid-component.log"; then
+  echo 'strict Blueprint component metadata did not reject an unknown property' >&2
+  cat "$work/invalid-component.log" >&2
+  exit 1
+fi
+rm samples/Giral.Gallery/InvalidComponent.blp
+
 cat > samples/Giral.Gallery/UnsupportedNativeContract.cs <<'EOF'
 [assembly: Giral.ProjectModel(typeof(UnsupportedNativeContract), "GalleryModels", "Unsupported")]
 internal sealed class UnsupportedNativeContract

@@ -1,6 +1,7 @@
 using Gtk 4.0;
 using Adw 1;
 using GalleryModels 1.0;
+using GalleryControls 1.0;
 
 GalleryModels.Form model {}
 
@@ -67,6 +68,12 @@ Adw.ApplicationWindow {
         vexpand: true;
         propagate-natural-height: false;
         child: Gtk.ListView gallery_list {};
+      }
+      Gtk.Box {
+        orientation: horizontal;
+        spacing: 12;
+        GalleryControls.Badge template_badge {}
+        Gtk.Box composed_panel_slot {}
       }
       Gtk.Label gallery_status {
         label: "Giral Gallery";

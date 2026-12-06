@@ -1,0 +1,11 @@
+using Gtk 4.0;
+
+template $GiralGalleryControlsBadge : Gtk.Box {
+  Gtk.Label caption {
+    label: "Caption";
+  }
+  Gtk.Button toggle {
+    label: "Toggle";
+    clicked => $OnToggle();
+  }
+}

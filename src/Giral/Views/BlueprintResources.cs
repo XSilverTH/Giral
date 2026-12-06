@@ -23,12 +23,7 @@ internal static class BlueprintResources
                 return;
             }
 
-            using var stream = assembly.GetManifestResourceStream("Giral.gresource")
-                ?? throw new InvalidOperationException($"Assembly '{assembly.GetName().Name}' does not contain Giral.gresource.");
-            using var memory = new MemoryStream();
-            stream.CopyTo(memory);
-            using var bytes = GLib.Bytes.New(memory.ToArray());
-            var resource = Gio.Resource.NewFromData(bytes);
+            var resource = Load(assembly);
             try
             {
                 resource.Register();
@@ -40,6 +35,16 @@ internal static class BlueprintResources
                 throw;
             }
         }
+    }
+
+    internal static Gio.Resource Load(Assembly assembly)
+    {
+        using var stream = assembly.GetManifestResourceStream("Giral.gresource")
+            ?? throw new InvalidOperationException($"Assembly '{assembly.GetName().Name}' does not contain Giral.gresource.");
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        using var bytes = GLib.Bytes.New(memory.ToArray());
+        return Gio.Resource.NewFromData(bytes);
     }
 
     public static void Release(Assembly assembly)

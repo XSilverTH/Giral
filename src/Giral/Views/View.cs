@@ -4,7 +4,7 @@ namespace Giral;
 
 public readonly record struct ViewBlueprint(Assembly Assembly, string ResourcePath, string RootId);
 
-public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.Widget
+public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widget
 {
     private readonly int creationThreadId = Environment.CurrentManagedThreadId;
     private TRoot? root;
@@ -13,6 +13,7 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
     private bool disposed;
     private bool resourcesRetained;
     private Task? releaseTask;
+    private ViewContext? context;
 
     protected View()
     {
@@ -23,6 +24,8 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
     protected LifetimeScope Lifetime { get; }
 
     protected LifetimeScope BindingLifetime { get; private set; }
+    protected ViewContext Context => context
+        ?? throw new InvalidOperationException("A view context has not been attached.");
 
     protected LifetimeScope? ActivationLifetime { get; private set; }
 
@@ -36,6 +39,16 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
             EnsureThread();
             return root ?? throw new InvalidOperationException("The view has not been initialized.");
         }
+    }
+
+    /// <summary>Attaches the dependency context before the view is built. The caller owns the view.</summary>
+    public void AttachContext(ViewContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        EnsureUsable();
+        if (this.context is not null || initialized || initializing)
+            throw new InvalidOperationException("A view context can only be attached once, before initialization.");
+        this.context = new ViewContext(context, Lifetime);
     }
 
     protected abstract void BindBlueprint(Gtk.Builder builder);
@@ -132,6 +145,8 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
             InitializeBlueprint();
         return Root;
     }
+    public Gtk.Widget CreateRoot() => CreateWidget();
+
 
     public ValueTask DisposeAsync()
     {
@@ -191,6 +206,7 @@ public abstract partial class View<TRoot> : IAsyncDisposable where TRoot : Gtk.W
             finally
             {
                 root = null;
+                context = null;
                 initialized = false;
                 ActivationLifetime = null;
                 if (resourcesRetained)

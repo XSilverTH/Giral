@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 var builder = AdwaitaApplication.CreateBuilder("org.giral.Gallery", args);
 builder.Services.AddScoped<GalleryScope>();
 builder.Services.AddScoped<GalleryForm>();
+builder.Services.AddScoped<CompositionProbe>();
 builder.UseMainWindow<MainWindow>().UseCommandLine(RouteCommand);
 return builder.Build().Run();
 
@@ -41,6 +42,8 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
         _ = scope;
         GalleryStatus.SetLabel("Giral Gallery · Blueprint view ready");
         collection = GalleryCollection.Attach(GalleryList, CollectionFilterButton, Lifetime, dispatcher);
+        var child = new ChildViewHost(ComposedPanelSlot, Context.With(new CompositionMarker("Context-owned child")));
+        Lifetime.Run(async token => { await child.ShowAsync<ChildPanel>(token); });
         var actions = ActionScope.ForWidget(Root, "gallery", Lifetime, dispatcher);
         actions.AddAsync("preview", async cancellationToken =>
         {

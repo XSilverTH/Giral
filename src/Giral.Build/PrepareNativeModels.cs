@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Xml.Linq;
 using Microsoft.Build.Framework;
 using Microsoft.Build.Utilities;
 using Microsoft.CodeAnalysis;
@@ -47,22 +48,43 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             var compilation = CSharpCompilation.Create("Giral.NativeModels", syntaxTrees, metadataReferences,
                 new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
             var models = NativeModelSchema.Read(compilation);
+            var components = NativeComponentSchema.Read(compilation);
             var expected = new HashSet<string>(PathComparer);
             var typelibPaths = new List<string>();
 
-            if (models.Count != 0)
+            if (models.Count != 0 || components.Count != 0)
             {
-                var generatedSource = NativeModelEmitter.Emit(models);
-                var typeMap = string.Join("\n", models.OrderBy(model => "Giral" + model.Namespace + model.Name, StringComparer.Ordinal)
-                    .Select(model => $"Giral{model.Namespace}{model.Name}\tGiral.Generated.{model.Namespace}.{model.Name}Projection")) + "\n";
-                StableWrite(compilePath, Encoding.UTF8.GetBytes(generatedSource));
-                StableWrite(mapPath, Encoding.UTF8.GetBytes(typeMap));
-                expected.UnionWith([compilePath, mapPath]);
+                if (models.Count != 0)
+                {
+                    StableWrite(compilePath, Encoding.UTF8.GetBytes(NativeModelEmitter.Emit(models)));
+                    expected.Add(compilePath);
+                    CompileFiles = [new TaskItem(compilePath)];
+                }
+                else if (File.Exists(compilePath))
+                    File.Delete(compilePath);
+
+                var typeMapEntries = models.Select(model => ($"Giral{model.Namespace}{model.Name}", $"Giral.Generated.{model.Namespace}.{model.Name}Projection"))
+                    .Concat(components.Select(component => (component.NativeType, component.ManagedType)))
+                    .OrderBy(entry => entry.Item1, StringComparer.Ordinal);
+                StableWrite(mapPath, Encoding.UTF8.GetBytes(string.Join("\n", typeMapEntries.Select(entry => $"{entry.Item1}\t{entry.Item2}")) + "\n"));
+                expected.Add(mapPath);
+                TypeMapFiles = [new TaskItem(mapPath)];
+
+                var girs = new SortedDictionary<string, string>(StringComparer.Ordinal);
+                foreach (var (girNamespace, girText) in NativeModelSchema.CreateGirs(models))
+                    girs.Add(girNamespace, girText);
+                foreach (var (girNamespace, girText) in NativeComponentSchema.CreateGirs(components))
+                {
+                    if (girs.TryGetValue(girNamespace, out var existing))
+                        girs[girNamespace] = MergeGirs(girNamespace, existing, girText);
+                    else
+                        girs.Add(girNamespace, girText);
+                }
                 var toolFingerprint = FileFingerprint(GirCompiler);
                 var compilerFingerprint = Encoding.UTF8.GetBytes(toolFingerprint);
-                foreach (var (modelNamespace, girText) in NativeModelSchema.CreateGirs(models))
+                foreach (var (girNamespace, girText) in girs)
                 {
-                    var stem = modelNamespace + "-1.0";
+                    var stem = girNamespace + "-1.0";
                     var girPath = Path.Combine(typelibDirectory, stem + ".gir");
                     var typelibPath = Path.Combine(typelibDirectory, stem + ".typelib");
                     var stampPath = Path.Combine(typelibDirectory, stem + ".hash");
@@ -78,8 +100,6 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
                     }
                     typelibPaths.Add(typelibPath);
                 }
-                CompileFiles = [new TaskItem(compilePath)];
-                TypeMapFiles = [new TaskItem(mapPath)];
                 TypelibFiles = typelibPaths.OrderBy(path => path, PathComparer).Select(path => new TaskItem(path)).ToArray();
             }
             else
@@ -99,6 +119,39 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             return false;
         }
     }
+
+    private static string MergeGirs(string girNamespace, string firstText, string secondText)
+    {
+        XNamespace gir = "http://www.gtk.org/introspection/core/1.0";
+        XNamespace c = "http://www.gtk.org/introspection/c/1.0";
+        var first = XDocument.Parse(firstText);
+        var second = XDocument.Parse(secondText);
+        var repository = first.Root ?? throw new InvalidOperationException($"GIR for namespace '{girNamespace}' has no repository.");
+        var otherRepository = second.Root ?? throw new InvalidOperationException($"GIR for namespace '{girNamespace}' has no repository.");
+        var ns = repository.Element(gir + "namespace") ?? throw new InvalidOperationException($"GIR for namespace '{girNamespace}' has no namespace element.");
+        var otherNs = otherRepository.Element(gir + "namespace") ?? throw new InvalidOperationException($"GIR for namespace '{girNamespace}' has no namespace element.");
+        if ((string?)ns.Attribute("version") != (string?)otherNs.Attribute("version"))
+            throw new InvalidOperationException($"Cannot merge incompatible GIR versions for namespace '{girNamespace}'.");
+
+        foreach (var include in otherRepository.Elements(gir + "include"))
+            if (!repository.Elements(gir + "include").Any(existing =>
+                    (string?)existing.Attribute("name") == (string?)include.Attribute("name") &&
+                    (string?)existing.Attribute("version") == (string?)include.Attribute("version")))
+                repository.Add(new XElement(include));
+
+        var nativeTypes = new HashSet<string>(ns.Elements().Select(element => (string?)element.Attribute(c + "type")).OfType<string>(), StringComparer.Ordinal);
+        var girNames = new HashSet<string>(ns.Elements().Select(element => (string?)element.Attribute("name")).OfType<string>(), StringComparer.Ordinal);
+        foreach (var element in otherNs.Elements())
+        {
+            var nativeType = (string?)element.Attribute(c + "type");
+            var name = (string?)element.Attribute("name");
+            if ((nativeType is not null && !nativeTypes.Add(nativeType)) || (name is not null && !girNames.Add(name)))
+                throw new InvalidOperationException($"Cannot merge GIR namespace '{girNamespace}': duplicate native class '{nativeType ?? name}'.");
+            ns.Add(new XElement(element));
+        }
+        return first.ToString(SaveOptions.DisableFormatting) + "\n";
+    }
+
 
     private void RunCompiler(string gir, string typelib, string workingDirectory)
     {

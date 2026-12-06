@@ -38,7 +38,8 @@ internal static class ProjectionGeneration
     {
         bindings = new List<Binding>();
         var mapped = documentRoot.DescendantsAndSelf()
-            .Where(e => e.Name.LocalName == "object" && e.Attribute("giral-managed") != null)
+            .Where(e => e.Name.LocalName == "object" && (string?)e.Attribute("giral-managed") is { } name &&
+                        !ViewGenerator.IsNativeComponent(compilation.GetTypeByMetadataName(name)))
             .ToArray();
         if (mapped.Length == 0)
             return true;
