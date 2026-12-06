@@ -34,11 +34,13 @@ static int RouteCommand(RunningApplication app, string[] arguments)
 internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, IUiDispatcher dispatcher) : Window<Adw.ApplicationWindow, GalleryForm>(form)
 {
     private int incrementCount;
+    private GalleryCollection? collection;
 
     protected override void OnInitialized()
     {
         _ = scope;
         GalleryStatus.SetLabel("Giral Gallery · Blueprint view ready");
+        collection = GalleryCollection.Attach(GalleryList, CollectionFilterButton, Lifetime, dispatcher);
         var actions = ActionScope.ForWidget(Root, "gallery", Lifetime, dispatcher);
         actions.AddAsync("preview", async cancellationToken =>
         {
@@ -79,6 +81,11 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
 
     private ValueTask OnReplaceForm() =>
         ReplaceViewModelAsync(new GalleryForm { Query = "Replacement" });
+    private void OnCollectionReset() => collection?.Reset();
+
+    private void OnCollectionReplace() => collection?.ReplaceRecords();
+
+    private void OnCollectionFilter() => collection?.ToggleFilter();
 
     private void OnIncrement()
     {

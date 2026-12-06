@@ -46,6 +46,28 @@ Adw.ApplicationWindow {
         label: "Preview";
         action-name: "gallery.preview";
       }
+      Gtk.Box {
+        orientation: horizontal;
+        spacing: 6;
+        Gtk.Button collection_reset_button {
+          label: "Reset collection";
+          clicked => $OnCollectionReset();
+        }
+        Gtk.Button collection_replace_button {
+          label: "Replace records";
+          clicked => $OnCollectionReplace();
+        }
+        Gtk.Button collection_filter_button {
+          label: "Filter engineering";
+          clicked => $OnCollectionFilter();
+        }
+      }
+      Gtk.ScrolledWindow {
+        height-request: 220;
+        vexpand: true;
+        propagate-natural-height: false;
+        child: Gtk.ListView gallery_list {};
+      }
       Gtk.Label gallery_status {
         label: "Giral Gallery";
         notify::label => $OnStatusChanged();

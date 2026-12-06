@@ -1,0 +1,105 @@
+namespace Giral;
+
+/// <summary>Creates native GTK filter and sorter models over collection rows.</summary>
+public static class CollectionTransforms
+{
+    /// <summary>Filters collection rows. Reused rows whose filter keys change require explicit filter invalidation.</summary>
+    /// <remarks>Call <c>GetFilter().Changed(Gtk.FilterChange.Different)</c> after changing a filter key on a reused row.</remarks>
+    public static Gtk.FilterListModel Filter<T>(Gio.ListModel source, Func<T, bool> accept, LifetimeScope lifetime)
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(accept);
+        ArgumentNullException.ThrowIfNull(lifetime);
+        if (!lifetime.IsActive) throw new ObjectDisposedException(nameof(LifetimeScope));
+        lifetime.VerifyAccess();
+
+        var relay = new FilterRelay<T>(lifetime, accept);
+        var filter = Gtk.CustomFilter.New(relay.Invoke);
+        var model = Gtk.FilterListModel.New(source, filter);
+        lifetime.OnRelease(() =>
+        {
+            relay.Detach();
+            model.SetFilter(null);
+            model.SetModel(null);
+        });
+        return model;
+    }
+
+    /// <summary>Sorts collection rows. Reused rows whose sort keys change require explicit sorter invalidation.</summary>
+    /// <remarks>Call <c>GetSorter().Changed(Gtk.SorterChange.Different)</c> after changing a sort key on a reused row.</remarks>
+    public static Gtk.SortListModel Sort<T>(Gio.ListModel source, Comparison<T> compare, LifetimeScope lifetime)
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(compare);
+        ArgumentNullException.ThrowIfNull(lifetime);
+        if (!lifetime.IsActive) throw new ObjectDisposedException(nameof(LifetimeScope));
+        lifetime.VerifyAccess();
+
+        var relay = new SortRelay<T>(lifetime, compare);
+        var sorter = Gtk.CustomSorter.New<CollectionRow>(relay.Invoke);
+        var model = Gtk.SortListModel.New(source, sorter);
+        lifetime.OnRelease(() =>
+        {
+            relay.Detach();
+            model.SetSorter(null);
+            model.SetModel(null);
+        });
+        return model;
+    }
+
+    private sealed class FilterRelay<T>(LifetimeScope owner, Func<T, bool> predicate)
+        where T : class
+    {
+        private LifetimeScope? owner = owner;
+        private Func<T, bool>? predicate = predicate;
+
+        public bool Invoke(GObject.Object item)
+        {
+            var activeOwner = owner;
+            var activePredicate = predicate;
+            if (activeOwner is null || activePredicate is null || item is not CollectionRow row || row.Item is not T value)
+                return false;
+            try { return activePredicate(value); }
+            catch (Exception error)
+            {
+                activeOwner.Report(error);
+                return false;
+            }
+        }
+
+        public void Detach()
+        {
+            predicate = null;
+            owner = null;
+        }
+    }
+
+    private sealed class SortRelay<T>(LifetimeScope owner, Comparison<T> comparison)
+        where T : class
+    {
+        private LifetimeScope? owner = owner;
+        private Comparison<T>? comparison = comparison;
+
+        public int Invoke(CollectionRow left, CollectionRow right)
+        {
+            var activeOwner = owner;
+            var activeComparison = comparison;
+            if (activeOwner is null || activeComparison is null || left.Item is not T leftValue || right.Item is not T rightValue)
+                return 0;
+            try { return activeComparison(leftValue, rightValue); }
+            catch (Exception error)
+            {
+                activeOwner.Report(error);
+                return 0;
+            }
+        }
+
+        public void Detach()
+        {
+            comparison = null;
+            owner = null;
+        }
+    }
+}
