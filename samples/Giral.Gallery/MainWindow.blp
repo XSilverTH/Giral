@@ -12,8 +12,31 @@ Adw.ApplicationWindow {
   close-request => $OnCloseRequest();
   content: Adw.ToolbarView {
     [top]
-    Adw.HeaderBar {}
-    content: Gtk.Box {
+    Adw.HeaderBar {
+      [end]
+      Gtk.MenuButton {
+        label: "Desktop";
+        popover: Gtk.Popover {
+          child: Gtk.Box {
+            orientation: vertical;
+            spacing: 6;
+            Gtk.Button {
+              label: "Show toast";
+              clicked => $OnDesktopToast();
+            }
+            Gtk.Button {
+              label: "Ask for confirmation";
+              clicked => $OnDesktopConfirm();
+            }
+            Gtk.Button {
+              label: "Choose a file";
+              clicked => $OnDesktopPick();
+            }
+          };
+        };
+      }
+    }
+    content: Adw.ToastOverlay gallery_toasts { child: Gtk.Box {
       orientation: vertical;
       spacing: 12;
       margin-top: 24;
@@ -101,8 +124,9 @@ Adw.ApplicationWindow {
       }
       Gtk.Label gallery_status {
         label: "Giral Gallery";
+        styles ["giral-gallery-status"]
         notify::label => $OnStatusChanged();
       }
-    };
+    }; };
   };
 }

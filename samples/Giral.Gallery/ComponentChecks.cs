@@ -61,7 +61,7 @@ internal static partial class ComponentChecks
             "The consuming Blueprint did not receive the native custom signal and property change.");
     }
 
-    private static void Click(Gtk.Button button)
+    internal static void Click(Gtk.Button button)
     {
         var type = Gtk.Button.GetGType();
         using var value = new GObject.Value(type);

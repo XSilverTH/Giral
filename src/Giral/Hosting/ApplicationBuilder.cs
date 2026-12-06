@@ -15,6 +15,8 @@ public sealed class ApplicationBuilder
         ApplicationId = applicationId;
         Args = args;
         ApplicationFactory = factory;
+        Metadata = new ApplicationMetadata(applicationId);
+        Services.AddSingleton(Metadata);
     }
 
     public IServiceCollection Services { get; } = new ServiceCollection();
@@ -24,6 +26,11 @@ public sealed class ApplicationBuilder
     internal Func<string, Gio.ApplicationFlags, Gtk.Application> ApplicationFactory { get; }
     internal Func<IServiceProvider, IWindowSource>? WindowFactory => windowFactory;
     internal Func<RunningApplication, string[], int>? CommandLineHandler { get; private set; }
+    internal ApplicationMetadata Metadata { get; private set; }
+    internal Func<ViewContext, CancellationToken, Task>? Startup { get; private set; }
+    internal Func<ViewContext, Task>? Shutdown { get; private set; }
+    internal Action<Exception>? ErrorHandler { get; private set; }
+    internal Gio.ApplicationFlags Flags { get; private set; }
 
     public ApplicationBuilder UseMainWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
         where T : class, IWindowSource
@@ -36,6 +43,41 @@ public sealed class ApplicationBuilder
     {
         ArgumentNullException.ThrowIfNull(handler);
         CommandLineHandler = handler;
+        return this;
+    }
+
+    public ApplicationBuilder UseMetadata(ApplicationMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        Metadata = metadata;
+        Services.AddSingleton(metadata);
+        return this;
+    }
+
+    public ApplicationBuilder UseStartup(Func<ViewContext, CancellationToken, Task> startup)
+    {
+        ArgumentNullException.ThrowIfNull(startup);
+        Startup = startup;
+        return this;
+    }
+
+    public ApplicationBuilder UseShutdown(Func<ViewContext, Task> shutdown)
+    {
+        ArgumentNullException.ThrowIfNull(shutdown);
+        Shutdown = shutdown;
+        return this;
+    }
+
+    public ApplicationBuilder UseErrorHandler(Action<Exception> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        ErrorHandler = handler;
+        return this;
+    }
+
+    public ApplicationBuilder UseFlags(Gio.ApplicationFlags flags)
+    {
+        Flags = flags;
         return this;
     }
 

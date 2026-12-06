@@ -34,6 +34,8 @@ The Gallery imports its reusable badge from `Giral.Controls` through standard Bl
 
 Typed routes support results, asynchronous guards, native back navigation, retained history, state restoration after recreation, and caches keyed by destination and parameter. `DestinationSelector` handles sibling pages without adding history entries. GTK smoke drives the Gallery's Details and Back controls and covers `Gtk.Stack`, `Adw.NavigationView`, `Adw.ViewStack`, and `Adw.TabView`. Window-owned feature state is lazy, inherited, and disposed after its cancellable work drains.
 
+The Gallery uses async primary startup and shutdown, scoped resource CSS, window metadata, and a native Desktop menu. Smoke tests exercise typed Adwaita responses, dismissal/cancellation, toast disposal, appearance events, GTK window-size restoration, and clipboard round trips on isolated Broadway. GTK file and folder dialogs and URI launches use native cancellable APIs; smoke covers pre-cancellation, not a live portal selection or an external launch.
+
 - [x] Repository and Gallery: centrally versioned .NET 10 solution, GTK and optional Adwaita builder startup, Adw gallery and separate GTK-only example.
 - [ ] Application lifecycle: metadata/ID, initialization, resources, GTypes, CSS/icons, single instance, forwarded commands and statuses, repeated activation, multiple independently scoped windows, async startup/shutdown, exception reporting, native escape hatch.
 - [ ] Build pipeline: discovery and overrides, early C# contract extraction, GType declarations, matching GIR/typelibs, official Blueprint compilation, generator inputs, resources and assets, parallel peer generators, and project-reference metadata.

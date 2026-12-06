@@ -110,6 +110,8 @@ if dbus-run-session -- bash -Eeuo pipefail -c '
   grep -Fxq "smoke: ui-dispatch" "$work/cold-smoke.out" || fail "cold --smoke missed ui-dispatch"
   grep -Fxq "signal: close-request" "$work/cold-smoke.out" || fail "cold --smoke skipped the returning GTK signal"
   grep -Fxq "smoke: async-disposed" "$work/cold-smoke.out" || fail "cold --smoke missed async-disposed"
+  awk "/^gallery: startup ready\$/ { start=NR } /^window: opened\$/ { opened=NR } /^smoke: async-disposed\$/ { window_closed=NR } /^gallery: shutdown complete\$/ { stopped=NR } END { exit !(start && start < opened && opened < window_closed && window_closed < stopped) }" "$work/cold-smoke.out" ||
+    fail "async application startup/window/shutdown ordering was incorrect"
 
   if [[ -n $gtk_app ]]; then
     status_of gtk-smoke "$gtk_app" --smoke
@@ -140,6 +142,10 @@ if dbus-run-session -- bash -Eeuo pipefail -c '
   [[ $status == 0 ]] || fail "primary application exit status was $status, expected 0"
   [[ $(grep -cFx "smoke: async-disposed" "$work/app.log" || true) == 2 ]] ||
     fail "shutdown did not dispose both window scopes"
+  [[ $(grep -cFx "gallery: startup ready" "$work/app.log" || true) == 1 ]] ||
+    fail "a forwarded invocation initialized the primary host more than once"
+  [[ $(grep -cFx "gallery: shutdown complete" "$work/app.log" || true) == 1 ]] ||
+    fail "the primary host did not complete async shutdown exactly once"
   echo "hosting smoke: ok"
 ' _ "$app" "$gtk_app" "$work"; then
   :

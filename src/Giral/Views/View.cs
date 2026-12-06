@@ -111,6 +111,8 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
 
             RegisterBlueprintTypes();
             builder = Gtk.Builder.New();
+            if (context?.TryGet<NativeLocalization>(out var localization) == true)
+                builder.SetTranslationDomain(localization.Domain);
             ConfigureBuilder(builder);
             builder.AddFromResource(blueprint.ResourcePath);
             builtRoot = builder.GetObject(blueprint.RootId) as Gtk.Widget

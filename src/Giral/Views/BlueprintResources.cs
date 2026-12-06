@@ -13,14 +13,14 @@ internal static class BlueprintResources
     private static readonly object Gate = new();
     private static readonly Dictionary<Assembly, Entry> Entries = new();
 
-    public static void Retain(Assembly assembly)
+    public static Gio.Resource Retain(Assembly assembly)
     {
         lock (Gate)
         {
             if (Entries.TryGetValue(assembly, out var existing))
             {
                 checked { existing.References++; }
-                return;
+                return existing.Resource;
             }
 
             var resource = Load(assembly);
@@ -28,6 +28,7 @@ internal static class BlueprintResources
             {
                 resource.Register();
                 Entries.Add(assembly, new Entry(resource));
+                return resource;
             }
             catch
             {

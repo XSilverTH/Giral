@@ -4,6 +4,7 @@ namespace Giral;
 
 public sealed class RunningApplication
 {
+    private sealed record PendingCommand(string[]? Arguments, Action<int>? Complete);
     private enum State { Created, Starting, Running, Stopping, Stopped }
     private sealed record OwnedWindow(AsyncServiceScope Scope, IWindowSource Controller, LifetimeScope Lifetime);
     private sealed class SignalRelay(RunningApplication target)
@@ -13,6 +14,11 @@ public sealed class RunningApplication
 
     private readonly ApplicationBuilder builder;
     private readonly Dictionary<Gtk.Window, OwnedWindow> windows = new();
+    private readonly Queue<PendingCommand> pendingCommands = new();
+    private LifetimeScope? lifetime;
+    private LifetimeScope? startupLifetime;
+    private ViewContext? startupContext;
+    private bool startupComplete;
     private readonly List<Task> windowClosures = new();
     private Gtk.Application? application;
     private SignalRelay? relay;
@@ -31,6 +37,9 @@ public sealed class RunningApplication
 
     internal RunningApplication(ApplicationBuilder builder) => this.builder = builder;
 
+    public ApplicationMetadata Metadata => builder.Metadata;
+    public LifetimeScope Lifetime => lifetime ?? throw new InvalidOperationException("The application lifetime is available after the primary application has started.");
+    public ViewContext StartupContext => startupContext ?? throw new InvalidOperationException("The startup context is available after the primary application has started.");
     public Gtk.Application NativeApplication => application ?? throw new InvalidOperationException("The application has not been run.");
     public IUiDispatcher Dispatcher => state is State.Running or State.Stopping
         ? dispatcher!
@@ -44,7 +53,7 @@ public sealed class RunningApplication
         var previousContext = SynchronizationContext.Current;
         try
         {
-            application = builder.ApplicationFactory(builder.ApplicationId, Gio.ApplicationFlags.HandlesCommandLine);
+            application = builder.ApplicationFactory(builder.ApplicationId, builder.Flags | Gio.ApplicationFlags.HandlesCommandLine);
             if (GLib.Functions.CheckVersion(2, 80, 0) is { } versionError)
                 throw new PlatformNotSupportedException($"Giral command forwarding requires GLib 2.80: {versionError}");
             relay = new SignalRelay(this);
@@ -94,9 +103,11 @@ public sealed class RunningApplication
         {
             controller = factory(scope.ServiceProvider);
             var managed = controller as IManagedView;
-            managed?.AttachContext(new ViewContext(scope.ServiceProvider, lifetime, dispatcher!));
+            managed?.AttachContext(new ViewContext(startupContext!, scope.ServiceProvider, lifetime));
             window = controller.CreateWindow();
             managed?.Activate();
+            if (Metadata.IconId is { Length: > 0 } iconId)
+                window.SetIconName(iconId);
             windows.Add(window, new OwnedWindow(scope, controller, lifetime));
             window.Application = application;
             window.Present();
@@ -144,11 +155,27 @@ public sealed class RunningApplication
                 ValidateScopes = true,
                 ValidateOnBuild = true
             });
-            state = State.Running;
+            lifetime = new LifetimeScope();
+            startupContext = new ViewContext(root, lifetime, dispatcher!);
+            if (root.GetService<NativeLocalization>() is { } localization)
+                startupContext = startupContext.With(localization);
+            if (!string.Equals(Metadata.ApplicationName, builder.ApplicationId, StringComparison.Ordinal))
+                GLib.Functions.SetApplicationName(Metadata.ApplicationName);
+            startupLifetime = lifetime.CreateChild();
+            if (builder.Startup is null)
+                CompleteStartup(null);
+            else
+                RunStartupAsync(builder.Startup);
         });
     }
 
-    private void OnActivate() => Guard(Activate);
+    private void OnActivate()
+    {
+        if (!startupComplete)
+            pendingCommands.Enqueue(new PendingCommand(null, null));
+        else
+            Guard(Activate);
+    }
 
     private int OnCommandLine(Gio.Application.CommandLineSignalArgs args)
     {
@@ -157,24 +184,25 @@ public sealed class RunningApplication
         {
             var argv = command.GetArguments(out _);
             var commandArgs = argv.Skip(1).ToArray();
-            var status = 0;
-            if (commandArgs.Length == 0)
-                Activate();
-            else
-                status = builder.CommandLineHandler?.Invoke(this, commandArgs) ?? 2;
             if (command.IsRemote)
             {
-                command.SetExitStatus(status);
-                command.Done();
+                void Complete(int status)
+                {
+                    command.SetExitStatus(status);
+                    command.Done();
+                }
+                if (startupComplete)
+                    DispatchCommand(new PendingCommand(commandArgs, Complete));
+                else
+                    pendingCommands.Enqueue(new PendingCommand(commandArgs, Complete));
+                return 0;
             }
+
+            if (startupComplete)
+                DispatchCommand(new PendingCommand(commandArgs, null));
             else
-            {
-                exitCode = status;
-                hasExitCode = true;
-                if (windows.Count == 0)
-                    RequestStop();
-            }
-            return status;
+                pendingCommands.Enqueue(new PendingCommand(commandArgs, null));
+            return 0;
         }
         catch (Exception ex)
         {
@@ -186,6 +214,82 @@ public sealed class RunningApplication
             }
             return 1;
         }
+    }
+
+    private void RunStartupAsync(Func<ViewContext, CancellationToken, Task> startup)
+    {
+        startupLifetime!.Run(async token =>
+        {
+            try
+            {
+                await startup(startupContext!, token);
+                CompleteStartup(null);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested && state == State.Stopping)
+            {
+                CompleteStartup(null);
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+                CompleteStartup(ex);
+            }
+        });
+    }
+
+    private void CompleteStartup(Exception? error)
+    {
+        if (startupComplete) return;
+        startupComplete = true;
+        if (error is not null || state is State.Stopping or State.Stopped)
+        {
+            while (pendingCommands.TryDequeue(out var failed))
+                CompleteCommand(failed, 1);
+            return;
+        }
+        state = State.Running;
+        while (pendingCommands.TryDequeue(out var pending))
+            DispatchCommand(pending);
+    }
+
+    private void DispatchCommand(PendingCommand pending)
+    {
+        if (state != State.Running)
+        {
+            CompleteCommand(pending, 1);
+            return;
+        }
+        var status = 0;
+        try
+        {
+            if (pending.Arguments is null || pending.Arguments.Length == 0)
+                Activate();
+            else
+                status = builder.CommandLineHandler?.Invoke(this, pending.Arguments) ?? 2;
+        }
+        catch (Exception ex)
+        {
+            Fail(ex);
+            status = 1;
+        }
+        CompleteCommand(pending, status);
+    }
+
+    private void CompleteCommand(PendingCommand pending, int status)
+    {
+        try
+        {
+            if (pending.Complete is not null)
+                pending.Complete(status);
+            else if (pending.Arguments is not null)
+            {
+                exitCode = status;
+                hasExitCode = true;
+                if (state == State.Running && windows.Count == 0)
+                    RequestStop();
+            }
+        }
+        catch (Exception ex) { Fail(ex); }
     }
 
     private void OnWindowRemoved(Gtk.Application.WindowRemovedSignalArgs args) => Guard(() =>
@@ -221,6 +325,14 @@ public sealed class RunningApplication
     {
         try
         {
+            while (pendingCommands.TryDequeue(out var pending))
+                CompleteCommand(pending, 1);
+
+            if (startupLifetime is not null)
+            {
+                await startupLifetime.DisposeAsync();
+                startupLifetime = null;
+            }
             foreach (var window in windows.Keys.ToArray())
                 try { window.Destroy(); } catch (Exception ex) { Fail(ex); }
             foreach (var (window, owned) in windows.ToArray())
@@ -229,6 +341,18 @@ public sealed class RunningApplication
                 windowClosures.Add(CloseWindowAsync(owned.Scope, owned.Controller, owned.Lifetime));
             }
             await Task.WhenAll(windowClosures.ToArray());
+            if (builder.Shutdown is not null && startupContext is not null)
+            {
+                try { await builder.Shutdown(startupContext); }
+                catch (Exception ex) { Fail(ex); }
+            }
+            if (lifetime is not null)
+            {
+                try { await lifetime.DisposeAsync(); }
+                catch (Exception ex) { Fail(ex); }
+                lifetime = null;
+                startupContext = null;
+            }
             if (root is not null)
             {
                 try { await root.DisposeAsync(); }
@@ -282,8 +406,19 @@ public sealed class RunningApplication
         if (relay is not null) relay.Target = null;
     }
 
-    private static void Report(Exception exception)
+    private void Report(Exception exception)
     {
+        if (builder.ErrorHandler is { } handler)
+        {
+            try { handler(exception); }
+            catch (Exception handlerError)
+            {
+                try { Console.Error.WriteLine($"ERROR [host] {exception}\nError handler failed: {handlerError}"); }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+            return;
+        }
         try { Console.Error.WriteLine($"ERROR [host] {exception}"); }
         catch (IOException) { }
         catch (ObjectDisposedException) { }

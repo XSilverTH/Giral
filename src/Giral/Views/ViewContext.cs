@@ -12,7 +12,12 @@ public sealed class ViewContext
     }
 
     internal ViewContext(ViewContext parent, LifetimeScope lifetime)
-        : this(parent.Services, lifetime, parent.Dispatcher, parent, null, null)
+        : this(parent, parent.Services, lifetime)
+    {
+    }
+
+    internal ViewContext(ViewContext parent, IServiceProvider services, LifetimeScope lifetime)
+        : this(services, lifetime, parent.Dispatcher, parent, null, null)
     {
     }
 

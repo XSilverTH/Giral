@@ -7,7 +7,7 @@ internal static class SmokeChecks
         dispatcher.VerifyAccess();
         if (window is not Adw.ApplicationWindow adwaitaWindow || window.Title != "Giral Gallery" ||
             adwaitaWindow.GetContent() is not Adw.ToolbarView toolbar ||
-            toolbar.GetContent() is not Gtk.Box box ||
+            toolbar.GetContent() is not Adw.ToastOverlay overlay || overlay.GetChild() is not Gtk.Box box ||
             box.GetFirstChild() is not Gtk.Button button ||
             button.GetNextSibling() is not Gtk.Entry entry ||
             entry.GetNextSibling() is not Gtk.Label summary ||
@@ -145,6 +145,7 @@ internal static class SmokeChecks
             await NavigationChecks.RunAsync(dispatcher);
             await CheckGalleryNavigationAsync(label);
             await FeatureChecks.RunAsync(dispatcher);
+            await DesktopChecks.RunAsync(window, dispatcher);
 
             Console.WriteLine("smoke: ui-dispatch");
             window.Close();
