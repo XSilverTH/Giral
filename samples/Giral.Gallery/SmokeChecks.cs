@@ -142,6 +142,9 @@ internal static class SmokeChecks
             await CollectionChecks.RunAsync(window, dispatcher);
             ComponentChecks.Run(label, dispatcher);
             await CompositionChecks.RunAsync(dispatcher);
+            await NavigationChecks.RunAsync(dispatcher);
+            await CheckGalleryNavigationAsync(label);
+            await FeatureChecks.RunAsync(dispatcher);
 
             Console.WriteLine("smoke: ui-dispatch");
             window.Close();
@@ -150,6 +153,40 @@ internal static class SmokeChecks
         {
             Fail(app, ex);
         }
+    }
+
+    private static async Task CheckGalleryNavigationAsync(Gtk.Label status)
+    {
+        if (status.GetPrevSibling()?.GetPrevSibling() is not Gtk.Box controls ||
+            controls.GetFirstChild() is not Gtk.Button details ||
+            details.GetNextSibling() is not Gtk.Button back ||
+            back.GetNextSibling() is not Gtk.Stack stack)
+            throw new InvalidOperationException("Gallery navigation controls are missing.");
+
+        var overview = stack.GetVisibleChild();
+        if (overview is not Gtk.Box { } overviewSlot || overviewSlot.GetFirstChild() is not Gtk.Label)
+            throw new InvalidOperationException("The Gallery did not present the overview route.");
+
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> visible = (_, _) => changed.TrySetResult();
+        GObject.Object.NotifySignal.Connect(stack, visible, detail: "visible-child");
+        try
+        {
+            if (!details.Activate())
+                throw new InvalidOperationException("GTK refused to open Gallery details.");
+            await changed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            if (stack.GetVisibleChild() is not Gtk.Box slot || slot.GetFirstChild() is not Gtk.Box panel ||
+                panel.GetFirstChild() is not Gtk.Label heading || heading.GetLabel() != "Details")
+                throw new InvalidOperationException("The Details control did not select its Blueprint route.");
+
+            changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!back.Activate())
+                throw new InvalidOperationException("GTK refused to activate Gallery back navigation.");
+            await changed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            if (!ReferenceEquals(stack.GetVisibleChild(), overview))
+                throw new InvalidOperationException("The Back control did not restore the original route.");
+        }
+        finally { GObject.Object.NotifySignal.Disconnect(stack, visible); }
     }
 
     private static async Task WaitForLabelAsync(Gtk.Label label, string expected, Func<bool>? start = null)

@@ -71,6 +71,21 @@ Adw.ApplicationWindow {
       }
       Gtk.Box {
         orientation: horizontal;
+        spacing: 8;
+        Gtk.Button {
+          label: "Details";
+          clicked => $OnShowDetails();
+        }
+        Gtk.Button {
+          label: "Back";
+          clicked => $OnNavigationBack();
+        }
+        Gtk.Stack navigation_stack {
+          hexpand: true;
+        }
+      }
+      Gtk.Box {
+        orientation: horizontal;
         spacing: 12;
         GalleryControls.FeaturedBadge template_badge {
           caption-text: "Library badge";

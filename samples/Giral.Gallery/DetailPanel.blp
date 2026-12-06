@@ -1,0 +1,23 @@
+using Gtk 4.0;
+
+Gtk.Box detail_panel {
+  orientation: vertical;
+  spacing: 8;
+  margin-top: 12;
+  margin-bottom: 12;
+  margin-start: 12;
+  margin-end: 12;
+  Gtk.Label detail_heading {
+    label: "Details";
+    xalign: 0;
+    css-classes: ["title-3"];
+  }
+  Gtk.Label detail_description {
+    label: "";
+    xalign: 0;
+    wrap: true;
+  }
+  Gtk.Entry detail_entry {
+    placeholder-text: "A value to preserve while this page is retained";
+  }
+}

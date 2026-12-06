@@ -32,6 +32,8 @@ The Gallery uses a native `Gtk.ListView` over 2,400 managed records. `Collection
 
 The Gallery imports its reusable badge from `Giral.Controls` through standard Blueprint. Project references export strict tooling typelibs; the UI exercises component inheritance, a native construct property, an inherited custom signal, and computed expressions inside and outside the template. Both native and managed construction populate typed children. `ChildViewHost` is separate: it mounts a DI-created child into an ordinary Blueprint `Gtk.Box`, inherits the window context, and drains the previous child on replacement.
 
+Typed routes support results, asynchronous guards, native back navigation, retained history, state restoration after recreation, and caches keyed by destination and parameter. `DestinationSelector` handles sibling pages without adding history entries. GTK smoke drives the Gallery's Details and Back controls and covers `Gtk.Stack`, `Adw.NavigationView`, `Adw.ViewStack`, and `Adw.TabView`. Window-owned feature state is lazy, inherited, and disposed after its cancellable work drains.
+
 - [x] Repository and Gallery: centrally versioned .NET 10 solution, GTK and optional Adwaita builder startup, Adw gallery and separate GTK-only example.
 - [ ] Application lifecycle: metadata/ID, initialization, resources, GTypes, CSS/icons, single instance, forwarded commands and statuses, repeated activation, multiple independently scoped windows, async startup/shutdown, exception reporting, native escape hatch.
 - [ ] Build pipeline: discovery and overrides, early C# contract extraction, GType declarations, matching GIR/typelibs, official Blueprint compilation, generator inputs, resources and assets, parallel peer generators, and project-reference metadata.

@@ -36,6 +36,7 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
 {
     private int incrementCount;
     private GalleryCollection? collection;
+    private GalleryNavigation.Session? navigation;
 
     protected override void OnInitialized()
     {
@@ -44,6 +45,7 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
         collection = GalleryCollection.Attach(GalleryList, CollectionFilterButton, Lifetime, dispatcher);
         var child = new ChildViewHost(ComposedPanelSlot, Context.With(new CompositionMarker("Context-owned child")));
         Lifetime.Run(async token => { await child.ShowAsync<ChildPanel>(token); });
+        navigation = GalleryNavigation.Attach(NavigationStack, Context);
         var actions = ActionScope.ForWidget(Root, "gallery", Lifetime, dispatcher);
         actions.AddAsync("preview", async cancellationToken =>
         {
@@ -94,6 +96,18 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
         GalleryStatus.SetLabel($"Component: {TemplateBadge.CaptionText}");
 
     private static string FormatBadge(string caption) => $"Formatted badge: {caption}";
+
+    private async ValueTask OnShowDetails()
+    {
+        if (navigation is { } session)
+            await session.ShowDetailsAsync();
+    }
+
+    private async ValueTask OnNavigationBack()
+    {
+        if (navigation is { } session)
+            await session.BackAsync();
+    }
 
     private void OnIncrement()
     {
