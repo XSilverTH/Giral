@@ -210,8 +210,10 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
         var index = 0;
         foreach (var element in iface.Descendants("object"))
         {
+            var hasActionTarget = element.Elements("property").Any(p => (string?)p.Attribute("name") == "action-name") &&
+                                  element.Elements("property").Any(p => (string?)p.Attribute("name") == "action-target");
             if (element.Attribute("id") is not null ||
-                (element.Parent != iface && element.Element("signal") is null && element.Attribute("giral-managed") is null))
+                (element.Parent != iface && element.Element("signal") is null && element.Attribute("giral-managed") is null && !hasActionTarget))
                 continue;
 
             string id;

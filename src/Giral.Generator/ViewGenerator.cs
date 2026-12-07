@@ -51,7 +51,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             return;
         }
 
-        if (!TryGetRootType(view, out var rootType, out var isWindow))
+        if (!TryGetRootType(view, out var rootType, out var isWindow, out var viewModelType))
         {
             context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"'{view.ToDisplayString()}' must derive from Giral.View<T> or Giral.Window<T>."));
             return;
@@ -141,7 +141,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var member in view.GetMembers())
             names[member.Name.TrimStart('@')] = member.Name;
-        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "BindViewModel", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "Bindings", "ViewBindings", "Async", "ViewAsync", "ActivationAsync", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "HasViewModel", "TryGetViewModel", "BindItem", "UnbindItem", "ItemContext", "ItemActions", "CreateWidget", "CreateWindow", "OnInitialized", "OnActivated", "OnDeactivated", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState", "_giral_RegisterFeatureScope" })
+        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "BindActions", "BindActivationShortcuts", "BindViewModel", "OnViewModelBound", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "Bindings", "ViewBindings", "Async", "ViewAsync", "ActivationAsync", "Actions", "ActionsFor", "DefaultActionPrefix", "ViewShortcuts", "ActivationShortcuts", "BindMenu", "BindMenuItems", "BindSensitivity", "BindActionableSensitivity", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "HasViewModel", "TryGetViewModel", "BindItem", "UnbindItem", "ItemContext", "ItemActions", "CreateWidget", "CreateWindow", "OnInitialized", "OnActivated", "OnDeactivated", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState", "_giral_RegisterFeatureScope" })
             names[reserved] = reserved;
         names["Context"] = "Context";
         names["AttachContext"] = "AttachContext";
@@ -174,13 +174,35 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
                 members.Add((id, memberName, objectType));
             }
         }
+        var gioMenuType = compilation.GetTypeByMetadataName("Gio.Menu");
+        if (gioMenuType is not null)
+        {
+            foreach (var element in selected.Root.Descendants().Where(e => e.Name.LocalName is "menu" or "section" or "submenu"))
+            {
+                var id = (string?)element.Attribute("id");
+                if (id is null || id.Length == 0 || id.StartsWith("__giral_", StringComparison.Ordinal))
+                    continue;
+                var memberName = ToPascalCase(id);
+                if (names.TryGetValue(memberName, out var other))
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(NameCollision, location, other, id, memberName));
+                    failed = true;
+                }
+                else
+                {
+                    names.Add(memberName, id);
+                    members.Add((id, memberName, gioMenuType));
+                }
+            }
+        }
         var projectionsValid = ProjectionGeneration.TryCreate(context, view, compilation, selected.Root, members, out var projections);
         var signals = new List<string>();
         if (!GenerateSignals(context, view, compilation, selected.Root, signals))
             failed = true;
         var closuresValid = ComputedClosures.TryCreate(context, view, selected.Root,
             element => TryResolveObjectType(element, compilation, out var type) ? type : null, out var closures);
-        if (!projectionsValid || failed || !closuresValid)
+        var actionsValid = ActionGeneration.TryCreate(context, view, compilation, selected.Root, isWindow, viewModelType, members, out var actionPlan);
+        if (!projectionsValid || failed || !closuresValid || !actionsValid)
             return;
 
         var components = selected.Root.Descendants("object")
@@ -202,7 +224,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             .Select(pair => (Id: pair.Id!, Managed: pair.Managed!))
             .ToArray();
         var implementsFeatureScope = !view.IsAbstract && !view.IsStatic && IsFeatureScope(view, compilation);
-        Emit(context, view, selected.Resource, rootId, members, signals, projections, components, contextFactories, closures, implementsFeatureScope);
+        Emit(context, view, selected.Resource, rootId, members, signals, projections, components, contextFactories, closures, actionPlan, implementsFeatureScope);
     }
 
     private static List<UiMetadata> ParseMetadata(SourceProductionContext context, ImmutableArray<AdditionalText> files)
@@ -283,7 +305,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
     }
 
 
-    private static bool TryGetRootType(INamedTypeSymbol view, out ITypeSymbol root, out bool isWindow)
+    private static bool TryGetRootType(INamedTypeSymbol view, out ITypeSymbol root, out bool isWindow, out ITypeSymbol? viewModelType)
     {
         for (var type = view.BaseType; type != null; type = type.BaseType)
         {
@@ -293,11 +315,13 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
                 definition.TypeParameters.Length is 1 or 2)
             {
                 root = type.TypeArguments[0];
+                viewModelType = definition.TypeParameters.Length == 2 ? type.TypeArguments[1] : null;
                 isWindow = definition.Name == "Window";
                 return true;
             }
         }
         root = null!;
+        viewModelType = null;
         isWindow = false;
         return false;
     }
@@ -356,7 +380,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
 
     private static bool IsPartial(INamedTypeSymbol type) => type.DeclaringSyntaxReferences.Length > 0 && type.DeclaringSyntaxReferences.All(r => r.GetSyntax() is ClassDeclarationSyntax c && c.Modifiers.Any(SyntaxKind.PartialKeyword));
 
-    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, ITypeSymbol Type)> members, List<string> signals, List<ProjectionGeneration.Binding> projections, string[] components, (string Id, string Managed)[] contextFactories, List<ComputedClosures.Callback> closures, bool implementsFeatureScope)
+    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, ITypeSymbol Type)> members, List<string> signals, List<ProjectionGeneration.Binding> projections, string[] components, (string Id, string Managed)[] contextFactories, List<ComputedClosures.Callback> closures, ActionGeneration.Plan actionPlan, bool implementsFeatureScope)
     {
         var builder = new StringBuilder();
         builder.AppendLine("// <auto-generated />");
@@ -390,6 +414,8 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         builder.AppendLine("    {");
         foreach (var member in members)
             builder.Append("        _giral_").Append(member.Name).Append(" = GetObject<").Append(member.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(">(builder, ").Append(Literal(member.Id)).AppendLine(");");
+        foreach (var extra in actionPlan.ExtraFields)
+            builder.Append("        ").Append(extra.FieldName).Append(" = GetObject<").Append(extra.TypeName).Append(">(builder, ").Append(Literal(extra.Id)).AppendLine(");");
         foreach (var factory in contextFactories)
             builder.Append("        GetObject<global::").Append(factory.Managed).Append(">(builder, ").Append(Literal(factory.Id)).AppendLine(").AttachContext(Context);");
         foreach (var signal in signals)
@@ -399,11 +425,55 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         builder.AppendLine("    {");
         foreach (var member in members)
             builder.Append("        _giral_").Append(member.Name).AppendLine(" = null!;");
+        foreach (var extra in actionPlan.ExtraFields)
+            builder.Append("        ").Append(extra.FieldName).AppendLine(" = null!;");
         builder.AppendLine("    }");
+        if (actionPlan.ViewBindings.Count > 0 || actionPlan.ViewShortcuts.Count > 0 || actionPlan.ItemViewBindings.Count > 0)
+        {
+            builder.AppendLine("    protected override void BindActions()");
+            builder.AppendLine("    {");
+            foreach (var binding in actionPlan.ViewBindings)
+                builder.Append("        ").AppendLine(binding);
+            if (actionPlan.ItemViewBindings.Count > 0)
+            {
+                builder.AppendLine("        if (ItemContext is null)");
+                builder.AppendLine("        {");
+                foreach (var binding in actionPlan.ItemViewBindings)
+                    builder.Append("            ").AppendLine(binding.Replace("BindingLifetime", "Lifetime"));
+                builder.AppendLine("        }");
+            }
+            foreach (var shortcut in actionPlan.ViewShortcuts)
+                builder.Append("        ").AppendLine(shortcut);
+            builder.AppendLine("    }");
+        }
+        if (actionPlan.ActivationShortcuts.Count > 0)
+        {
+            builder.AppendLine("    protected override void BindActivationShortcuts()");
+            builder.AppendLine("    {");
+            foreach (var shortcut in actionPlan.ActivationShortcuts)
+                builder.Append("        ").AppendLine(shortcut);
+            builder.AppendLine("    }");
+        }
         builder.AppendLine("    protected override void BindViewModel()");
         builder.AppendLine("    {");
         foreach (var projection in projections.Where(p => p.Bind))
             builder.Append("        ((global::Giral.INativeModelProjection<").Append(projection.ModelType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(">)_giral_").Append(projection.MemberName).AppendLine(").Attach(ViewModel, BindingLifetime);");
+        if (actionPlan.ItemViewBindings.Count > 0)
+        {
+            builder.AppendLine("        if (ItemContext is not null)");
+            builder.AppendLine("        {");
+            foreach (var binding in actionPlan.ItemViewBindings)
+                builder.Append("            ").AppendLine(binding);
+            builder.AppendLine("        }");
+        }
+        if (actionPlan.ViewModelBindings.Count > 0)
+        {
+            builder.AppendLine("        if (HasViewModel && ViewModel is { } vm)");
+            builder.AppendLine("        {");
+            foreach (var binding in actionPlan.ViewModelBindings)
+                builder.Append("            ").AppendLine(binding);
+            builder.AppendLine("        }");
+        }
         builder.AppendLine("    }");
         foreach (var member in members)
         {
@@ -411,6 +481,8 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             builder.Append("    private ").Append(type).Append(" _giral_").Append(member.Name).AppendLine(" = null!;");
             builder.Append("    private ").Append(type).Append(' ').Append(Escape(member.Name)).Append(" => _giral_").Append(member.Name).AppendLine(";");
         }
+        foreach (var extra in actionPlan.ExtraFields)
+            builder.Append("    private ").Append(extra.TypeName).Append(' ').Append(extra.FieldName).AppendLine(" = null!;");
         if (closures.Count != 0)
             ComputedClosures.AppendTrampolines(builder, closures);
         if (implementsFeatureScope)
