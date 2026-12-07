@@ -156,11 +156,14 @@ public static unsafe partial class NativeComponentMembers
         finally { Marshal.FreeCoTaskMem(name); }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
     private struct NativeGValue
     {
+#pragma warning disable CS0649 // Populated by native GValue functions via pointer.
         public nuint Type;
         public ulong Data0;
         public ulong Data1;
+#pragma warning restore CS0649
     }
 
     [LibraryImport("libgobject-2.0.so.0", EntryPoint = "g_param_spec_string")]
