@@ -1,0 +1,23 @@
+using Gtk 4.0;
+
+Gtk.Window {
+  title: _("app.title");
+  child: Gtk.Box {
+    orientation: vertical;
+    Gtk.Label translated_label {
+      label: _("ui.translated_label");
+    }
+    Gtk.Label untranslated_label {
+      label: _("ui.untranslated_in_ja");
+    }
+    Gtk.Label missing_label {
+      label: _("ui.missing_in_ja");
+    }
+    Gtk.Label fuzzy_label {
+      label: _("ui.fuzzy_in_ja");
+    }
+    Gtk.Button context_button {
+      label: C_("toolbar", "ui.context_button");
+    }
+  };
+}

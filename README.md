@@ -4,7 +4,7 @@ Giral is a .NET 10 application framework for GTK 4. It adds managed hosting, dep
 
 ## Preview
 
-The preview targets Linux x64. The pinned development stack is .NET SDK 10, Gir.Core GTK/Adwaita 0.8.1, GTK 4.24.2, Libadwaita 1.10.0, GLib 2.90.2, and Blueprint 0.22.2. Managed package versions are `Microsoft.Extensions.DependencyInjection` 10.0.14 and `Microsoft.CodeAnalysis.CSharp` 4.14.0. These pins are not a compatibility promise for other versions or platforms. Install the GTK/Adwaita development libraries and typelibs as needed, plus `blueprint-compiler`, `glib-compile-resources`, and (for native model projection) `g-ir-compiler`. D-Bus session support is needed for single-instance activation and command forwarding.
+The preview targets Linux x64. The pinned development stack is .NET SDK 10, Gir.Core GTK/Adwaita 0.8.1, GTK 4.24.2, Libadwaita 1.10.0, GLib 2.90.2, and Blueprint 0.22.2. Managed package versions are `Microsoft.Extensions.DependencyInjection` 10.0.14 and `Microsoft.CodeAnalysis.CSharp` 4.14.0. These pins are not a compatibility promise for other versions or platforms. Install the GTK/Adwaita development libraries and typelibs as needed, plus `blueprint-compiler`, `glib-compile-resources`, `msgfmt` (GNU gettext, when using `.po`/`.mo` localization), and (for native model projection) `g-ir-compiler`. D-Bus session support is needed for single-instance activation and command forwarding.
 
 Preview package IDs are `Giral`, `Giral.Adwaita`, and `Giral.Templates` at `0.1.0-alpha.1`; these are local packages, not published on NuGet. Pack the app packages into a local feed, then pack and install the templates:
 
@@ -51,7 +51,7 @@ using Giral.Adwaita;
 
 return AdwaitaApplication.CreateBuilder("org.example.MyApp", args)
     .UseMetadata("My App", version: "0.1.0", iconId: "org.example.MyApp")
-    .UseLocalization("my-app")
+    .UseLocalization("my-app", sourcePoFile: "Locales/en.po", translationsDirectory: "Locales")
     .UseCss("Assets/app.css")
     .ConfigureActions(actions => actions.Add("quit", (_, app) => app.RequestStop(), shortcut: "<Control>q"))
     .UseMainWindow<MainWindow>()
@@ -209,12 +209,58 @@ Composed children support ordinary Microsoft DI constructor injection, inherit t
 
 Run `dotnet msbuild -t:GiralDescribeBlueprint` from a Blueprint project after building. The target lists source and generated file paths, including directories to add to `GI_TYPELIB_PATH` for native metadata lookup.
 
+### Semantic-key localization (GNU Gettext)
+
+Opt in explicitly via `ApplicationBuilder.UseLocalization(domain, sourcePoFile, translationsDirectory)` to enable the full compile-time and runtime localization pipeline over GNU Gettext (`.po` / `.mo`) with semantic keys:
+
+```po
+# Locales/en.po
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "home.title"
+msgstr "Welcome"
+
+msgid "home.greeting"
+msgstr "Hello, {0}!"
+
+msgid "items.count"
+msgid_plural "items.count.plural"
+msgstr[0] "{0} item"
+msgstr[1] "{0} items"
+
+msgctxt "toolbar"
+msgid "action.save"
+msgstr "Save"
+```
+
+```blp
+Gtk.Window {
+  title: _("home.title");
+  child: Gtk.Button {
+    label: C_("toolbar", "action.save");
+  };
+}
+```
+
+```csharp
+// Generated strongly-typed Giral.Strings API (with XML docs, arity checking, plurals, and baked-in source fallbacks)
+TitleLabel.SetLabel(Strings.Home.Greeting(userName));
+CountLabel.SetLabel(Strings.Items.Count(items.Count));
+var saveLabel = Strings.Contexts.Toolbar.Action.Save;
+```
+
+During build and publish (`dotnet build` / `dotnet publish`), `Giral.Build` compiles every `*.po` file in `translationsDirectory` to `<translationsDirectory>/<lang>/LC_MESSAGES/<domain>.mo` via `msgfmt`, filling missing, `msgstr ""`, and `#, fuzzy` entries in non-source `.po` files from `sourcePoFile` so `Gtk.Builder` never displays raw semantic keys. `Giral.Generator` validates `_("...")` and `C_("...", "...")` keys in `.blp` files against `sourcePoFile` (`GIRAL050`) and generates `Giral.Strings` with dot-separated nesting, keyword/identifier sanitization, XML documentation comments, compile-time format-argument arity checking, typed pluralization, and NativeAOT-compatible source-language fallbacks in both `Strings` and `NativeLocalization` (including under the `C` locale).
+
 ## Verification
 
 The targeted scripts are:
 
 ```sh
 bash tests/blueprint-smoke.sh
+bash tests/localization-smoke.sh
 bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Debug/net10.0/Giral.Gallery \
   samples/Giral.Hello/bin/Debug/net10.0/Giral.Hello
 dotnet build tests/Giral.ErrorTests/Giral.ErrorTests.csproj

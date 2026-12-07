@@ -1,0 +1,30 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: Giral LocalizationTests\n"
+"Language: ja\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "app.title"
+msgstr "ローカライズテストウィンドウ"
+
+msgid "home.greeting"
+msgstr "こんにちは、{0}さん！"
+
+msgid "items.count"
+msgid_plural "items.count.plural"
+msgstr[0] "{0} 個のアイテム"
+
+msgid "ui.translated_label"
+msgstr "日本語に翻訳済み"
+
+msgid "ui.untranslated_in_ja"
+msgstr ""
+
+#, fuzzy
+msgid "ui.fuzzy_in_ja"
+msgstr "古いファジー翻訳"
+
+msgctxt "toolbar"
+msgid "ui.context_button"
+msgstr "ツールバーアクション"

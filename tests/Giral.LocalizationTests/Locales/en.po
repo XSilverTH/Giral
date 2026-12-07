@@ -1,0 +1,91 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: Giral LocalizationTests\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "about"
+msgstr "About Giral"
+
+msgid "app.title"
+msgstr "Localization Test Window"
+
+msgid "app.window.subtitle"
+msgstr "Semantic keys active"
+
+msgid "app.class.default"
+msgstr "Keyword Path"
+
+msgid "user.2fa-code"
+msgstr "Two-Factor Code"
+
+msgid "menu.equals"
+msgstr "Equals Label"
+
+msgid "menu.to-string"
+msgstr "ToString Label"
+
+msgid "app.app"
+msgstr "Enclosing Name Collision"
+
+msgid "group"
+msgstr "Group Leaf"
+
+msgid "group.item"
+msgstr "Group Child"
+
+msgid "collision.save-file"
+msgstr "Save Hyphen"
+
+msgid "collision.save_file"
+msgstr "Save Underscore"
+
+msgid "home.greeting"
+msgstr "Hello, {0}!"
+
+msgid "home.range"
+msgstr "Showing {0} to {1} of {2}"
+
+msgid "home.escaped_braces"
+msgstr "Use {{0}} literally"
+
+msgid "items.count"
+msgid_plural "items.count.plural"
+msgstr[0] "{0} item"
+msgstr[1] "{0} items"
+
+msgid "items.selected"
+msgid_plural "items.selected.plural"
+msgstr[0] "{0} item selected in {1}"
+msgstr[1] "{0} items selected in {1}"
+
+msgid "items.badge"
+msgid_plural "items.badge.plural"
+msgstr[0] "Item"
+msgstr[1] "Items"
+
+msgctxt "menu"
+msgid "file.open"
+msgstr "Open File"
+
+msgctxt "nav.menu"
+msgid "items.count"
+msgid_plural "items.count.plural"
+msgstr[0] "{0} nav item"
+msgstr[1] "{0} nav items"
+
+msgid "ui.translated_label"
+msgstr "Translated In English"
+
+msgid "ui.untranslated_in_ja"
+msgstr "Untranslated Fallback"
+
+msgid "ui.missing_in_ja"
+msgstr "Missing In Japanese"
+
+msgid "ui.fuzzy_in_ja"
+msgstr "Fuzzy Fallback"
+
+msgctxt "toolbar"
+msgid "ui.context_button"
+msgstr "Toolbar Context Action"
