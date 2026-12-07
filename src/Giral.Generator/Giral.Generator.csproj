@@ -16,6 +16,8 @@
     <NoWarn>$(NoWarn);RS2008</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Giral.Build/PoCatalog.cs" Link="Shared/PoCatalog.cs" />
+    <Compile Include="../Giral.Build/LocalizationConfig.cs" Link="Shared/LocalizationConfig.cs" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" PrivateAssets="all" />
   </ItemGroup>
 </Project>

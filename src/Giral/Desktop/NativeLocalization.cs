@@ -88,6 +88,11 @@ public sealed partial class NativeLocalization : IDisposable
         SourceCatalogs[domain] = new RegisteredSourceCatalog(singularLookup, pluralLookup, pluralIndexSelector, sampleLookupKey);
     }
 
+    /// <summary>Evaluates a GNU gettext <c>Plural-Forms</c> expression for <paramref name="count"/>.</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static int EvaluatePluralIndex(string? pluralExpression, int nplurals, long count) =>
+        MoCatalog.EvaluatePluralIndex(pluralExpression, nplurals, count);
+
     internal void BindAsDefaultTextDomain() => TextDomain(Domain);
 
     internal bool RequiresBuilderXmlFallback
