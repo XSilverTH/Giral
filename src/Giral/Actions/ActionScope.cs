@@ -1,11 +1,14 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Windows.Input;
 using Gio;
 using GLib;
 using Gtk;
+using Task = System.Threading.Tasks.Task;
 
 namespace Giral;
 
-/// <summary>Owns native actions and their routes for a UI lifetime.</summary>
+/// <summary>Owns native Gio actions, parameter validation, command bindings, and target sensitivity for a UI lifetime.</summary>
 public sealed class ActionScope : IDisposable
 {
     private readonly LifetimeScope lifetime;
@@ -16,122 +19,868 @@ public sealed class ActionScope : IDisposable
     private readonly IDisposable lifetimeRegistration;
     private bool disposed;
 
-    private ActionScope(LifetimeScope lifetime, IUiDispatcher dispatcher, ActionMap actionMap, System.Action? detach = null)
+    private ActionScope(
+        LifetimeScope lifetime,
+        IUiDispatcher dispatcher,
+        ActionMap actionMap,
+        string? prefix,
+        System.Action? detach = null)
     {
-        this.lifetime = lifetime;
-        this.dispatcher = dispatcher;
-        this.actionMap = actionMap;
+        this.lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
+        this.dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
+        this.actionMap = actionMap ?? throw new ArgumentNullException(nameof(actionMap));
+        Prefix = prefix;
         this.detach = detach;
+        dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(!lifetime.IsActive, lifetime);
         lifetimeRegistration = lifetime.OnRetire(Dispose);
     }
 
     public ActionMap Group => actionMap;
 
+    public string? Prefix { get; }
+
+    public LifetimeScope Lifetime => lifetime;
+
+    public IUiDispatcher Dispatcher => dispatcher;
+
+    public static ActionScope ForApplication(Gtk.Application application, LifetimeScope lifetime, IUiDispatcher dispatcher)
+    {
+        ArgumentNullException.ThrowIfNull(application);
+        return new ActionScope(lifetime, dispatcher, application, "app");
+    }
+
+    public static ActionScope ForWindow(Gtk.Window window, LifetimeScope lifetime, IUiDispatcher dispatcher)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+        if (window is ActionMap map)
+            return new ActionScope(lifetime, dispatcher, map, "win");
+        return ForWidget(window, "win", lifetime, dispatcher);
+    }
+
     public static ActionScope ForWidget(Widget widget, string prefix, LifetimeScope lifetime, IUiDispatcher dispatcher)
     {
         ArgumentNullException.ThrowIfNull(widget);
         ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
+        ArgumentNullException.ThrowIfNull(lifetime);
+        ArgumentNullException.ThrowIfNull(dispatcher);
         dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(!lifetime.IsActive, lifetime);
         var group = SimpleActionGroup.New();
-        var scope = new ActionScope(lifetime, dispatcher, group, () => widget.InsertActionGroup(prefix, null));
+        var scope = new ActionScope(lifetime, dispatcher, group, prefix, () => widget.InsertActionGroup(prefix, null));
         widget.InsertActionGroup(prefix, group);
         return scope;
     }
 
-    public static ActionScope ForActionMap(ActionMap map, LifetimeScope lifetime, IUiDispatcher dispatcher)
+    public static ActionScope ForActionMap(ActionMap map, LifetimeScope lifetime, IUiDispatcher dispatcher, string? prefix = null) =>
+        new(lifetime, dispatcher, map, prefix);
+
+    public bool Contains(string name)
     {
-        ArgumentNullException.ThrowIfNull(map);
         dispatcher.VerifyAccess();
-        return new ActionScope(lifetime, dispatcher, map);
+        return !disposed && routes.ContainsKey(name);
     }
 
-    public SimpleAction Add(string name, ICommand command)
+    public bool TryGetAction(string name, out SimpleAction? action)
+    {
+        dispatcher.VerifyAccess();
+        if (!disposed && routes.TryGetValue(name, out var route) && route.Action is { } native)
+        {
+            action = native;
+            return true;
+        }
+        action = null;
+        return false;
+    }
+
+    public string QualifyName(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return string.IsNullOrEmpty(Prefix) ? name : $"{Prefix}.{name}";
+    }
+
+    public SimpleAction Add(string name, System.Action execute, Func<bool>? canExecute = null, LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(execute);
+        return Register(
+            name,
+            parameterType: null,
+            execute: (_, args) =>
+            {
+                RejectUnexpectedParameter(args, name);
+                if (canExecute?.Invoke() ?? true)
+                    execute();
+            },
+            canExecuteGlobally: canExecute ?? (static () => true),
+            command: null,
+            routeLifetime: routeLifetime);
+    }
+
+    public SimpleAction Add(string name, ICommand command, LifetimeScope? routeLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(command);
-        return Register(name, null, (_, _) => ExecuteCommand(command, null), () => command.CanExecute(null), command);
+        return Register(
+            name,
+            parameterType: null,
+            execute: (route, args) =>
+            {
+                RejectUnexpectedParameter(args, name);
+                if (route.CurrentCommand is { } current && current.CanExecute(null))
+                    current.Execute(null);
+            },
+            canExecuteGlobally: null,
+            command: command,
+            routeLifetime: routeLifetime,
+            globalCanExecuteFromCommand: cmd => cmd?.CanExecute(null) ?? false,
+            targetValidator: (cmd, _) => cmd?.CanExecute(null) ?? false);
     }
 
-    public SimpleAction Add<T>(string name, ActionParameter<T> parameter, ICommand command)
+    /// <summary>
+    /// Registers a parameterized <see cref="ICommand"/> without evaluating <c>CanExecute(default(T))</c>.
+    /// Global availability defaults to <see langword="true"/> (or <paramref name="globalCanExecute"/>),
+    /// while each supplied argument is validated via <c>command.CanExecute(arg)</c> at activation time.
+    /// </summary>
+    public SimpleAction Add<T>(
+        string name,
+        ActionParameter<T> parameter,
+        ICommand command,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(parameter);
         ArgumentNullException.ThrowIfNull(command);
-        return Register(name, VariantType.New(parameter.Signature), (_, args) =>
-            ExecuteCommand(command, parameter.Decode(RequireParameter(args))), () => command.CanExecute(default(T)), command);
+
+        var effectiveGlobal = globalCanExecute ?? ExtractGlobalPredicate<T>(command);
+        return Register(
+            name,
+            parameter.VariantType,
+            execute: (route, args) =>
+            {
+                var value = parameter.Decode(RequireParameter(args, name));
+                if (!route.IsGloballyExecutable())
+                    return;
+                if (route.CurrentCommand is { } current && current.CanExecute(value))
+                    current.Execute(value);
+            },
+            canExecuteGlobally: effectiveGlobal,
+            command: command,
+            routeLifetime: routeLifetime,
+            globalCanExecuteFromCommand: cmd => cmd is not null && (effectiveGlobal?.Invoke() ?? true),
+            targetValidator: (cmd, arg) => cmd is not null && TryDecodeObject(parameter, arg, out var typed) && cmd.CanExecute(typed),
+            parameterDecoder: variant => parameter.TryDecode(variant, out var decoded) ? (true, decoded) : (false, null));
     }
 
-    public SimpleAction Add<T>(string name, ActionParameter<T> parameter, System.Action<T> execute, Func<T, bool>? canExecute = null)
+    /// <summary>
+    /// Registers a parameterized action delegate without evaluating <paramref name="canExecute"/> on <c>default(T)</c>.
+    /// Each supplied argument is validated via <paramref name="canExecute"/> before execution.
+    /// </summary>
+    public SimpleAction Add<T>(
+        string name,
+        ActionParameter<T> parameter,
+        System.Action<T> execute,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(parameter);
         ArgumentNullException.ThrowIfNull(execute);
-        return Register(name, VariantType.New(parameter.Signature), (_, args) => execute(parameter.Decode(RequireParameter(args))),
-            () => canExecute?.Invoke(default!) ?? true, null);
+        return Register(
+            name,
+            parameter.VariantType,
+            execute: (route, args) =>
+            {
+                var value = parameter.Decode(RequireParameter(args, name));
+                if (!route.IsGloballyExecutable())
+                    return;
+                if (canExecute?.Invoke(value) ?? true)
+                    execute(value);
+            },
+            canExecuteGlobally: globalCanExecute ?? (static () => true),
+            command: null,
+            routeLifetime: routeLifetime,
+            targetValidator: (_, arg) =>
+                TryDecodeObject(parameter, arg, out var typed) && (canExecute?.Invoke(typed) ?? true),
+            parameterDecoder: variant => parameter.TryDecode(variant, out var decoded) ? (true, decoded) : (false, null));
     }
 
-    public SimpleAction AddStateful<T>(string name, ActionParameter<T> parameter, T initialState, System.Action<T> execute,
-        Func<T, bool>? canExecute = null)
+    /// <summary>Registers a parameterless command bound to a replaceable <see cref="BindingEndpoint{T}"/>.</summary>
+    public SimpleAction AddCommand(
+        string name,
+        BindingEndpoint<ICommand?> commandEndpoint,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(commandEndpoint);
+        var effectiveLifetime = ResolveRouteLifetime(routeLifetime);
+        var initial = commandEndpoint.Read();
+        var action = Register(
+            name,
+            parameterType: null,
+            execute: (route, args) =>
+            {
+                RejectUnexpectedParameter(args, name);
+                if (route.CurrentCommand is { } current && current.CanExecute(null))
+                    current.Execute(null);
+            },
+            canExecuteGlobally: null,
+            command: initial,
+            routeLifetime: effectiveLifetime,
+            globalCanExecuteFromCommand: cmd => cmd?.CanExecute(null) ?? false,
+            targetValidator: (cmd, _) => cmd?.CanExecute(null) ?? false);
+
+        var route = routes[name];
+        var sub = Binding.Connect(
+            effectiveLifetime,
+            dispatcher,
+            commandEndpoint,
+            BindingEndpoint<ICommand?>.WriteOnly(next => route.ReplaceCommand(next)),
+            new BindingOptions<ICommand?, ICommand?>());
+        route.AddCleanup(sub.Dispose);
+        return action;
+    }
+
+    /// <summary>Registers a parameterized command bound to a replaceable <see cref="BindingEndpoint{T}"/>.</summary>
+    public SimpleAction AddCommand<T>(
+        string name,
+        ActionParameter<T> parameter,
+        BindingEndpoint<ICommand?> commandEndpoint,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(parameter);
+        ArgumentNullException.ThrowIfNull(commandEndpoint);
+        var effectiveLifetime = ResolveRouteLifetime(routeLifetime);
+        var initial = commandEndpoint.Read();
+        var action = Register(
+            name,
+            parameter.VariantType,
+            execute: (route, args) =>
+            {
+                var value = parameter.Decode(RequireParameter(args, name));
+                if (!route.IsGloballyExecutable())
+                    return;
+                if (route.CurrentCommand is { } current && current.CanExecute(value))
+                    current.Execute(value);
+            },
+            canExecuteGlobally: globalCanExecute,
+            command: initial,
+            routeLifetime: effectiveLifetime,
+            globalCanExecuteFromCommand: cmd =>
+            {
+                if (cmd is null)
+                    return false;
+                if (globalCanExecute is not null)
+                    return globalCanExecute();
+                return ExtractGlobalPredicate<T>(cmd)?.Invoke() ?? true;
+            },
+            targetValidator: (cmd, arg) => cmd is not null && TryDecodeObject(parameter, arg, out var typed) && cmd.CanExecute(typed),
+            parameterDecoder: variant => parameter.TryDecode(variant, out var decoded) ? (true, decoded) : (false, null));
+
+        var route = routes[name];
+        var sub = Binding.Connect(
+            effectiveLifetime,
+            dispatcher,
+            commandEndpoint,
+            BindingEndpoint<ICommand?>.WriteOnly(next => route.ReplaceCommand(next)),
+            new BindingOptions<ICommand?, ICommand?>());
+        route.AddCleanup(sub.Dispose);
+        return action;
+    }
+
+    /// <summary>Atomically swaps the <see cref="ICommand"/> backing an existing registered action.</summary>
+    public void ReplaceCommand(string name, ICommand? command)
+    {
+        dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(disposed || !lifetime.IsActive, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (!routes.TryGetValue(name, out var route))
+            throw new KeyNotFoundException($"No action named '{name}' is registered in this ActionScope.");
+        route.ReplaceCommand(command);
+    }
+
+    /// <summary>Registers a parameterless stateful boolean toggle action suitable for check buttons and toggle menu items.</summary>
+    public SimpleAction AddToggle(
+        string name,
+        bool initialState,
+        System.Action<bool> execute,
+        Func<bool>? canExecute = null,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(execute);
+        using var initial = Variant.NewBoolean(initialState);
+        void Change(SimpleAction native, Variant value)
+        {
+            if (canExecute?.Invoke() == false)
+                return;
+            var next = ActionParameter<bool>.Boolean.Decode(value);
+            using var currentVariant = native.GetState();
+            var current = currentVariant is not null && ActionParameter<bool>.Boolean.TryDecode(currentVariant, out var parsed)
+                ? parsed
+                : initialState;
+            if (next == current)
+                return;
+            execute(next);
+            native.SetState(value);
+        }
+
+        return Register(
+            name,
+            parameterType: null,
+            execute: (route, args) =>
+            {
+                RejectUnexpectedParameter(args, name);
+                if (!route.IsGloballyExecutable() || route.Action is not { } native)
+                    return;
+                using var currentVariant = native.GetState();
+                var current = currentVariant is not null && ActionParameter<bool>.Boolean.TryDecode(currentVariant, out var parsed)
+                    ? parsed
+                    : initialState;
+                using var toggled = Variant.NewBoolean(!current);
+                Change(native, toggled);
+            },
+            canExecuteGlobally: canExecute ?? (static () => true),
+            command: null,
+            routeLifetime: routeLifetime,
+            state: initial,
+            changeState: Change);
+    }
+
+    /// <summary>Registers a parameterless stateful boolean toggle synchronized two-way with a <see cref="BindingEndpoint{T}"/>.</summary>
+    public SimpleAction AddToggle(
+        string name,
+        BindingEndpoint<bool> stateEndpoint,
+        Func<bool>? canExecute = null,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(stateEndpoint);
+        var writeState = stateEndpoint.Write
+            ?? throw new ArgumentException("Toggle state endpoint must be writable.", nameof(stateEndpoint));
+        var effectiveLifetime = ResolveRouteLifetime(routeLifetime);
+        var initialState = stateEndpoint.Read();
+        var syncing = false;
+        SimpleAction? actionRef = null;
+
+        var action = AddToggle(
+            name,
+            initialState,
+            next =>
+            {
+                if (syncing)
+                    return;
+                syncing = true;
+                try
+                {
+                    writeState(next);
+                }
+                finally
+                {
+                    syncing = false;
+                }
+            },
+            canExecute,
+            effectiveLifetime);
+        actionRef = action;
+
+        var sub = Binding.Connect(
+            effectiveLifetime,
+            dispatcher,
+            stateEndpoint,
+            BindingEndpoint<bool>.WriteOnly(value =>
+            {
+                if (syncing || actionRef is null)
+                    return;
+                using var currentVariant = actionRef.GetState();
+                if (currentVariant is not null && ActionParameter<bool>.Boolean.TryDecode(currentVariant, out var current) && current == value)
+                    return;
+                using var encoded = Variant.NewBoolean(value);
+                actionRef.SetState(encoded);
+            }),
+            new BindingOptions<bool, bool>());
+        routes[name].AddCleanup(sub.Dispose);
+        return action;
+    }
+
+    public SimpleAction AddStateful<T>(
+        string name,
+        ActionParameter<T> parameter,
+        T initialState,
+        System.Action<T> execute,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(parameter);
         ArgumentNullException.ThrowIfNull(execute);
-        return AddStateful(name, parameter, initialState, (value, _) => execute(value), canExecute);
+        return AddStateful(name, parameter, initialState, (value, _) => execute(value), canExecute, globalCanExecute, routeLifetime);
     }
 
-    public SimpleAction AddStateful<T>(string name, ActionParameter<T> parameter, T initialState,
-        System.Action<T, T> execute, Func<T, bool>? canExecute = null)
+    public SimpleAction AddStateful<T>(
+        string name,
+        ActionParameter<T> parameter,
+        T initialState,
+        System.Action<T, T> execute,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(parameter);
         ArgumentNullException.ThrowIfNull(execute);
         using var initial = parameter.Encode(initialState);
         if (canExecute?.Invoke(initialState) == false)
             throw new ArgumentException("The initial state must satisfy the action state predicate.", nameof(initialState));
+
         void Change(SimpleAction native, Variant value)
         {
             var proposed = parameter.Decode(value);
+            if (globalCanExecute?.Invoke() == false)
+                return;
             if (canExecute?.Invoke(proposed) == false)
                 return;
             using var current = native.GetState()!;
             execute(proposed, parameter.Decode(current));
             native.SetState(value);
         }
-        return Register(name, VariantType.New(parameter.Signature), (native, args) =>
-            Change(native, RequireParameter(args)), static () => true, null, initial, Change);
+
+        return Register(
+            name,
+            parameter.VariantType,
+            execute: (route, args) =>
+            {
+                var parameterVariant = RequireParameter(args, name);
+                if (!route.IsGloballyExecutable() || route.Action is not { } native)
+                    return;
+                Change(native, parameterVariant);
+            },
+            canExecuteGlobally: globalCanExecute ?? (static () => true),
+            command: null,
+            routeLifetime: routeLifetime,
+            state: initial,
+            changeState: Change,
+            targetValidator: (_, arg) =>
+                TryDecodeObject(parameter, arg, out var typed) && (canExecute?.Invoke(typed) ?? true),
+            parameterDecoder: variant => parameter.TryDecode(variant, out var decoded) ? (true, decoded) : (false, null));
     }
 
-    public SimpleAction AddAsync<T>(string name, ActionParameter<T> parameter,
-        Func<T, CancellationToken, ValueTask> execute, OperationPolicy policy = OperationPolicy.Exclusive)
+    /// <summary>Registers a typed stateful action synchronized two-way with a <see cref="BindingEndpoint{T}"/>.</summary>
+    public SimpleAction AddStateful<T>(
+        string name,
+        ActionParameter<T> parameter,
+        BindingEndpoint<T> stateEndpoint,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(parameter);
+        ArgumentNullException.ThrowIfNull(stateEndpoint);
+        var writeState = stateEndpoint.Write
+            ?? throw new ArgumentException("Stateful action endpoint must be writable.", nameof(stateEndpoint));
+        var effectiveLifetime = ResolveRouteLifetime(routeLifetime);
+        var initialState = stateEndpoint.Read();
+        var syncing = false;
+        SimpleAction? actionRef = null;
+
+        var action = AddStateful(
+            name,
+            parameter,
+            initialState,
+            (next, _) =>
+            {
+                if (syncing)
+                    return;
+                syncing = true;
+                try
+                {
+                    writeState(next);
+                }
+                finally
+                {
+                    syncing = false;
+                }
+            },
+            canExecute,
+            globalCanExecute,
+            effectiveLifetime);
+        actionRef = action;
+
+        var sub = Binding.Connect(
+            effectiveLifetime,
+            dispatcher,
+            stateEndpoint,
+            BindingEndpoint<T>.WriteOnly(value =>
+            {
+                if (syncing || actionRef is null)
+                    return;
+                using var currentVariant = actionRef.GetState();
+                if (currentVariant is not null && parameter.TryDecode(currentVariant, out var current) &&
+                    EqualityComparer<T>.Default.Equals(current, value))
+                    return;
+                using var encoded = parameter.Encode(value);
+                actionRef.SetState(encoded);
+            }),
+            new BindingOptions<T, T>());
+        routes[name].AddCleanup(sub.Dispose);
+        return action;
+    }
+
+    [OverloadResolutionPriority(1)]
+    public SimpleAction AddAsync<T>(
+        string name,
+        ActionParameter<T> parameter,
+        Func<T, CancellationToken, ValueTask> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(parameter);
         ArgumentNullException.ThrowIfNull(execute);
-        var child = lifetime.CreateChild();
+        var parentLifetime = ResolveRouteLifetime(routeLifetime);
+        var child = parentLifetime.CreateChild();
         var operation = CreateOperation(child, execute, policy);
+        var gateWhileRunning = disableWhileRunning && policy == OperationPolicy.Exclusive;
         try
         {
-            var action = Register(name, VariantType.New(parameter.Signature), (sender, args) =>
-                Observe(operation.RunAsync(parameter.Decode(RequireParameter(args))), child, name), () => true, null);
-            routes[name].AddCleanup(() => { operation.Cancel(); child.Retire(); });
+            var action = Register(
+                name,
+                parameter.VariantType,
+                execute: (route, args) =>
+                {
+                    var decoded = parameter.Decode(RequireParameter(args, name));
+                    if (!route.IsGloballyExecutable())
+                        return;
+                    if (canExecute?.Invoke(decoded) == false)
+                        return;
+                    Observe(operation.RunAsync(decoded), child, name);
+                },
+                canExecuteGlobally: () =>
+                    (!gateWhileRunning || !operation.IsRunning) &&
+                    (globalCanExecute?.Invoke() ?? true),
+                command: null,
+                routeLifetime: parentLifetime,
+                targetValidator: (_, arg) =>
+                    (!gateWhileRunning || !operation.IsRunning) &&
+                    TryDecodeObject(parameter, arg, out var typed) &&
+                    (canExecute?.Invoke(typed) ?? true),
+                parameterDecoder: variant => parameter.TryDecode(variant, out var decoded) ? (true, decoded) : (false, null));
+
+            var route = routes[name];
+            if (gateWhileRunning)
+            {
+                PropertyChangedEventHandler runningChanged = (_, e) =>
+                {
+                    if (e.PropertyName == nameof(ScopedOperation<T, bool>.IsRunning))
+                        route.UpdateEnabled();
+                };
+                operation.PropertyChanged += runningChanged;
+                route.AddCleanup(() => operation.PropertyChanged -= runningChanged);
+            }
+            route.AddCleanup(() => { operation.Cancel(); child.Retire(); });
             return action;
         }
         catch { operation.Cancel(); child.Retire(); throw; }
     }
 
-    public SimpleAction AddAsync(string name, Func<CancellationToken, ValueTask> execute,
-        OperationPolicy policy = OperationPolicy.Exclusive)
+    public SimpleAction AddAsync<T>(
+        string name,
+        ActionParameter<T> parameter,
+        Func<T, CancellationToken, Task> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null)
     {
         ArgumentNullException.ThrowIfNull(execute);
-        var child = lifetime.CreateChild();
+        return AddAsync(
+            name,
+            parameter,
+            (arg, ct) => new ValueTask(execute(arg, ct)),
+            policy,
+            canExecute,
+            globalCanExecute,
+            disableWhileRunning,
+            routeLifetime);
+    }
+
+    [OverloadResolutionPriority(1)]
+    public SimpleAction AddAsync(
+        string name,
+        Func<CancellationToken, ValueTask> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<bool>? canExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(execute);
+        var parentLifetime = ResolveRouteLifetime(routeLifetime);
+        var child = parentLifetime.CreateChild();
         var operation = new ScopedOperation(child, dispatcher, execute, policy, default, default, null, ErrorSubsystem.Action);
+        var gateWhileRunning = disableWhileRunning && policy == OperationPolicy.Exclusive;
         try
         {
-            var action = Register(name, null, (_, _) => Observe(operation.RunAsync(), child, name), () => true, null);
-            routes[name].AddCleanup(() => { operation.Cancel(); child.Retire(); });
+            var action = Register(
+                name,
+                parameterType: null,
+                execute: (route, args) =>
+                {
+                    RejectUnexpectedParameter(args, name);
+                    if (!route.IsGloballyExecutable())
+                        return;
+                    Observe(operation.RunAsync(), child, name);
+                },
+                canExecuteGlobally: () =>
+                    (!gateWhileRunning || !operation.IsRunning) &&
+                    (canExecute?.Invoke() ?? true),
+                command: null,
+                routeLifetime: parentLifetime);
+
+            var route = routes[name];
+            if (gateWhileRunning)
+            {
+                PropertyChangedEventHandler runningChanged = (_, e) =>
+                {
+                    if (e.PropertyName == nameof(ScopedOperation.IsRunning))
+                        route.UpdateEnabled();
+                };
+                operation.PropertyChanged += runningChanged;
+                route.AddCleanup(() => operation.PropertyChanged -= runningChanged);
+            }
+            route.AddCleanup(() => { operation.Cancel(); child.Retire(); });
             return action;
         }
         catch { operation.Cancel(); child.Retire(); throw; }
+    }
+
+    public SimpleAction AddAsync(
+        string name,
+        Func<CancellationToken, Task> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<bool>? canExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(execute);
+        return AddAsync(
+            name,
+            ct => new ValueTask(execute(ct)),
+            policy,
+            canExecute,
+            disableWhileRunning,
+            routeLifetime);
+    }
+
+    /// <summary>
+    /// Integrates an external async <see cref="ICommand"/> (such as an <c>IAsyncRelayCommand</c> or <see cref="AsyncActionCommand"/>)
+    /// while tracking its async completion, cancellation on teardown, and unhandled error reporting via <see cref="ErrorSubsystem.Action"/>.
+    /// </summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public SimpleAction AddExternalAsyncCommand(
+        string name,
+        ICommand command,
+        Func<Task> executeAsync,
+        System.Action? cancel = null,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(executeAsync);
+        var parentLifetime = ResolveRouteLifetime(routeLifetime);
+        var child = parentLifetime.CreateChild();
+        var action = Register(
+            name,
+            parameterType: null,
+            execute: (route, args) =>
+            {
+                RejectUnexpectedParameter(args, name);
+                if (route.CurrentCommand is { } current && current.CanExecute(null))
+                {
+                    child.Run(
+                        async _ => await executeAsync().ConfigureAwait(false),
+                        ErrorSubsystem.Action,
+                        "ExecuteAsync",
+                        name);
+                }
+            },
+            canExecuteGlobally: null,
+            command: command,
+            routeLifetime: parentLifetime,
+            globalCanExecuteFromCommand: cmd => cmd?.CanExecute(null) ?? false,
+            targetValidator: (cmd, _) => cmd?.CanExecute(null) ?? false);
+        routes[name].AddCleanup(() =>
+        {
+            if (cancel is not null)
+            {
+                try { cancel(); }
+                catch (Exception ex) { parentLifetime.Report(ex, ErrorSubsystem.Action, "Cancel", ErrorPhase.Teardown, name); }
+            }
+            child.Retire();
+        });
+        return action;
+    }
+
+    /// <summary>
+    /// Integrates a parameterized external async <see cref="ICommand"/> (such as <c>IAsyncRelayCommand&lt;T&gt;</c>)
+    /// with honest global availability and activation-time argument validation.
+    /// </summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public SimpleAction AddExternalAsyncCommand<T>(
+        string name,
+        ActionParameter<T> parameter,
+        ICommand command,
+        Func<T, Task> executeAsync,
+        System.Action? cancel = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(parameter);
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(executeAsync);
+        var parentLifetime = ResolveRouteLifetime(routeLifetime);
+        var child = parentLifetime.CreateChild();
+        var action = Register(
+            name,
+            parameter.VariantType,
+            execute: (route, args) =>
+            {
+                var value = parameter.Decode(RequireParameter(args, name));
+                if (!route.IsGloballyExecutable())
+                    return;
+                if (route.CurrentCommand is { } current && current.CanExecute(value))
+                {
+                    child.Run(
+                        async _ => await executeAsync(value).ConfigureAwait(false),
+                        ErrorSubsystem.Action,
+                        "ExecuteAsync",
+                        name);
+                }
+            },
+            canExecuteGlobally: globalCanExecute,
+            command: command,
+            routeLifetime: parentLifetime,
+            globalCanExecuteFromCommand: cmd => cmd is not null && (globalCanExecute?.Invoke() ?? true),
+            targetValidator: (cmd, arg) => cmd is not null && TryDecodeObject(parameter, arg, out var typed) && cmd.CanExecute(typed),
+            parameterDecoder: variant => parameter.TryDecode(variant, out var decoded) ? (true, decoded) : (false, null));
+        routes[name].AddCleanup(() =>
+        {
+            if (cancel is not null)
+            {
+                try { cancel(); }
+                catch (Exception ex) { parentLifetime.Report(ex, ErrorSubsystem.Action, "Cancel", ErrorPhase.Teardown, name); }
+            }
+            child.Retire();
+        });
+        return action;
+    }
+
+    /// <summary>Evaluates whether the named action can execute for <paramref name="target"/> right now.</summary>
+    public bool CanExecuteTarget<T>(string name, T target)
+    {
+        dispatcher.VerifyAccess();
+        if (disposed || !lifetime.IsActive || !routes.TryGetValue(name, out var route))
+            return false;
+        return route.CanExecuteTarget(target);
+    }
+
+    /// <summary>Validates <paramref name="target"/> and activates the named parameterized action only if executable.</summary>
+    public bool TryActivate<T>(string name, ActionParameter<T> parameter, T target)
+    {
+        ArgumentNullException.ThrowIfNull(parameter);
+        dispatcher.VerifyAccess();
+        if (disposed || !lifetime.IsActive || !routes.TryGetValue(name, out var route))
+            return false;
+        if (!route.CanExecuteTarget(target) || route.Action is not { } native)
+            return false;
+        using var variant = parameter.Encode(target);
+        native.Activate(variant);
+        return true;
+    }
+
+    /// <summary>Manually refreshes enabled states and target sensitivity bindings for the named action.</summary>
+    public void Refresh(string name)
+    {
+        dispatcher.VerifyAccess();
+        if (!disposed && routes.TryGetValue(name, out var route))
+            route.UpdateEnabled();
+    }
+
+    /// <summary>Manually refreshes enabled states and target sensitivity bindings for all registered actions.</summary>
+    public void RefreshAll()
+    {
+        dispatcher.VerifyAccess();
+        if (disposed)
+            return;
+        foreach (var route in routes.Values.ToArray())
+            route.UpdateEnabled();
+    }
+
+    /// <summary>
+    /// Binds a widget's <see cref="Widget.Sensitive"/> property to a specific target argument of a parameterized action,
+    /// overriding GTK's single global action enabled state when per-target availability varies.
+    /// </summary>
+    public IDisposable BindSensitivity<T>(
+        Widget widget,
+        string actionName,
+        ActionParameter<T> parameter,
+        T target,
+        LifetimeScope? bindingLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentException.ThrowIfNullOrWhiteSpace(actionName);
+        ArgumentNullException.ThrowIfNull(parameter);
+        dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(disposed || !lifetime.IsActive, this);
+        if (!routes.TryGetValue(actionName, out var route))
+            throw new KeyNotFoundException($"No action named '{actionName}' is registered in this ActionScope.");
+
+        var effectiveLifetime = ResolveRouteLifetime(bindingLifetime);
+        return route.BindTargetSensitivity(widget, () => (true, target), effectiveLifetime);
+    }
+
+    /// <summary>
+    /// Binds a <see cref="Gtk.Actionable"/> widget's <see cref="Widget.Sensitive"/> property to its current
+    /// <c>action-target</c> value on the named parameterized action.
+    /// </summary>
+    public IDisposable BindActionableSensitivity(
+        Widget widget,
+        string actionName,
+        LifetimeScope? bindingLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentException.ThrowIfNullOrWhiteSpace(actionName);
+        dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(disposed || !lifetime.IsActive, this);
+        if (widget is not Actionable actionable)
+            throw new ArgumentException($"Widget '{widget.GetType().Name}' does not implement Gtk.Actionable.", nameof(widget));
+        if (!routes.TryGetValue(actionName, out var route))
+            throw new KeyNotFoundException($"No action named '{actionName}' is registered in this ActionScope.");
+
+        var effectiveLifetime = ResolveRouteLifetime(bindingLifetime);
+        return route.BindActionableSensitivity(widget, actionable, effectiveLifetime);
+    }
+
+    /// <summary>
+    /// Binds any widget's <see cref="Widget.Sensitive"/> property directly to an <see cref="ICommand"/> evaluated with <paramref name="target"/>.
+    /// </summary>
+    public static IDisposable BindSensitivity<T>(
+        Widget widget,
+        ICommand command,
+        T target,
+        LifetimeScope lifetime,
+        IUiDispatcher dispatcher)
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(lifetime);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(!lifetime.IsActive, lifetime);
+        return new StandaloneSensitivityBinding<T>(widget, command, target, lifetime, dispatcher);
     }
 
     public bool Remove(string name)
     {
         dispatcher.VerifyAccess();
-        if (!routes.Remove(name, out var route)) return false;
+        if (!routes.Remove(name, out var route))
+            return false;
         route.Dispose();
         actionMap.RemoveAction(name);
         return true;
@@ -140,18 +889,19 @@ public sealed class ActionScope : IDisposable
     public void Dispose()
     {
         dispatcher.VerifyAccess();
-        if (disposed) return;
+        if (disposed)
+            return;
         disposed = true;
         List<Exception>? errors = null;
         try { lifetimeRegistration.Dispose(); }
         catch (Exception ex) { (errors ??= []).Add(ex); }
 
-        foreach (var route in routes.Values)
+        foreach (var route in routes.Values.ToArray())
         {
             try { route.Dispose(); }
             catch (Exception ex) { (errors ??= []).Add(ex); }
         }
-        foreach (var name in routes.Keys)
+        foreach (var name in routes.Keys.ToArray())
         {
             try { actionMap.RemoveAction(name); }
             catch (Exception ex) { (errors ??= []).Add(ex); }
@@ -164,35 +914,124 @@ public sealed class ActionScope : IDisposable
         if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
-    private ScopedOperation<T, bool> CreateOperation<T>(LifetimeScope scope, Func<T, CancellationToken, ValueTask> execute, OperationPolicy policy) =>
-        new(scope, dispatcher, async (value, token) =>
-        {
-            await execute(value, token).ConfigureAwait(false);
-            return true;
-        }, _ => { }, policy, releaseUndelivered: null, ErrorSubsystem.Action);
+    private LifetimeScope ResolveRouteLifetime(LifetimeScope? routeLifetime)
+    {
+        var effective = routeLifetime ?? lifetime;
+        ObjectDisposedException.ThrowIf(!effective.IsActive, effective);
+        return effective;
+    }
 
-    private static Variant RequireParameter(SimpleAction.ActivateSignalArgs args) =>
-        args.Parameter ?? throw new ArgumentException("The action requires a typed parameter.");
+    private void RemoveOwnedRoute(string name, Route expected)
+    {
+        if (disposed)
+            return;
+        if (routes.TryGetValue(name, out var existing) && ReferenceEquals(existing, expected))
+        {
+            routes.Remove(name);
+            existing.Dispose();
+            actionMap.RemoveAction(name);
+        }
+    }
+
+    private ScopedOperation<T, bool> CreateOperation<T>(
+        LifetimeScope scope,
+        Func<T, CancellationToken, ValueTask> execute,
+        OperationPolicy policy) =>
+        new(
+            scope,
+            dispatcher,
+            async (value, token) =>
+            {
+                await execute(value, token).ConfigureAwait(false);
+                return true;
+            },
+            _ => { },
+            policy,
+            releaseUndelivered: null,
+            ErrorSubsystem.Action);
+
+    private static Variant RequireParameter(SimpleAction.ActivateSignalArgs args, string name) =>
+        args.Parameter ?? throw new ArgumentException($"Action '{name}' requires a typed parameter.");
+
+    private static void RejectUnexpectedParameter(SimpleAction.ActivateSignalArgs args, string name)
+    {
+        if (args.Parameter is not null)
+            throw new ArgumentException($"Action '{name}' does not accept a parameter.");
+    }
+
+    private static Func<bool>? ExtractGlobalPredicate<T>(ICommand command) => command switch
+    {
+        ActionCommand<T> typed => typed.CanExecuteGlobally,
+        AsyncActionCommand<T> typedAsync => typedAsync.CanExecuteGlobally,
+        _ => null
+    };
+
+    private static bool TryDecodeObject<T>(ActionParameter<T> parameter, object? arg, out T value)
+    {
+        if (arg is T typed)
+        {
+            if (parameter.IsValidValueOrDefault(typed))
+            {
+                value = typed;
+                return true;
+            }
+        }
+        else if (arg is null && default(T) is null)
+        {
+            value = default!;
+            return parameter.IsValidValueOrDefault(value);
+        }
+        value = default!;
+        return false;
+    }
 
     private static void Observe(Task<OperationDisposition> task, LifetimeScope scope, string name) =>
         _ = ObserveAsync(task, scope, name);
 
-    private static async System.Threading.Tasks.Task ObserveAsync(Task<OperationDisposition> task, LifetimeScope scope, string name)
+    private static async Task ObserveAsync(Task<OperationDisposition> task, LifetimeScope scope, string name)
     {
         try { await task; }
         catch (Exception ex) { scope.Report(ex, ErrorSubsystem.Action, "ExecuteAsync", ErrorPhase.Execution, name); }
     }
 
-    private SimpleAction Register(string name, VariantType? parameterType, System.Action<SimpleAction, SimpleAction.ActivateSignalArgs> execute,
-        Func<bool> canExecute, ICommand? command, Variant? state = null, System.Action<SimpleAction, Variant>? changeState = null)
+    private SimpleAction Register(
+        string name,
+        VariantType? parameterType,
+        System.Action<Route, SimpleAction.ActivateSignalArgs> execute,
+        Func<bool>? canExecuteGlobally,
+        ICommand? command,
+        LifetimeScope? routeLifetime = null,
+        Variant? state = null,
+        System.Action<SimpleAction, Variant>? changeState = null,
+        Func<ICommand?, bool>? globalCanExecuteFromCommand = null,
+        Func<ICommand?, object?, bool>? targetValidator = null,
+        Func<Variant?, (bool Ok, object? Value)>? parameterDecoder = null)
     {
         dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(disposed || !lifetime.IsActive, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (!Gio.Functions.ActionNameIsValid(name))
+            throw new ArgumentException($"Invalid Gio action name '{name}'. Action names may contain ASCII letters, digits, '.', and '-'.", nameof(name));
         if (routes.ContainsKey(name) || actionMap.LookupAction(name) is not null)
             throw new ArgumentException($"An action named '{name}' already exists.", nameof(name));
-        var native = state is null ? SimpleAction.New(name, parameterType) : SimpleAction.NewStateful(name, parameterType, state);
-        var route = new Route(this, name, native, execute, canExecute, command, changeState);
+
+        var effectiveLifetime = ResolveRouteLifetime(routeLifetime);
+        var native = state is null
+            ? SimpleAction.New(name, parameterType)
+            : SimpleAction.NewStateful(name, parameterType, state);
+        var route = new Route(
+            this,
+            name,
+            native,
+            execute,
+            canExecuteGlobally,
+            command,
+            effectiveLifetime,
+            changeState,
+            globalCanExecuteFromCommand,
+            targetValidator,
+            parameterDecoder);
+
         var added = false;
         try
         {
@@ -203,6 +1042,11 @@ public sealed class ActionScope : IDisposable
             added = true;
             routes.Add(name, route);
             route.Subscribe();
+            if (!ReferenceEquals(effectiveLifetime, lifetime))
+            {
+                var reg = effectiveLifetime.OnRetire(() => RemoveOwnedRoute(name, route));
+                route.AddCleanup(reg.Dispose);
+            }
             route.UpdateEnabled();
             return native;
         }
@@ -210,38 +1054,98 @@ public sealed class ActionScope : IDisposable
         {
             routes.Remove(name);
             route.Dispose();
-            if (added) actionMap.RemoveAction(name);
+            if (added)
+                actionMap.RemoveAction(name);
             native.Dispose();
             throw;
         }
     }
 
-    private void ExecuteCommand(ICommand command, object? parameter)
+    private sealed class Route : IDisposable
     {
-        if (command.CanExecute(parameter)) command.Execute(parameter);
-    }
-
-    private sealed class Route(ActionScope owner, string name, SimpleAction action,
-        System.Action<SimpleAction, SimpleAction.ActivateSignalArgs> execute, Func<bool> canExecute, ICommand? command,
-        System.Action<SimpleAction, Variant>? changeState) : IDisposable
-    {
-        private ActionScope? owner = owner;
-        private readonly string name = name;
-        private SimpleAction? action = action;
-        private System.Action<SimpleAction, SimpleAction.ActivateSignalArgs>? execute = execute;
-        private Func<bool>? canExecute = canExecute;
-        private ICommand? command = command;
-        private System.Action<SimpleAction, Variant>? changeState = changeState;
+        private ActionScope? owner;
+        private readonly string name;
+        private SimpleAction? action;
+        private System.Action<Route, SimpleAction.ActivateSignalArgs>? execute;
+        private Func<bool>? canExecuteGlobally;
+        private ICommand? command;
+        private LifetimeScope? routeLifetime;
+        private System.Action<SimpleAction, Variant>? changeState;
+        private Func<ICommand?, bool>? globalCanExecuteFromCommand;
+        private Func<ICommand?, object?, bool>? targetValidator;
+        private Func<Variant?, (bool Ok, object? Value)>? parameterDecoder;
         private bool active = true;
         private EventHandler? canExecuteChanged;
         private readonly List<System.Action> cleanups = [];
+        private readonly List<System.Action> enabledObservers = [];
+
+        public Route(
+            ActionScope owner,
+            string name,
+            SimpleAction action,
+            System.Action<Route, SimpleAction.ActivateSignalArgs> execute,
+            Func<bool>? canExecuteGlobally,
+            ICommand? command,
+            LifetimeScope routeLifetime,
+            System.Action<SimpleAction, Variant>? changeState,
+            Func<ICommand?, bool>? globalCanExecuteFromCommand,
+            Func<ICommand?, object?, bool>? targetValidator,
+            Func<Variant?, (bool Ok, object? Value)>? parameterDecoder)
+        {
+            this.owner = owner;
+            this.name = name;
+            this.action = action;
+            this.execute = execute;
+            this.canExecuteGlobally = canExecuteGlobally;
+            this.command = command;
+            this.routeLifetime = routeLifetime;
+            this.changeState = changeState;
+            this.globalCanExecuteFromCommand = globalCanExecuteFromCommand;
+            this.targetValidator = targetValidator;
+            this.parameterDecoder = parameterDecoder;
+        }
+
+        public SimpleAction? Action => action;
+        public ICommand? CurrentCommand => command;
+        public bool IsActive => active && owner is { lifetime.IsActive: true } && routeLifetime is { IsActive: true };
+
+        public bool IsGloballyExecutable()
+        {
+            if (!IsActive)
+                return false;
+            if (globalCanExecuteFromCommand is not null)
+                return globalCanExecuteFromCommand(command);
+            return canExecuteGlobally?.Invoke() ?? true;
+        }
+
+        public bool CanExecuteTarget(object? target)
+        {
+            if (!IsGloballyExecutable())
+                return false;
+            if (targetValidator is not null)
+                return targetValidator(command, target);
+            return command is null || command.CanExecute(target);
+        }
+
+        public bool TryDecodeVariant(Variant? variant, out object? value)
+        {
+            if (parameterDecoder is null)
+            {
+                value = null;
+                return variant is null;
+            }
+            var (ok, decoded) = parameterDecoder(variant);
+            value = decoded;
+            return ok;
+        }
 
         public void Activate(SimpleAction sender, SimpleAction.ActivateSignalArgs args)
         {
             var currentOwner = owner;
             var currentExecute = execute;
-            if (!active || currentOwner is null || currentExecute is null || !currentOwner.lifetime.IsActive) return;
-            try { currentExecute(sender, args); }
+            if (!IsActive || currentOwner is null || currentExecute is null)
+                return;
+            try { currentExecute(this, args); }
             catch (Exception ex) { currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "Activate", ErrorPhase.Execution, name); }
         }
 
@@ -249,26 +1153,121 @@ public sealed class ActionScope : IDisposable
         {
             var currentOwner = owner;
             var change = changeState;
-            if (currentOwner?.lifetime.IsActive != true || change is null || args.Value is not { } value)
+            if (!IsActive || currentOwner is null || change is null || args.Value is not { } value)
                 return;
             try { change(sender, value); }
             catch (Exception ex) { currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "ChangeState", ErrorPhase.Execution, name); }
+        }
+
+        public void ReplaceCommand(ICommand? next)
+        {
+            if (!active)
+                return;
+            if (ReferenceEquals(command, next))
+            {
+                UpdateEnabled();
+                return;
+            }
+            if (command is not null && canExecuteChanged is not null)
+            {
+                try { command.CanExecuteChanged -= canExecuteChanged; }
+                catch { }
+            }
+            command = next;
+            if (command is not null && canExecuteChanged is not null)
+                command.CanExecuteChanged += canExecuteChanged;
+            UpdateEnabled();
         }
 
         public void UpdateEnabled()
         {
             var currentAction = action;
             var currentOwner = owner;
-            if (!active || currentAction is null || currentOwner is null) return;
-            try { currentAction.Enabled = currentOwner.lifetime.IsActive && (canExecute?.Invoke() ?? false); }
-            catch (Exception ex) { currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "CanExecute", ErrorPhase.Execution, name); }
+            if (!active || currentAction is null || currentOwner is null)
+                return;
+            try
+            {
+                currentAction.Enabled = IsGloballyExecutable();
+            }
+            catch (Exception ex)
+            {
+                currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "CanExecute", ErrorPhase.Execution, name);
+            }
+            NotifyEnabledObservers();
+        }
+
+        public IDisposable BindTargetSensitivity(Widget widget, Func<(bool HasValue, object? Value)> getTarget, LifetimeScope bindingLifetime)
+        {
+            void Refresh()
+            {
+                if (!active || !bindingLifetime.IsActive)
+                    return;
+                var (hasValue, target) = getTarget();
+                var sensitive = hasValue && IsGloballyExecutable() && CanExecuteTarget(target);
+                widget.SetSensitive(sensitive);
+            }
+
+            enabledObservers.Add(Refresh);
+            var retireReg = bindingLifetime.OnRetire(() => enabledObservers.Remove(Refresh));
+            Refresh();
+            return new SensitivityHandle(() =>
+            {
+                enabledObservers.Remove(Refresh);
+                retireReg.Dispose();
+            });
+        }
+
+        public IDisposable BindActionableSensitivity(Widget widget, Actionable actionable, LifetimeScope bindingLifetime)
+        {
+            void Refresh()
+            {
+                if (!active || !bindingLifetime.IsActive)
+                    return;
+                using var targetVariant = actionable.GetActionTargetValue();
+                if (!TryDecodeVariant(targetVariant, out var decoded))
+                {
+                    widget.SetSensitive(false);
+                    return;
+                }
+                widget.SetSensitive(IsGloballyExecutable() && CanExecuteTarget(decoded));
+            }
+
+            GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> notify = (_, _) => Refresh();
+            GObject.Object.NotifySignal.Connect(widget, notify, detail: "action-target");
+            enabledObservers.Add(Refresh);
+            var retireReg = bindingLifetime.OnRetire(() =>
+            {
+                enabledObservers.Remove(Refresh);
+                try { GObject.Object.NotifySignal.Disconnect(widget, notify); }
+                catch { }
+            });
+            Refresh();
+            return new SensitivityHandle(() =>
+            {
+                enabledObservers.Remove(Refresh);
+                try { GObject.Object.NotifySignal.Disconnect(widget, notify); }
+                catch { }
+                retireReg.Dispose();
+            });
+        }
+
+        private void NotifyEnabledObservers()
+        {
+            if (enabledObservers.Count == 0)
+                return;
+            foreach (var observer in enabledObservers.ToArray())
+            {
+                try { observer(); }
+                catch (Exception ex) { owner?.lifetime.Report(ex, ErrorSubsystem.Action, "Sensitivity", ErrorPhase.Execution, name); }
+            }
         }
 
         public void AddCleanup(System.Action cleanup) => cleanups.Add(cleanup);
 
         public void Dispose()
         {
-            if (!active) return;
+            if (!active)
+                return;
             active = false;
             var currentAction = action;
             var currentCommand = command;
@@ -276,11 +1275,16 @@ public sealed class ActionScope : IDisposable
             var hadChangeState = changeState is not null;
             owner = null;
             command = null;
+            routeLifetime = null;
             execute = null;
             changeState = null;
-            canExecute = null;
+            canExecuteGlobally = null;
+            globalCanExecuteFromCommand = null;
+            targetValidator = null;
+            parameterDecoder = null;
             action = null;
             canExecuteChanged = null;
+            enabledObservers.Clear();
 
             List<Exception>? errors = null;
             if (currentAction is not null)
@@ -288,7 +1292,7 @@ public sealed class ActionScope : IDisposable
                 try { currentAction.Enabled = false; }
                 catch (Exception ex) { (errors ??= []).Add(ex); }
             }
-            foreach (var cleanup in cleanups)
+            foreach (var cleanup in cleanups.ToArray())
             {
                 try { cleanup(); }
                 catch (Exception ex) { (errors ??= []).Add(ex); }
@@ -315,15 +1319,16 @@ public sealed class ActionScope : IDisposable
 
         public void Subscribe()
         {
-            var currentCommand = command;
-            if (currentCommand is null) return;
             var weak = new WeakReference<Route>(this);
             canExecuteChanged = (_, _) =>
             {
-                if (!weak.TryGetTarget(out var route)) return;
+                if (!weak.TryGetTarget(out var route))
+                    return;
                 var currentOwner = route.owner;
-                if (currentOwner is null) return;
-                if (currentOwner.dispatcher.CheckAccess()) route.UpdateEnabled();
+                if (currentOwner is null || !route.active)
+                    return;
+                if (currentOwner.dispatcher.CheckAccess())
+                    route.UpdateEnabled();
                 else
                 {
                     try { currentOwner.dispatcher.Post(route.UpdateEnabled); }
@@ -331,7 +1336,90 @@ public sealed class ActionScope : IDisposable
                     catch (Exception ex) { currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "CanExecuteChanged", ErrorPhase.Execution, route.name); }
                 }
             };
-            currentCommand.CanExecuteChanged += canExecuteChanged;
+            if (command is not null)
+                command.CanExecuteChanged += canExecuteChanged;
+        }
+    }
+
+    private sealed class StandaloneSensitivityBinding<T> : IDisposable
+    {
+        private Widget? widget;
+        private ICommand? command;
+        private readonly T target;
+        private readonly LifetimeScope lifetime;
+        private readonly IUiDispatcher dispatcher;
+        private readonly IDisposable retireReg;
+        private EventHandler? handler;
+        private bool disposed;
+
+        public StandaloneSensitivityBinding(Widget widget, ICommand command, T target, LifetimeScope lifetime, IUiDispatcher dispatcher)
+        {
+            this.widget = widget;
+            this.command = command;
+            this.target = target;
+            this.lifetime = lifetime;
+            this.dispatcher = dispatcher;
+            var weak = new WeakReference<StandaloneSensitivityBinding<T>>(this);
+            handler = (_, _) =>
+            {
+                if (!weak.TryGetTarget(out var self) || self.disposed)
+                    return;
+                if (self.dispatcher.CheckAccess())
+                    self.Update();
+                else
+                {
+                    try { self.dispatcher.Post(self.Update); }
+                    catch (InvalidOperationException) when (!self.lifetime.IsActive) { }
+                }
+            };
+            command.CanExecuteChanged += handler;
+            retireReg = lifetime.OnRetire(Dispose);
+            Update();
+        }
+
+        private void Update()
+        {
+            if (disposed || widget is null || command is null || !lifetime.IsActive)
+                return;
+            widget.SetSensitive(command.CanExecute(target));
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+                return;
+            disposed = true;
+            if (command is not null && handler is not null)
+            {
+                try { command.CanExecuteChanged -= handler; }
+                catch { }
+            }
+            command = null;
+            widget = null;
+            handler = null;
+            retireReg.Dispose();
+        }
+    }
+
+    private sealed class SensitivityHandle(System.Action release) : IDisposable
+    {
+        private System.Action? release = release;
+        public void Dispose() => Interlocked.Exchange(ref release, null)?.Invoke();
+    }
+}
+
+internal static class ActionParameterValidationExtensions
+{
+    public static bool IsValidValueOrDefault<T>(this ActionParameter<T> parameter, T value)
+    {
+        try
+        {
+            using var encoded = parameter.Encode(value);
+            return parameter.TryDecode(encoded, out _);
+        }
+        catch
+        {
+            return false;
         }
     }
 }
