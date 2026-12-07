@@ -811,7 +811,7 @@ internal static class BindingChecks
         Require(checkModel.Value && checkLabel.GetLabel() == "On",
             $"Gtk.CheckButton / Gtk.Label interaction failed: model={checkModel.Value}, label='{checkLabel.GetLabel()}'.");
 
-        // 4. Inspect native GBinding behavior on a GObject.Object projection-like property:
+        // 4. Inspect native GBinding behavior on both GTK widgets and a generated FormProjection:
         // Verify GTK's GBinding drops synchronous notify during g_object_set_property (documenting
         // why managed Binding reconciliation is distinct from native GBinding).
         var entryA = Gtk.Entry.New();
@@ -824,6 +824,29 @@ internal static class BindingChecks
         Require(entryA.GetText() == "1234" && entryB.GetText() == "123456",
             "Expected GTK GBinding to demonstrate lack of synchronous reverse reconciliation on target clamp.");
         nativeBinding.Unbind();
+
+        var projectedForm = new GalleryForm { Limit = 25 };
+        Giral.Generated.GalleryModels.FormProjection.GetGType();
+        using var projectionBuilder = Gtk.Builder.New();
+        projectionBuilder.AddFromString("""
+            <interface>
+              <object class="GiralGalleryModelsForm" id="proj" />
+            </interface>
+            """, -1);
+        using var projection = projectionBuilder.GetObject("proj") as Giral.Generated.GalleryModels.FormProjection
+            ?? throw new InvalidOperationException("Could not instantiate generated FormProjection.");
+        projection.Attach(projectedForm, lifetime);
+        var spinProjected = Gtk.SpinButton.NewWithRange(0, 500, 1);
+        var projectedBinding = spinProjected.BindProperty("value", projection, "limit",
+            GObject.BindingFlags.Bidirectional | GObject.BindingFlags.SyncCreate);
+        spinProjected.SetValue(250);
+        // GalleryForm.Limit clamps 250 -> 100 and fires PropertyChanged("Limit") synchronously during
+        // SetNativeProperty, which triggers ProjectionAttachment -> projection.Notify("limit").
+        // Native GBinding suppresses that reverse Notify because its is_updating flag is set, leaving
+        // spinProjected at 250 while projectedForm.Limit is 100.
+        Require(projectedForm.Limit == 100 && spinProjected.GetValue() == 250,
+            $"Unexpected native GBinding projection behavior: model={projectedForm.Limit}, spin={spinProjected.GetValue()}.");
+        projectedBinding.Unbind();
     }
 
     private static BindingEndpoint<string> EntryTextEndpoint(Gtk.Entry entry) => new(

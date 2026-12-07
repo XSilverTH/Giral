@@ -97,6 +97,32 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
                 Convert = query => $"Formatted: {query}"
             });
 
+        Binding.Connect(
+            BindingLifetime,
+            dispatcher,
+            BindingEndpoint<int>.ForProperty(
+                ViewModel,
+                static model => model.Limit,
+                static (model, value) => model.Limit = value,
+                propertyName: nameof(GalleryForm.Limit)),
+            new BindingEndpoint<string>(
+                () => LimitEntry.GetText() ?? string.Empty,
+                value => LimitEntry.SetText(value),
+                changed =>
+                {
+                    GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> handler = (_, _) => changed();
+                    GObject.Object.NotifySignal.Connect(LimitEntry, handler, detail: "text");
+                    return new RelaySubscription(() => GObject.Object.NotifySignal.Disconnect(LimitEntry, handler));
+                }),
+            new BindingOptions<int, string>
+            {
+                Mode = BindingMode.TwoWay,
+                Convert = static limit => limit.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ConvertBack = static text => int.Parse(text, System.Globalization.CultureInfo.InvariantCulture),
+                Validate = static limit => limit <= 0 ? "Limit must be positive" : null,
+                ValidationChanged = error => LimitValidation.SetLabel(error ?? $"Limit: {ViewModel.Limit}")
+            });
+
         AsyncBinding.Connect(
             BindingLifetime,
             dispatcher,
@@ -110,7 +136,7 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
     }
 
     private ValueTask OnReplaceForm() =>
-        ReplaceViewModelAsync(new GalleryForm { Query = "Replacement" });
+        ReplaceViewModelAsync(new GalleryForm { Query = "Replacement", Limit = 50 });
     private void OnCollectionReset() => collection?.Reset();
 
     private void OnCollectionReplace() => collection?.ReplaceRecords();
@@ -187,5 +213,11 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
             Console.WriteLine("retiring: stop requested");
             app.RequestStop();
         });
+    }
+
+    private sealed class RelaySubscription(Action dispose) : IDisposable
+    {
+        private Action? dispose = dispose;
+        public void Dispose() => Interlocked.Exchange(ref dispose, null)?.Invoke();
     }
 }

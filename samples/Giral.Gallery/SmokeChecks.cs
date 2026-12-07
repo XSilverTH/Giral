@@ -66,8 +66,25 @@ internal static class SmokeChecks
             if (summary.GetLabel() != "Query: After replacement" || presentation.GetLabel() != "Formatted: After replacement")
                 throw new InvalidOperationException("The replaced model no longer receives native edits.");
             if (replace.GetNextSibling() is not Gtk.Label asyncPreview ||
-                asyncPreview.GetNextSibling() is not Gtk.Button previewButton)
-                throw new InvalidOperationException("The Gallery async preview controls are missing.");
+                asyncPreview.GetNextSibling() is not Gtk.Button previewButton ||
+                previewButton.GetNextSibling() is not Gtk.Box limitBox ||
+                limitBox.GetFirstChild() is not Gtk.Entry limitEntry ||
+                limitEntry.GetNextSibling() is not Gtk.Label limitValidation)
+                throw new InvalidOperationException("The Gallery async preview or limit controls are missing.");
+            if (limitEntry.GetText() != "50" || limitValidation.GetLabel() != "Limit: 50")
+                throw new InvalidOperationException($"Replacing the model did not refresh the managed two-way limit binding: text='{limitEntry.GetText()}', validation='{limitValidation.GetLabel()}'.");
+            limitEntry.SetText("bad");
+            await dispatcher.InvokeAsync(dispatcher.VerifyAccess);
+            if (limitEntry.GetText() != "bad" || limitValidation.GetLabel() == "Limit: 50")
+                throw new InvalidOperationException("The Gallery limit binding did not preserve invalid conversion input or report an error.");
+            limitEntry.SetText("0");
+            await dispatcher.InvokeAsync(dispatcher.VerifyAccess);
+            if (limitValidation.GetLabel() != "Limit must be positive")
+                throw new InvalidOperationException($"The Gallery limit binding did not report validation failure: '{limitValidation.GetLabel()}'.");
+            limitEntry.SetText("250");
+            await dispatcher.InvokeAsync(dispatcher.VerifyAccess);
+            if (limitEntry.GetText() != "100" || limitValidation.GetLabel() != "Limit: 100")
+                throw new InvalidOperationException($"The Gallery limit binding did not reconcile clamped model normalization: text='{limitEntry.GetText()}', validation='{limitValidation.GetLabel()}'.");
             await WaitForLabelAsync(asyncPreview, "Preview: After replacement");
 
             var deferred = false;

@@ -72,6 +72,16 @@ Adw.ApplicationWindow {
       }
       Gtk.Box {
         orientation: horizontal;
+        spacing: 8;
+        Gtk.Entry limit_entry {
+          placeholder-text: "Limit (1-100)";
+        }
+        Gtk.Label limit_validation {
+          label: "Limit: 25";
+        }
+      }
+      Gtk.Box {
+        orientation: horizontal;
         spacing: 6;
         Gtk.Button collection_reset_button {
           label: "Reset collection";

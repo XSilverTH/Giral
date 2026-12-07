@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 public sealed class GalleryForm : INotifyPropertyChanged
 {
     private string query = string.Empty;
+    private int limit = 25;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -18,6 +19,20 @@ public sealed class GalleryForm : INotifyPropertyChanged
             query = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(Summary));
+        }
+    }
+
+    public int Limit
+    {
+        get => limit;
+        set
+        {
+            var clamped = Math.Clamp(value, 1, 100);
+            if (limit == clamped)
+                return;
+
+            limit = clamped;
+            OnPropertyChanged();
         }
     }
 
