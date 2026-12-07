@@ -20,6 +20,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     private bool retired;
     private bool resourcesRetained;
     private ViewContext? context;
+    private ViewActivationCoordinator? activationCoordinator;
 
     protected View()
     {
@@ -84,7 +85,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         var owned = context.Lifetime.CreateChild();
         RegisterLifetimeCallbacks(owned);
         lifetime = owned;
-        this.context = new ViewContext(context, owned);
+        var coordinator = new ViewActivationCoordinator();
+        activationCoordinator = coordinator;
+        this.context = new ViewContext(context, owned).WithActivationCoordinator(coordinator);
         bindingLifetime = owned.CreateChild();
     }
 
@@ -209,6 +212,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         });
         ActivationLifetime = activation;
         RunWithBindingBatch(OnActivated);
+        activationCoordinator?.Activate();
     }
 
     public void Deactivate()
@@ -217,6 +221,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         var previous = ActivationLifetime;
         if (previous is null)
             return;
+        activationCoordinator?.Deactivate();
         ActivationLifetime = null;
         activationAsyncScope = null;
         previous.Retire();
@@ -230,8 +235,39 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             return ValueTask.CompletedTask;
         ActivationLifetime = null;
         activationAsyncScope = null;
+        return DeactivateCoreAsync(previous);
+    }
+
+    private async ValueTask DeactivateCoreAsync(LifetimeScope previous)
+    {
+        Exception? childFailure = null;
+        if (activationCoordinator is not null)
+        {
+            try
+            {
+                await activationCoordinator.DeactivateAsync();
+            }
+            catch (Exception ex)
+            {
+                childFailure = ex;
+            }
+        }
+
         previous.Retire();
-        return previous.IsExecutingWithin() ? ValueTask.CompletedTask : previous.DisposeAsync();
+        if (!previous.IsExecutingWithin())
+        {
+            try
+            {
+                await previous.DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                childFailure = childFailure is null ? ex : new AggregateException(childFailure, ex);
+            }
+        }
+
+        if (childFailure is not null)
+            throw childFailure;
     }
 
     private void InitializeBlueprint()
@@ -260,7 +296,11 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             root = builtRoot as TRoot
                 ?? throw new InvalidOperationException($"Root object '{blueprint.RootId}' is not a {typeof(TRoot).FullName}.");
 
+            if (context is not null)
+                ViewRootContexts.Register(root, context);
             BindBlueprint(builder);
+            if (context is not null)
+                ViewHost.AttachDescendants(root, context);
             if (ShouldBindViewModelOnInitialize)
             {
                 RunWithBindingBatch(() =>
@@ -369,8 +409,11 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             (errors ??= []).Add(ex);
         }
 
+        if (root is not null)
+            ViewRootContexts.Unregister(root);
         root = null;
         context = null;
+        activationCoordinator = null;
         initialized = false;
         ActivationLifetime = null;
         bindingLifetime = null;
