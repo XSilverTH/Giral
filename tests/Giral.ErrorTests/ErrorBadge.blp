@@ -1,0 +1,14 @@
+using Gtk 4.0;
+
+template $GiralErrorTestsErrorBadge : Gtk.Box {
+  orientation: vertical;
+
+  Gtk.Button fail_button {
+    label: "Fail Template";
+    clicked => $OnFailClicked();
+  }
+
+  Gtk.Label computed_label {
+    label: bind $FormatCaption(template.caption-text) as <string>;
+  }
+}

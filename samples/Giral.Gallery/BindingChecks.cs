@@ -474,7 +474,7 @@ internal static class BindingChecks
     private static async Task CheckRejectedValuesAndConversionFailuresDeterministicAsync()
     {
         var manual = new ManualDispatcher();
-        var scopeErrors = new List<Exception>();
+        var scopeErrors = new List<ErrorReport>();
         await using var lifetime = new LifetimeScope(scopeErrors.Add);
 
         // 1. ConvertBack failure with ValidationChanged: source unchanged, target kept, clears on recovery.
@@ -581,7 +581,7 @@ internal static class BindingChecks
             });
         unhandledTarget.Set("bad");
         manual.Drain();
-        Require(scopeErrors.Count == 1 && unhandledSource.Value == 1,
+        Require(scopeErrors.Count == 1 && scopeErrors[0].Subsystem == ErrorSubsystem.Binding && unhandledSource.Value == 1,
             "Unhandled ConvertBack failure did not report to LifetimeScope.");
 
         lifetime.Retire();

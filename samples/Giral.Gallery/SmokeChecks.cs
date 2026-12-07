@@ -179,6 +179,7 @@ internal static class SmokeChecks
             await CheckGalleryNavigationAsync(label);
             await FeatureChecks.RunAsync(dispatcher);
             await DesktopChecks.RunAsync(window, dispatcher);
+            await ErrorChecks.RunAsync(window, dispatcher);
 
             Console.WriteLine("smoke: ui-dispatch");
             window.Close();

@@ -488,7 +488,7 @@ internal static class LifetimeChecks
 
     private static async Task CheckCleanupExceptionsDoNotAbortRemainingCleanupAsync()
     {
-        var reportedErrors = new List<Exception>();
+        var reportedErrors = new List<ErrorReport>();
         var parent = new LifetimeScope(reportedErrors.Add);
         var child1 = parent.CreateChild();
         var child2 = parent.CreateChild();
@@ -523,20 +523,24 @@ internal static class LifetimeChecks
         }
 
         Require(thrown is not null, "Cleanup exceptions were silently swallowed on DisposeAsync.");
+        Require(reportedErrors.Count == 0,
+            "Awaited DisposeAsync unexpectedly duplicated errors to the scope error handler.");
         Require(child1OtherRetire && child1OtherRelease && child2Release && parentOtherRetire && parentOtherRelease,
             "An exception during cleanup prevented remaining cleanup callbacks from running.");
         Require(child1.IsDisposed && child2.IsDisposed && parent.IsDisposed,
             "Scopes did not transition to IsDisposed after cleanup failures.");
 
-        // Verify Retire()-only failure reports to the error handler and still completes remaining cleanup.
-        var standaloneErrors = new List<Exception>();
+        // Verify Retire()-only failure reports once to the error handler and still completes remaining cleanup.
+        var standaloneErrors = new List<ErrorReport>();
         var standalone = new LifetimeScope(standaloneErrors.Add);
         var standaloneOtherRan = false;
         standalone.OnRelease(() => standaloneOtherRan = true);
         standalone.OnRelease(() => throw new InvalidOperationException("retire-only-boom"));
         standalone.Retire();
-        Require(standaloneOtherRan && standalone.IsDisposed && standaloneErrors.Count == 1,
-            "Retire-only cleanup exception was not handled while completing remaining cleanup.");
+        Require(standaloneOtherRan && standalone.IsDisposed && standaloneErrors.Count == 1 &&
+                standaloneErrors[0].Subsystem == ErrorSubsystem.Lifetime &&
+                standaloneErrors[0].Phase == ErrorPhase.Teardown,
+            "Retire-only cleanup exception was not reported once with teardown context while completing remaining cleanup.");
     }
 
     private static async Task CheckRepeatedRetirementAndDisposalAsync(IUiDispatcher dispatcher)

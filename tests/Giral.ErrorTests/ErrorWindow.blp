@@ -1,0 +1,26 @@
+using Gtk 4.0;
+using ErrorTests 1.0;
+using ErrorModels 1.0;
+
+ErrorModels.ProbeModel model {}
+
+Gtk.Window window {
+  title: "Error Tests";
+
+  Gtk.Box root_box {
+    orientation: vertical;
+
+    ErrorTests.ErrorBadge badge {
+      caption-text: "initial";
+    }
+
+    Gtk.Entry model_entry {
+      text: bind model.text bidirectional;
+    }
+
+    Gtk.Button async_button {
+      label: "Async Fail";
+      clicked => $OnAsyncButtonClicked();
+    }
+  }
+}
