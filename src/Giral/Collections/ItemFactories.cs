@@ -21,7 +21,7 @@ public static class ItemFactories
         factory.OnBind += relay.Bind;
         factory.OnUnbind += relay.Unbind;
         factory.OnTeardown += relay.Teardown;
-        owner.OnRelease(relay.Detach);
+        owner.OnRetire(relay.Detach);
         return factory;
     }
 
@@ -183,8 +183,7 @@ public static class ItemFactories
             private static void EndBinding(ItemState state)
             {
                 var activation = state.Deactivate();
-                if (activation is not null)
-                    _ = activation.DisposeAsync();
+                activation?.Retire();
             }
 
             private sealed class ItemState(Gtk.ListItem listItem, TWidget widget)

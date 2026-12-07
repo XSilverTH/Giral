@@ -155,7 +155,7 @@ public static class WindowStateTracking
         var tracking = new Tracking(window, context, store, key, state);
         tracking.Restore();
         tracking.Connect();
-        context.Lifetime.OnRelease(tracking.Release);
+        context.Lifetime.OnRetire(tracking.Release);
     }
 
     private sealed class Tracking(Gtk.Window window, ViewContext context, IWindowStateStore store, string key, WindowState? saved)

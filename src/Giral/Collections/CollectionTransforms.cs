@@ -17,7 +17,7 @@ public static class CollectionTransforms
         var relay = new FilterRelay<T>(lifetime, accept);
         var filter = Gtk.CustomFilter.New(relay.Invoke);
         var model = Gtk.FilterListModel.New(source, filter);
-        lifetime.OnRelease(() =>
+        lifetime.OnRetire(() =>
         {
             relay.Detach();
             model.SetFilter(null);
@@ -40,7 +40,7 @@ public static class CollectionTransforms
         var relay = new SortRelay<T>(lifetime, compare);
         var sorter = Gtk.CustomSorter.New<CollectionRow>(relay.Invoke);
         var model = Gtk.SortListModel.New(source, sorter);
-        lifetime.OnRelease(() =>
+        lifetime.OnRetire(() =>
         {
             relay.Detach();
             model.SetSorter(null);

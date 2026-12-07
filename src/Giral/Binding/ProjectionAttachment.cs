@@ -60,7 +60,7 @@ public sealed class ProjectionAttachment<TModel> where TModel : class
                 this.lifetime = lifetime;
                 lifetimeToken = new object();
                 var releaseToken = lifetimeToken;
-                lifetimeRegistration = lifetime.OnRelease(() => Release(releaseToken));
+                lifetimeRegistration = lifetime.OnRetire(() => Release(releaseToken));
                 synchronizationContext = SynchronizationContext.Current;
                 ownerThreadId = Environment.CurrentManagedThreadId;
             }

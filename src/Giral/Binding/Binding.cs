@@ -64,7 +64,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
     {
         try
         {
-            lifetimeRegistration = lifetime!.OnRelease(Dispose);
+            lifetimeRegistration = lifetime!.OnRetire(Dispose);
             switch (options.Mode)
             {
                 case BindingMode.OneWay:

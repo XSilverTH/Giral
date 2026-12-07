@@ -44,7 +44,7 @@ public static class EagerItems
         }
 
         var attachment = Attach(model, template, owner, Append, Remove);
-        var release = owner.OnRelease(attachment.Dispose);
+        var release = owner.OnRetire(attachment.Dispose);
         return new Subscription(() =>
         {
             release.Dispose();
@@ -104,7 +104,7 @@ public static class EagerItems
         internal void Initialize()
         {
             model.Store.OnItemsChanged += OnItemsChanged;
-            release = owner.OnRelease(Dispose);
+            release = owner.OnRetire(Dispose);
             try { Reconcile(); }
             catch
             {
@@ -236,13 +236,7 @@ public static class EagerItems
             {
                 var current = binding;
                 binding = null;
-                if (current is not null) _ = Drain(current, owner);
-            }
-
-            private static async Task Drain(LifetimeScope lifetime, LifetimeScope owner)
-            {
-                try { await lifetime.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception error) { owner.Report(error); }
+                current?.Retire();
             }
         }
     }

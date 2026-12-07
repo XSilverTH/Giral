@@ -23,7 +23,7 @@ public sealed class ItemSelection<T> : IDisposable where T : class
         relay = new SelectionRelay(this);
         Native.OnSelectionChanged += relay.OnSelectionChanged;
         relay.TrackSelectedRow(Native.GetSelectedItem() as CollectionRow);
-        release = owner.OnRelease(Dispose);
+        release = owner.OnRetire(Dispose);
     }
 
     public Gtk.SingleSelection Native { get; }

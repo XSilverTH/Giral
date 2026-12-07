@@ -22,7 +22,7 @@ public sealed class Shortcuts : IDisposable
         ArgumentNullException.ThrowIfNull(lifetime);
         ownerThread = Environment.CurrentManagedThreadId;
         this.widget = widget;
-        release = lifetime.OnRelease(Dispose);
+        release = lifetime.OnRetire(Dispose);
         controller = Gtk.ShortcutController.New();
         controller.SetPropagationPhase(Gtk.PropagationPhase.Bubble);
         controller.SetScope(Gtk.ShortcutScope.Local);

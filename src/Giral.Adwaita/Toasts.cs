@@ -13,7 +13,7 @@ public sealed class Toasts : IDisposable
     {
         this.overlay = overlay ?? throw new ArgumentNullException(nameof(overlay));
         this.context = context ?? throw new ArgumentNullException(nameof(context));
-        release = context.Lifetime.OnRelease(Dispose);
+        release = context.Lifetime.OnRetire(Dispose);
     }
 
     public Adw.Toast Show(string title, uint timeout = 5)

@@ -42,7 +42,7 @@ public sealed class ScopedOperation<TInput, TResult>
         this.policy = policy;
         this.releaseUndelivered = releaseUndelivered;
         dispatcher.VerifyAccess();
-        lifetime.OnRelease(Release);
+        lifetime.OnRetire(Release);
     }
 
     public Task<OperationDisposition> RunAsync(TInput input, CancellationToken cancellationToken = default)

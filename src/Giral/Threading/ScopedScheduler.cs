@@ -80,7 +80,7 @@ public static class ScopedScheduler
             this.repeat = repeat;
             try
             {
-                registration = owner.OnRelease(Dispose);
+                registration = owner.OnRetire(Dispose);
                 id = mode == 2
                     ? GLib.Functions.IdleAdd(GLib.Constants.PRIORITY_DEFAULT_IDLE, Fire)
                     : GLib.Functions.TimeoutAdd(GLib.Constants.PRIORITY_DEFAULT, milliseconds, Fire);
@@ -143,7 +143,7 @@ public static class ScopedScheduler
             lifetime = owner; widget = target; callback = action;
             try
             {
-                registration = owner.OnRelease(Dispose);
+                registration = owner.OnRetire(Dispose);
                 id = target.AddTickCallback(Tick);
                 if (id == 0) Stop();
             }

@@ -35,7 +35,7 @@ public static class AsyncBinding
         {
             binding?.Dispose();
             if (scope.IsActive)
-                _ = scope.DisposeAsync();
+                scope.Retire();
             throw;
         }
     }
@@ -72,7 +72,7 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
 
     internal void Start()
     {
-        releaseRegistration = scope.OnRelease(Dispose);
+        releaseRegistration = scope.OnRetire(Dispose);
         var token = source!.Subscribe?.Invoke(QueueRefresh);
         lock (gate)
         {
@@ -188,12 +188,6 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
         try { ownerToken?.Dispose(); }
         catch (Exception error) { scope.Report(error); }
         if (scope.IsActive)
-            _ = CloseScopeAsync();
-    }
-
-    private async Task CloseScopeAsync()
-    {
-        try { await scope.DisposeAsync(); }
-        catch (Exception error) { scope.Report(error); }
+            scope.Retire();
     }
 }

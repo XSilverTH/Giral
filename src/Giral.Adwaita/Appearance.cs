@@ -58,7 +58,7 @@ public sealed class Appearance
         ObjectDisposedException.ThrowIf(!context.Lifetime.IsActive, this);
 
         var watch = new AppearanceWatch(context, manager, changed);
-        watch.Attach(context.Lifetime.OnRelease(watch.Dispose));
+        watch.Attach(context.Lifetime.OnRetire(watch.Dispose));
         return watch;
     }
 

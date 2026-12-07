@@ -15,6 +15,7 @@ public sealed class CollectionModel<T, TKey> : IDisposable
     private readonly List<TKey> keys = new();
     private IReadOnlyList<T>? observedItems;
     private INotifyCollectionChanged? observedChanges;
+    private IDisposable? retireRelease;
     private IDisposable? release;
     private bool splicing;
     private bool disposed;
@@ -28,6 +29,7 @@ public sealed class CollectionModel<T, TKey> : IDisposable
         lifetime.VerifyAccess();
         CollectionRow.GetGType();
         Store = Gio.ListStore.New<CollectionRow>();
+        retireRelease = lifetime.OnRetire(DetachSource);
         release = lifetime.OnRelease(Dispose);
     }
 
@@ -322,6 +324,8 @@ public sealed class CollectionModel<T, TKey> : IDisposable
             throw new InvalidOperationException("Collection cannot be disposed during a store splice.");
         disposed = true;
         DetachSource();
+        retireRelease?.Dispose();
+        retireRelease = null;
         release?.Dispose();
         release = null;
         int count = rows.Count;

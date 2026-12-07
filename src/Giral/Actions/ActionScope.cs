@@ -22,7 +22,7 @@ public sealed class ActionScope : IDisposable
         this.dispatcher = dispatcher;
         this.actionMap = actionMap;
         this.detach = detach;
-        lifetimeRegistration = lifetime.OnRelease(Dispose);
+        lifetimeRegistration = lifetime.OnRetire(Dispose);
     }
 
     public ActionMap Group => actionMap;
@@ -107,10 +107,10 @@ public sealed class ActionScope : IDisposable
         {
             var action = Register(name, VariantType.New(parameter.Signature), (sender, args) =>
                 Observe(operation.RunAsync(parameter.Decode(RequireParameter(args))), child), () => true, null);
-            routes[name].AddCleanup(() => { operation.Cancel(); _ = child.DisposeAsync(); });
+            routes[name].AddCleanup(() => { operation.Cancel(); child.Retire(); });
             return action;
         }
-        catch { operation.Cancel(); _ = child.DisposeAsync(); throw; }
+        catch { operation.Cancel(); child.Retire(); throw; }
     }
 
     public SimpleAction AddAsync(string name, Func<CancellationToken, ValueTask> execute,
@@ -122,10 +122,10 @@ public sealed class ActionScope : IDisposable
         try
         {
             var action = Register(name, null, (_, _) => Observe(operation.RunAsync(true), child), () => true, null);
-            routes[name].AddCleanup(() => { operation.Cancel(); _ = child.DisposeAsync(); });
+            routes[name].AddCleanup(() => { operation.Cancel(); child.Retire(); });
             return action;
         }
-        catch { operation.Cancel(); _ = child.DisposeAsync(); throw; }
+        catch { operation.Cancel(); child.Retire(); throw; }
     }
 
     public bool Remove(string name)

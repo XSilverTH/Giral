@@ -28,7 +28,7 @@ public sealed class ScopedCoalescer<T> : IDisposable
         this.interval = interval;
         this.debounce = debounce;
         this.callback = callback;
-        registration = lifetime.OnRelease(Dispose);
+        registration = lifetime.OnRetire(Dispose);
     }
 
     /// <summary>Publishes a new state from any thread. Older pending state is replaced.</summary>
