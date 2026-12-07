@@ -34,23 +34,26 @@ GTK-only startup uses `Giral` and a native `Gtk.Window`:
 using Giral;
 
 return GtkApplication.CreateBuilder("org.example.MyApp", args)
+    .UseMetadata("My App", version: "0.1.0")
     .UseMainWindow<MainWindow>()
     .Build()
     .Run();
 
 [View]
-sealed partial class MainWindow : Window<Gtk.Window>
-{
-}
+sealed partial class MainWindow : Window<Gtk.Window>;
 ```
 
-For an Adwaita app, reference `Giral.Adwaita` and choose an Adwaita window:
+For an Adwaita app, reference `Giral.Adwaita`, register app resources/actions/localization on the builder, and choose an Adwaita window:
 
 ```csharp
 using Giral;
 using Giral.Adwaita;
 
 return AdwaitaApplication.CreateBuilder("org.example.MyApp", args)
+    .UseMetadata("My App", version: "0.1.0", iconId: "org.example.MyApp")
+    .UseLocalization("my-app")
+    .UseCss("Assets/app.css")
+    .ConfigureActions(actions => actions.Add("quit", (_, app) => app.RequestStop(), shortcut: "<Control>q"))
     .UseMainWindow<MainWindow>()
     .Build()
     .Run();
@@ -59,11 +62,15 @@ return AdwaitaApplication.CreateBuilder("org.example.MyApp", args)
 sealed partial class MainWindow : Window<Adw.ApplicationWindow>;
 ```
 
-Register dependencies on `builder.Services`. Each managed window gets its own DI scope; singleton services are shared. Configure application-wide error handling with `builder.UseErrorHandler(report => ...)` or `builder.UseErrorHandling(errors => ...)` (supporting `ErrorDisposition` policies, `ErrorSubsystem`/`ErrorPhase` context, and optional `Microsoft.Extensions.Logging` `ILoggerFactory` resolution from `builder.Services` or `UseLogger(...)`). The managed view is a DI-owned controller, not a native GType subclass. Use `RunningApplication.RequestStop()` for managed shutdown and draining; calling native `Quit()` bypasses that path. GTK/Gir.Core own native object relationships, so do not dispose shared widget wrappers to close windows.
+Inside views, `OpenWindow<TWindow>(transient: true)` opens secondary DI-scoped and optional `IFeatureScope` windows cleanly. Register dependencies on `builder.Services`. Each managed window gets its own DI scope; singleton services are shared. Configure application-wide error handling with `builder.UseErrorHandler(report => ...)` or `builder.UseErrorHandling(errors => ...)` (supporting `ErrorDisposition` policies, `ErrorSubsystem`/`ErrorPhase` context, and optional `Microsoft.Extensions.Logging` `ILoggerFactory` resolution from `builder.Services` or `UseLogger(...)`). The managed view is a DI-owned controller, not a native GType subclass. Use `RunningApplication.RequestStop()` for managed shutdown and draining; calling native `Quit()` bypasses that path. GTK/Gir.Core own native object relationships, so do not dispose shared widget wrappers to close windows.
 
-## Blueprint
+## Blueprint & API tiers
 
-In a project that owns `.blp` files, set `<GiralBlueprint>true</GiralBlueprint>`. For managed native model projection, also set `<GiralNativeModels>true</GiralNativeModels>` and install `g-ir-compiler`. `OnInitialized` runs after the generated view members are assigned:
+Giral separates consumer APIs into three tiers:
+
+1. **Ordinary application development**: `<GiralBlueprint>true</GiralBlueprint>` is enabled automatically for consumer projects (disable with `<GiralBlueprint>false</GiralBlueprint>` if unwanted). Optional `<GiralNativeNamespace>` sets the default Blueprint namespace for views, `[Component]`, `[ProjectModel]`, and `[TemplateFactory]`. Convention attributes infer names from declarations: `[Component]` defaults to `{ClassName}.blp`, `[ComponentProperty]` defaults to kebab-case of the property name, `[ProjectModel]` can be placed directly on the model class, and `[TemplateFactory]` defaults to `{ViewType.Name}Factory`. Views expose `Bind(...)`, `BindItems(...)`, `BindMenu(...)`, `Actions`, `Async`, `Shortcuts`, `CreateNavigation` / `CreateSelector` / `CreateDialogs` / `CreateToasts`, `OpenWindow<T>()`, and contextual `ViewContext.With<T>()` DI resolution without manual lifetime or dispatcher plumbing.
+2. **Advanced extension and customization**: Low-level primitives remain public for custom behavior—`Binding.Connect`, `BindingEndpoint<T>`, `AsyncBinding.Connect`, `ActionScope.ForApplication`/`ForWindow`/`ForWidget`, explicit `ActionParameter<T>`, `Shortcuts.SetPlayback`, `AsyncScope` policies and `ResultOwnership`, custom `INavigationHost` / explicit `NavigationRoute` factories, `ChildViewHost`, `FeatureScope.Create(...)`, and explicit `[Component]` / `[ProjectModel]` native overrides.
+3. **Internal machinery**: Compile-time Roslyn interceptors (`Giral.Generator`), MSBuild GIR/typelib tooling (`Giral.Build`), `FeatureScopeRegistry`, and internal runtime coordination (`ManagedViewSlot`, `ItemFactoryController`).
 
 ```csharp
 [View]
@@ -73,7 +80,7 @@ public partial class MainWindow : Window<Adw.ApplicationWindow>
 }
 ```
 
-The view may select a Blueprint file and root with `[View("Ui/File.blp", Root = "id")]`. Native property bindings use Blueprint syntax; for example `text: bind model.query bidirectional;`. Native model declarations are ordinary CLR types, not runtime introspection libraries. See [architecture](docs/architecture.md) for the build pipeline, ownership boundaries, and supported scope.
+For managed native model projection, set `<GiralNativeModels>true</GiralNativeModels>` and install `g-ir-compiler`, then annotate a model class with `[ProjectModel]` (with optional `NativeNamespace`/`NativeName` overrides). Native property bindings use Blueprint syntax; for example `text: bind model.query bidirectional;`. Native model declarations are ordinary CLR types, not runtime introspection libraries. See [architecture](docs/architecture.md) for the build pipeline, ownership boundaries, and supported scope.
 
 ### Managed bindings & async UI
 
@@ -106,11 +113,14 @@ internal sealed partial class PlayerView(PlayerState state) : View<Gtk.Box, Play
         Bind(ThemeRow.AsEnum<AppTheme>())
             .From(vm => vm.Appearance.Theme)
             .TwoWay();
+
+        Bind(InspectorCardHost)
+            .From(vm => vm.SelectedItem);
     }
 }
 ```
 
-`Bind(widget, w => w.Prop).FromAsync(...)` supports `OperationPolicy` (`LatestWins`, `Exclusive`, `Sequential`, `Concurrent`), `Debounce`/`Throttle`, explicit `ResultOwnership` (`Owned` vs `Shared` so superseded/retired owned native objects such as `Gdk.Texture` are disposed while shared cache entries are left untouched), synchronous completion fast paths, and loading/error presentation targets (`LoadingTo`, `LoadingStyle`, `ErrorTo`, `ErrorStyle`, `ErrorVisible`, `OnStateChanged`). Standard bindings also support `.Debounce(...)`, `.Throttle(...)`, and `.ValidateAsync(...)` / `.ValidatingTo(...)`. List-item templates can bind directly via `ItemContext<T>.Bind(...)` and `ItemContext<T>.Async` with automatic recycling cleanup.
+`Bind(widget, w => w.Prop).FromAsync(...)` supports `OperationPolicy` (`LatestWins`, `Exclusive`, `Sequential`, `Concurrent`), `Debounce`/`Throttle`, explicit `ResultOwnership` (`Owned` vs `Shared` so superseded/retired owned native objects such as `Gdk.Texture` are disposed while shared cache entries are left untouched), synchronous completion fast paths, and loading/error presentation targets (`LoadingTo`, `LoadingStyle`, `ErrorTo`, `ErrorStyle`, `ErrorVisible`, `OnStateChanged`, with self-targeting `ValidationStyle()`, `LoadingStyle()`, and `ErrorStyle()` helpers). `Bind(ViewHost)` (`IViewModelHost<TViewModel>`) binds reactive ViewModels directly into composed `View<TRoot, TViewModel>` child hosts, and `BindMenu(menuOrButton).From(...).Populate(...)` rebuilds dynamic menus declaratively. List-item templates can bind directly inside `OnItemInitialized(ItemContext)` or `OnViewModelBound()` with `ItemContext<T>` metadata and automatic recycling cleanup.
 
 For imperative UI orchestration, `Async` (`ViewContext.Async`, `View.Async`, `View.ViewAsync`, `View.ActivationAsync`, and `ItemContext<T>.Async`) provides scoped `LatestWins`, `Exclusive`, `Sequential`, and `Concurrent` operations with observable `INotifyPropertyChanged` state, `Debounce`/`Throttle` coalescers, resettable `ScopedDelay` timers, repeating timers, idle/frame callbacks, and lifetime-guarded `Run`/`Post`/`InvokeAsync`.
 
@@ -134,9 +144,11 @@ BindItems(MediaGrid)
     .Connect();
 ```
 
-`BindItems(...)` handles keyed reconciliation, duplicate occurrences with distinct native `CollectionRow` identities, typed single (`SelectedItem`) and multiple (`SelectedItems`) selection, column-specific templates/sorting on `Gtk.ColumnView`, live `ItemContext` metadata (`DisplayIndex`, `Count`, `IsSelected`, per-item `Actions(...)`), programmatic and drag-and-drop reordering (`Move`, `AllowReorder`), and automatic recycling (retiring `BindingLifetime` and cancelling prior `FromAsync`/`Async` work while preserving the pooled view's permanent `Lifetime` and `ViewBindings`). For declarative Blueprint `factory:` markup, annotate a `View<TRoot, TItem>` with `[TemplateFactory("AppModels", "MediaCardFactory")]`. Low-level `CollectionModel<T, TKey>`, `ItemSelection<T>`, `MultiItemSelection<T>`, `ItemFactories`, `CollectionTransforms`, and `PagedItems` remain accessible.
+`BindItems(...)` handles keyed reconciliation, duplicate occurrences with distinct native `CollectionRow` identities, typed single (`SelectedItem`) and multiple (`SelectedItems`) selection, column-specific templates/display columns (`.Column(...)` / `.TextColumn(...)`) and sorting on `Gtk.ColumnView`, live `ItemContext` metadata (`DisplayIndex`, `Count`, `IsSelected`, per-item `Actions(...)`, and `OnItemInitialized`), programmatic and drag-and-drop reordering (`Move`, `AllowReorder`), and automatic recycling (retiring `BindingLifetime` and cancelling prior `FromAsync`/`Async` work while preserving the pooled view's permanent `Lifetime` and `ViewBindings`). For declarative Blueprint `factory:` markup, annotate a `View<TRoot, TItem>` with `[TemplateFactory]`. Low-level `CollectionModel<T, TKey>`, `ItemSelection<T>`, `MultiItemSelection<T>`, `ItemFactories`, `CollectionTransforms`, and `PagedItems` remain accessible.
 
-### Commands, actions, menus & shortcuts
+### Navigation, actions, menus & shortcuts
+
+Ordinary navigation hosts create controllers from the widget (`NavStack.CreateNavigation(Context)`, `ViewStack.CreateSelector(Context)`) and push typed DI-backed pages directly (`PushAsync<DetailView, string, string?>("Details", itemId)` or `NavigationRoute.For<...>`), injecting contextual parameters and `NavigationTicket<TResult>` via constructors without manual factory lambdas or service lookups.
 
 Ordinary .NET commands and code-behind actions integrate directly with standard Blueprint `action-name`, `action-target`, and `menu` declarations without manual `ActionScope` or lifetime boilerplate:
 
@@ -170,7 +182,7 @@ Gtk.Button {
 
 - **Declarative & convention mapping:** `[Action]`, `[Shortcut]`, `[ActionIgnore]`, ordinary `ICommand` / `ActionCommand` / `AsyncActionCommand` properties, and optional CommunityToolkit.Mvvm `[RelayCommand]` methods are discovered from source declarations at compile time without relying on peer-generator ordering. View-level actions bind to `Lifetime`, ViewModel commands bind to `BindingLifetime` (replaced cleanly on `ReplaceViewModelAsync`), and item-view commands bind to `ItemContext` (`item.*`, retired on row recycling).
 - **Honest parameterized `CanExecute`:** Because Gio `GSimpleAction` has a single global `Enabled` state, Giral never evaluates `CanExecute(default(T))` for parameterized commands. Global availability defaults to `true` (or an explicit `globalCanExecute` / exclusive-running gate), Blueprint `Gtk.Actionable` controls with `action-target` receive automatic target-specific `Sensitive` bindings (preserved across GTK parenting/muxer updates via `BindActionableSensitivity` / `BindSensitivity`), and `ActionScope` / `ActionParameter<T>` validate incoming `GLib.Variant` types and `CanExecute(actualArg)` before execution.
-- **Menus & shortcuts:** Static Blueprint `menu` / `section` / `submenu` declarations with IDs generate typed `Gio.Menu` members; `NativeMenu` / `MenuBuilder`, `BindMenu`, and `BindMenuItems` drive dynamic native menus and parameterized menu items. `ApplicationBuilder.ConfigureActions` / `RunningApplication.Actions` (`app.*`), `Actions` (`win.*`, `view.*`, `item.*`), `ViewShortcuts`, and `ActivationShortcuts` (`ActiveOnly = true`, `ShortcutScope.Managed`) provide scoped, runtime-remappable shortcuts that run in GTK bubble phase and guard focused `Gtk.Editable` / `Gtk.TextView` controls so playback shortcuts never steal text input.
+- **Menus & shortcuts:** Static Blueprint `menu` / `section` / `submenu` declarations with IDs generate typed `Gio.Menu` members; `NativeMenu` / `MenuBuilder` (`Item(..., bool/int/TEnum)` / `TargetItem(...)`), `BindMenu`, and `BindMenuItems` drive dynamic native menus and parameterized menu items. `Actions.Add(..., shortcut: "<Control>n")` / `AddToggle(name, source, s => s.Prop)` / typed `ActionParameter.For<T>()` inference, `Async.Command<T>`, `ViewShortcuts`, and `ActivationShortcuts` (`ActiveOnly = true`, `ShortcutScope.Managed`) provide scoped, runtime-remappable shortcuts that run in GTK bubble phase and guard focused `Gtk.Editable` / `Gtk.TextView` controls so playback shortcuts never steal text input.
 
 ### Composable views & feature scopes
 
