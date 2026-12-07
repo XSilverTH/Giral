@@ -113,6 +113,11 @@ if dbus-run-session -- bash -Eeuo pipefail -c '
   awk "/^gallery: startup ready\$/ { start=NR } /^window: opened\$/ { opened=NR } /^smoke: async-disposed\$/ { window_closed=NR } /^gallery: shutdown complete\$/ { stopped=NR } END { exit !(start && start < opened && opened < window_closed && window_closed < stopped) }" "$work/cold-smoke.out" ||
     fail "async application startup/window/shutdown ordering was incorrect"
 
+  status_of quit-retiring "$app" --quit-while-retiring
+  [[ $status == 0 ]] || fail "quit-while-retiring exit status was $status, expected 0"
+  awk "/^retiring: started\$/ { started=NR } /^retiring: stop requested\$/ { stop_req=NR } /^retiring: resource used\$/ { used=NR } /^retiring: resource released\$/ { released=NR } /^smoke: async-disposed\$/ { window_closed=NR } /^gallery: shutdown complete\$/ { stopped=NR } END { exit !(started && started < stop_req && stop_req < used && used < released && released < window_closed && window_closed < stopped) }" "$work/quit-retiring.out" ||
+    fail "application quit while views were retiring did not preserve supervised cleanup ordering"
+
   if [[ -n $gtk_app ]]; then
     status_of gtk-smoke "$gtk_app" --smoke
     [[ $status == 0 ]] || fail "GTK-only --smoke exit status was $status, expected 0"

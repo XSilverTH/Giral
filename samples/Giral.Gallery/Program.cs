@@ -44,6 +44,9 @@ static int RouteCommand(RunningApplication app, string[] arguments)
         case ["--smoke"]:
             SmokeChecks.Start(app, app.OpenWindow(), app.Dispatcher);
             return 0;
+        case ["--quit-while-retiring"]:
+            SmokeChecks.StartQuitWhileRetiring(app);
+            return 0;
         default:
             return 2;
     }
@@ -77,6 +80,8 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
         var shortcuts = new Shortcuts(Root, Lifetime);
         shortcuts.Set("preview", "<Alt>p", "gallery.preview");
         Console.WriteLine("window: opened");
+        if (SmokeChecks.ConsumeQuitWhileRetiringApp() is { } quitApp)
+            StartQuitWhileRetiring(quitApp);
     }
 
     protected override void OnViewModelBound()
@@ -166,5 +171,21 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
     {
         Console.WriteLine("signal: close-request");
         return false;
+    }
+
+    internal void StartQuitWhileRetiring(RunningApplication app)
+    {
+        Lifetime.Run(async _ =>
+        {
+            var slot = Gtk.Box.New(Gtk.Orientation.Vertical, 0);
+            var host = new ChildViewHost(slot, Context);
+            var panel = await host.ShowAsync<RetiringQuitPanel>();
+            Console.WriteLine("retiring: started");
+            await host.ClearAsync();
+            if (!panel.IsRetired || panel.ResourceDisposed)
+                throw new InvalidOperationException("Retiring child panel entered an unexpected state before shutdown.");
+            Console.WriteLine("retiring: stop requested");
+            app.RequestStop();
+        });
     }
 }

@@ -193,6 +193,8 @@ public sealed class LifetimeScope : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         VerifyAccess();
+        if (disposed && disposal is { } completed)
+            return new ValueTask(completed.Completion.Task);
         if (IsExecutingWithin())
             throw new InvalidOperationException(
                 "Cannot await disposal of a LifetimeScope from within an operation it tracks; call Retire() instead.");

@@ -20,4 +20,8 @@ Gtk.Box detail_panel {
   Gtk.Entry detail_entry {
     placeholder-text: "A value to preserve while this page is retained";
   }
+  Gtk.Button detail_back_button {
+    label: "Done";
+    clicked => $OnDoneAsync();
+  }
 }

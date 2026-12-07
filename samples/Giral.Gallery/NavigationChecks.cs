@@ -10,6 +10,7 @@ internal static class NavigationChecks
         await CheckGtkNavigationAsync(dispatcher);
         await CheckAdwaitaNativePopAsync(dispatcher);
         await CheckAdwaitaPrimaryHostsAsync(dispatcher);
+        await CheckSelfInitiatedNavigationFromButtonHandlerAsync(dispatcher);
     }
 
     private static async Task CheckGtkNavigationAsync(IUiDispatcher dispatcher)
@@ -265,6 +266,133 @@ internal static class NavigationChecks
         {
             DisposeCount++;
             return lifetime is null ? ValueTask.CompletedTask : lifetime.DisposeAsync();
+        }
+    }
+
+    private static async Task CheckSelfInitiatedNavigationFromButtonHandlerAsync(IUiDispatcher dispatcher)
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        var owner = new LifetimeScope();
+        var stack = Gtk.Stack.New();
+        var context = new ViewContext(EmptyServices.Instance, owner, dispatcher)
+            .With(new NavigationFeature("self-nav"));
+        var controller = new NavigationController(
+            context,
+            new GtkStackNavigationHost(stack));
+
+        SelfNavigatingPage? secondPage = null;
+        SelfNavigatingPage? recreatePage = null;
+        var homeRoute = new NavigationRoute<string, int>("Home", (_, p) => new NavigationFixture(p));
+        var backRoute = new NavigationRoute<string, int>("SelfBack", (_, _) => secondPage = new SelfNavigatingPage(), NavigationCachePolicy.Recreate);
+        var recreateRoute = new NavigationRoute<string, int>("SelfPush", (_, _) => recreatePage = new SelfNavigatingPage(), NavigationCachePolicy.Recreate);
+
+        try
+        {
+            var home = await controller.PushAsync(homeRoute, "home").AsTask().WaitAsync(timeout);
+            var second = await controller.PushAsync(backRoute, "second").AsTask().WaitAsync(timeout);
+            Require(home is not null && second is not null && secondPage is not null,
+                "Self-navigation test failed to push initial pages.");
+
+            // Test 1: Tracked async button handler awaits BackAsync away from its own page.
+            secondPage!.NavigateAction = () => controller.BackAsync().AsTask();
+            ComponentChecks.Click(secondPage.Button);
+
+            await secondPage.NavigationReturned.Task.WaitAsync(timeout);
+            Require(secondPage.NavigationSucceeded && controller.CurrentId == home!.Id && controller.Depth == 1,
+                "Tracked async button handler did not navigate back cleanly.");
+            Require(secondPage.IsRetired && !secondPage.ViewLifetime.IsActive && !secondPage.ResourceDisposed,
+                "Departing page released its owned resources before its initiating button handler finished cleanup.");
+
+            // Clicking the button again while retiring must be ignored because signals were disconnected on retirement.
+            ComponentChecks.Click(secondPage.Button);
+            secondPage.FinishCleanup.TrySetResult(true);
+            await secondPage.HandlerCompleted.Task.WaitAsync(timeout);
+            await dispatcher.InvokeAsync(static () => { }).WaitAsync(timeout);
+            Require(secondPage.HandlerInvocations == 1 && secondPage.ResourceDisposed && secondPage.ResourceUsedInCleanup,
+                "Departing page did not run cleanup with owned resource before releasing it exactly once.");
+
+            // Test 2: Tracked async button handler awaits PushAsync away from a Recreate page.
+            recreatePage = null;
+            var pushSourceTicket = await controller.PushAsync(recreateRoute, "source").AsTask().WaitAsync(timeout);
+            var sourcePage = recreatePage!;
+            sourcePage.NavigateAction = async () =>
+                await controller.PushAsync(homeRoute, "pushed-next") is not null;
+            Require(pushSourceTicket is not null, "Failed to push Recreate source page.");
+            ComponentChecks.Click(sourcePage.Button);
+            await sourcePage.NavigationReturned.Task.WaitAsync(timeout);
+            Require(sourcePage.NavigationSucceeded && sourcePage.IsRetired && !sourcePage.ResourceDisposed,
+                "PushAsync from a Recreate page deadlocked or released resources prematurely.");
+            sourcePage.FinishCleanup.TrySetResult(true);
+            await sourcePage.HandlerCompleted.Task.WaitAsync(timeout);
+
+            // Test 3: Tracked async button handler on a non-retained DestinationSelector page awaits SelectAsync.
+            var viewStack = Adw.ViewStack.New();
+            var selector = new DestinationSelector(context, new AdwaitaViewStackHost(viewStack));
+            SelfNavigatingPage? tabPage = null;
+            selector.Register("tab1", "Tab 1", "1", (_, _) => tabPage = new SelfNavigatingPage(), retain: false);
+            selector.Register("tab2", "Tab 2", "2", (_, p) => new NavigationFixture(p), retain: true);
+            Require(await selector.SelectAsync("tab1").AsTask().WaitAsync(timeout) && tabPage is not null,
+                "Failed to select non-retained destination.");
+            tabPage!.NavigateAction = () => selector.SelectAsync("tab2").AsTask();
+            ComponentChecks.Click(tabPage.Button);
+            await tabPage.NavigationReturned.Task.WaitAsync(timeout);
+            Require(tabPage.NavigationSucceeded && selector.SelectedId == "tab2" && tabPage.IsRetired && !tabPage.ResourceDisposed,
+                "SelectAsync from a non-retained destination deadlocked or released resources prematurely.");
+            tabPage.FinishCleanup.TrySetResult(true);
+            await tabPage.HandlerCompleted.Task.WaitAsync(timeout);
+            await selector.DisposeAsync().AsTask().WaitAsync(timeout);
+            viewStack.Dispose();
+        }
+        finally
+        {
+            await controller.DisposeAsync().AsTask().WaitAsync(timeout);
+            if (owner.IsActive)
+                await owner.DisposeAsync().AsTask().WaitAsync(timeout);
+            stack.Dispose();
+        }
+    }
+
+    private sealed class SelfNavigatingPage : View<Gtk.Box>
+    {
+        protected override ViewBlueprint Blueprint =>
+            new(typeof(ChildPanel).Assembly, "/giral/Giral.Gallery/ChildPanel.ui", "child_panel");
+
+        public Gtk.Button Button { get; private set; } = null!;
+        public LifetimeScope ViewLifetime => Lifetime;
+        public Func<Task<bool>>? NavigateAction { get; set; }
+        public TaskCompletionSource<bool> NavigationReturned { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> FinishCleanup { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> HandlerCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool NavigationSucceeded { get; private set; }
+        public bool ResourceDisposed { get; private set; }
+        public bool ResourceUsedInCleanup { get; private set; }
+        public int HandlerInvocations { get; private set; }
+
+        protected override void BindBlueprint(Gtk.Builder builder)
+        {
+            Button = Gtk.Button.New();
+            Root.Append(Button);
+            ConnectSignalAsync(Button, Gtk.Button.ClickedSignal, OnClickedAsync);
+            Lifetime.OnRelease(() => ResourceDisposed = true);
+        }
+
+        protected override void ClearBlueprint() => Button = null!;
+
+        private async Task OnClickedAsync(Gtk.Button sender, EventArgs args, CancellationToken cancellationToken)
+        {
+            HandlerInvocations++;
+            try
+            {
+                NavigationSucceeded = await NavigateAction!();
+                NavigationReturned.TrySetResult(true);
+                await FinishCleanup.Task;
+                if (!ResourceDisposed && cancellationToken.IsCancellationRequested)
+                    ResourceUsedInCleanup = true;
+            }
+            finally
+            {
+                HandlerCompleted.TrySetResult(true);
+            }
         }
     }
 }

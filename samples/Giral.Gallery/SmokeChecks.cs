@@ -21,6 +21,22 @@ internal static class SmokeChecks
         _ = RunGuardedAsync(app, window, dispatcher, button, entry, summary, label);
     }
 
+    private static RunningApplication? pendingQuitWhileRetiringApp;
+
+    internal static void StartQuitWhileRetiring(RunningApplication app)
+    {
+        app.Dispatcher.VerifyAccess();
+        pendingQuitWhileRetiringApp = app;
+        app.OpenWindow();
+    }
+
+    internal static RunningApplication? ConsumeQuitWhileRetiringApp()
+    {
+        var app = pendingQuitWhileRetiringApp;
+        pendingQuitWhileRetiringApp = null;
+        return app;
+    }
+
     private static async Task RunGuardedAsync(
         RunningApplication app,
         Gtk.Window window,
@@ -136,7 +152,7 @@ internal static class SmokeChecks
 
             await WaitForLabelAsync(label, "Action preview: After replacement", previewButton.Activate);
 
-            await LifetimeChecks.RunAsync();
+            await LifetimeChecks.RunAsync(dispatcher);
             await OperationChecks.RunAsync(dispatcher);
             await ActionChecks.RunAsync(window, dispatcher);
             await CollectionChecks.RunAsync(window, dispatcher);
@@ -186,6 +202,22 @@ internal static class SmokeChecks
             await changed.Task.WaitAsync(TimeSpan.FromSeconds(2));
             if (!ReferenceEquals(stack.GetVisibleChild(), overview))
                 throw new InvalidOperationException("The Back control did not restore the original route.");
+
+            // Verify DetailPanel's own tracked async button handler can navigate back without deadlocking.
+            changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!details.Activate())
+                throw new InvalidOperationException("GTK refused to reopen Gallery details.");
+            await changed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            if (stack.GetVisibleChild() is not Gtk.Box reopenedSlot || reopenedSlot.GetFirstChild() is not Gtk.Box reopenedPanel ||
+                reopenedPanel.GetLastChild() is not Gtk.Button detailBack)
+                throw new InvalidOperationException("The Details panel Done button is missing.");
+
+            changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!detailBack.Activate())
+                throw new InvalidOperationException("GTK refused to activate the Details Done button.");
+            await changed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            if (!ReferenceEquals(stack.GetVisibleChild(), overview))
+                throw new InvalidOperationException("The Details Done button did not navigate back cleanly.");
         }
         finally { GObject.Object.NotifySignal.Disconnect(stack, visible); }
     }
@@ -229,4 +261,39 @@ internal sealed class GalleryScope(IUiDispatcher dispatcher) : IAsyncDisposable
         dispatcher.VerifyAccess();
         Console.WriteLine("smoke: async-disposed");
     }
+}
+
+internal sealed class RetiringQuitPanel : IManagedView
+{
+    private readonly Gtk.Box root = Gtk.Box.New(Gtk.Orientation.Vertical, 0);
+    private LifetimeScope? lifetime;
+
+    public bool IsRetired => lifetime?.IsRetired == true;
+    public bool ResourceDisposed { get; private set; }
+
+    public Gtk.Widget CreateRoot() => root;
+    public void Activate() { }
+    public ValueTask DeactivateAsync() => ValueTask.CompletedTask;
+
+    public void AttachContext(ViewContext context)
+    {
+        lifetime = context.Lifetime;
+        lifetime.OnRelease(() =>
+        {
+            ResourceDisposed = true;
+            Console.WriteLine("retiring: resource released");
+        });
+        lifetime.Run(async token =>
+        {
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var reg = token.Register(() => gate.TrySetResult());
+            await gate.Task;
+            await Task.Delay(120, CancellationToken.None);
+            if (ResourceDisposed)
+                throw new InvalidOperationException("Owned resource was released before retiring async cleanup finished.");
+            Console.WriteLine("retiring: resource used");
+        });
+    }
+
+    public ValueTask DisposeAsync() => lifetime is null ? ValueTask.CompletedTask : lifetime.DisposeAsync();
 }

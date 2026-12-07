@@ -14,8 +14,8 @@ internal sealed class GalleryDesktop
         ArgumentNullException.ThrowIfNull(overlay);
         ArgumentNullException.ThrowIfNull(context);
 
-        lifetime = context.Lifetime.CreateChild();
-        var scopedContext = new ViewContext(context.Services, lifetime, context.Dispatcher);
+        var scopedContext = context.CreateChild();
+        lifetime = scopedContext.Lifetime;
         dialogs = new AdwaitaDialogs(parent, scopedContext);
         filePicker = new FilePicker(parent, scopedContext);
         toasts = new Toasts(overlay, scopedContext);

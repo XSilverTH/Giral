@@ -69,4 +69,9 @@ internal sealed partial class DetailPanel(GalleryScope scope, string parameter) 
         if (state is string text)
             DetailEntry.SetText(text);
     }
+
+    private async Task OnDoneAsync(CancellationToken cancellationToken)
+    {
+        await Context.Get<NavigationController>().BackAsync(cancellationToken);
+    }
 }
