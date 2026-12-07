@@ -88,7 +88,8 @@ public sealed class ApplicationBuilder
         string domain,
         string sourcePoFile,
         string translationsDirectory,
-        string? localeDirectory = null)
+        string? localeDirectory = null,
+        bool embedTranslations = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(domain);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePoFile);
@@ -96,14 +97,17 @@ public sealed class ApplicationBuilder
 
         var normalizedDir = NormalizeRelativePath(translationsDirectory);
         var resolvedDirectory = localeDirectory ??
-            (Path.IsPathRooted(translationsDirectory)
-                ? translationsDirectory
-                : Path.Combine(AppContext.BaseDirectory, normalizedDir));
+            (embedTranslations
+                ? null
+                : Path.IsPathRooted(translationsDirectory)
+                    ? translationsDirectory
+                    : Path.Combine(AppContext.BaseDirectory, normalizedDir));
         var sourceLocale = DeriveSourceLocale(sourcePoFile);
 
         Services.AddSingleton(_ =>
         {
-            var localization = new NativeLocalization(domain, resolvedDirectory, sourceLocale);
+            var resourceAssembly = MainWindowAssembly ?? ResourceAssembly ?? Assembly.GetEntryAssembly();
+            var localization = new NativeLocalization(domain, resolvedDirectory, sourceLocale, resourceAssembly, embedTranslations);
             localization.BindAsDefaultTextDomain();
             return localization;
         });

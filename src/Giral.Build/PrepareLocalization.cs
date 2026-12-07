@@ -23,6 +23,7 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
 
     [Output] public ITaskItem[] SourcePoFiles { get; private set; } = [];
     [Output] public ITaskItem[] MoFiles { get; private set; } = [];
+    [Output] public ITaskItem[] EmbeddedMoFiles { get; private set; } = [];
     [Output] public ITaskItem[] WrittenFiles { get; private set; } = [];
 
     public override bool Execute()
@@ -194,6 +195,7 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
             var sourcePoHash = Hash(Encoding.UTF8.GetBytes(sourcePoText));
             var normalizedTranslationsRel = NormalizeRelativePath(config.TranslationsDirectory);
             var moItems = new List<ITaskItem>();
+            var embeddedMoItems = new List<ITaskItem>();
 
             foreach (var poPath in poFiles)
             {
@@ -251,10 +253,21 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
                 expected.Add(stampPath);
 
                 var item = new TaskItem(moPath);
-                item.SetMetadata("Link", moRelative);
-                item.SetMetadata("CopyToOutputDirectory", "PreserveNewest");
-                item.SetMetadata("CopyToPublishDirectory", "PreserveNewest");
-                moItems.Add(item);
+                if (config.EmbedTranslations)
+                {
+                    var resourceName = $"Giral.Locales.{locale}.{config.Domain}.mo";
+                    item.SetMetadata("LogicalName", resourceName);
+                    item.SetMetadata("ManifestResourceName", resourceName);
+                    item.SetMetadata("WithCulture", "false");
+                    embeddedMoItems.Add(item);
+                }
+                else
+                {
+                    item.SetMetadata("Link", moRelative);
+                    item.SetMetadata("CopyToOutputDirectory", "PreserveNewest");
+                    item.SetMetadata("CopyToPublishDirectory", "PreserveNewest");
+                    moItems.Add(item);
+                }
             }
 
             CleanupDirectory(output, expected);
@@ -264,6 +277,7 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
             sourceItem.SetMetadata("GiralLocalizationDomain", config.Domain);
             SourcePoFiles = [sourceItem];
             MoFiles = moItems.ToArray();
+            EmbeddedMoFiles = embeddedMoItems.ToArray();
             WrittenFiles = expected.Select(p => new TaskItem(p)).ToArray();
             return true;
         }

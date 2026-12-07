@@ -159,6 +159,7 @@
                          References="@(ReferencePath)">
       <Output TaskParameter="SourcePoFiles" ItemName="AdditionalFiles" />
       <Output TaskParameter="MoFiles" ItemName="Content" />
+      <Output TaskParameter="EmbeddedMoFiles" ItemName="EmbeddedResource" />
       <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
     </PrepareLocalization>
   </Target>

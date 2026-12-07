@@ -24,7 +24,12 @@ public sealed partial class NativeLocalization : IDisposable
     private readonly bool isCLocale;
     private bool disposed;
 
-    public NativeLocalization(string domain, string? localeDirectory = null, string? sourceLocale = null)
+    public NativeLocalization(
+        string domain,
+        string? localeDirectory = null,
+        string? sourceLocale = null,
+        System.Reflection.Assembly? resourceAssembly = null,
+        bool embedTranslations = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(domain);
         if (domain.Contains('/') || domain.Contains('\\'))
@@ -33,20 +38,27 @@ public sealed partial class NativeLocalization : IDisposable
             ArgumentException.ThrowIfNullOrWhiteSpace(sourceLocale);
 
         Domain = domain;
-        LocaleDirectory = localeDirectory;
         SourceLocale = sourceLocale;
 
         var activeLocale = Marshal.PtrToStringUTF8(SetLocale(LocaleMessages, ""));
         ActiveLocale = activeLocale ?? "C";
         isCLocale = IsFallbackOnlyLocaleName(ActiveLocale);
 
-        if (localeDirectory is not null)
-            BindTextDomain(domain, localeDirectory);
+        var effectiveDirectory = localeDirectory;
+        if (effectiveDirectory is null && embedTranslations)
+        {
+            var assembly = resourceAssembly ?? System.Reflection.Assembly.GetEntryAssembly() ?? typeof(NativeLocalization).Assembly;
+            effectiveDirectory = ExtractEmbeddedCatalogs(assembly, domain);
+        }
+
+        LocaleDirectory = effectiveDirectory;
+        if (effectiveDirectory is not null)
+            BindTextDomain(domain, effectiveDirectory);
         BindTextDomainCodeset(domain, "UTF-8");
 
-        if (sourceLocale is not null && localeDirectory is not null)
+        if (sourceLocale is not null && effectiveDirectory is not null)
         {
-            var sourceMoPath = Path.Combine(localeDirectory, sourceLocale, "LC_MESSAGES", domain + ".mo");
+            var sourceMoPath = Path.Combine(effectiveDirectory, sourceLocale, "LC_MESSAGES", domain + ".mo");
             sourceMoCatalog = MoCatalog.TryLoad(sourceMoPath);
         }
 
@@ -316,6 +328,60 @@ public sealed partial class NativeLocalization : IDisposable
         if (sourceMoCatalog is not null)
             return sourceMoCatalog.SelectPluralIndex(count);
         return count == 1 ? 0 : 1;
+    }
+
+    private static string? ExtractEmbeddedCatalogs(System.Reflection.Assembly assembly, string domain)
+    {
+        var prefix = "Giral.Locales.";
+        var suffix = "." + domain + ".mo";
+        var resourceNames = assembly.GetManifestResourceNames();
+        var matching = new List<(string ResourceName, string Locale)>();
+        foreach (var name in resourceNames)
+        {
+            if (name.StartsWith(prefix, StringComparison.Ordinal) &&
+                name.EndsWith(suffix, StringComparison.Ordinal) &&
+                name.Length > prefix.Length + suffix.Length)
+            {
+                var locale = name.Substring(prefix.Length, name.Length - prefix.Length - suffix.Length);
+                if (!string.IsNullOrWhiteSpace(locale))
+                    matching.Add((name, locale));
+            }
+        }
+
+        if (matching.Count == 0)
+            return null;
+
+        var cacheBase = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        if (string.IsNullOrWhiteSpace(cacheBase))
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            cacheBase = string.IsNullOrWhiteSpace(home)
+                ? Path.GetTempPath()
+                : Path.Combine(home, ".cache");
+        }
+
+        var targetRoot = Path.Combine(cacheBase, "giral", "locales", domain);
+        foreach (var (resourceName, locale) in matching)
+        {
+            using var stream = assembly.GetManifestResourceStream(resourceName);
+            if (stream is null)
+                continue;
+
+            using var ms = new MemoryStream();
+            stream.CopyTo(ms);
+            var bytes = ms.ToArray();
+
+            var moPath = Path.Combine(targetRoot, locale, "LC_MESSAGES", domain + ".mo");
+            if (File.Exists(moPath) && File.ReadAllBytes(moPath).AsSpan().SequenceEqual(bytes))
+                continue;
+
+            Directory.CreateDirectory(Path.GetDirectoryName(moPath)!);
+            var temp = moPath + ".tmp";
+            File.WriteAllBytes(temp, bytes);
+            File.Move(temp, moPath, true);
+        }
+
+        return targetRoot;
     }
 
     private static string FormatLookupKey(string? context, string key) =>

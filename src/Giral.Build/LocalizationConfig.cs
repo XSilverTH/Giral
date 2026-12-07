@@ -14,18 +14,21 @@ internal sealed class LocalizationConfig
         string domain,
         string sourcePoFile,
         string translationsDirectory,
-        Location location)
+        Location location,
+        bool embedTranslations = false)
     {
         Domain = domain;
         SourcePoFile = sourcePoFile;
         TranslationsDirectory = translationsDirectory;
         Location = location;
+        EmbedTranslations = embedTranslations;
     }
 
     public string Domain { get; }
     public string SourcePoFile { get; }
     public string TranslationsDirectory { get; }
     public Location Location { get; }
+    public bool EmbedTranslations { get; }
 }
 
 internal sealed class LocalizationConfigError
@@ -104,7 +107,21 @@ internal static class LocalizationConfigDiscovery
                     continue;
                 }
 
-                found = new LocalizationConfig(domain, sourcePoFile, translationsDirectory, call.GetLocation());
+                var embedTranslations = false;
+                if (TryFindArgument(call, symbol, "embedTranslations", out var embedArg))
+                {
+                    var embedConst = semanticModel.GetConstantValue(embedArg!.Expression, cancellationToken);
+                    if (!embedConst.HasValue || embedConst.Value is not bool b)
+                    {
+                        errors.Add(new LocalizationConfigError(
+                            embedArg.Expression.GetLocation(),
+                            "UseLocalization argument 'embedTranslations' must be a compile-time constant boolean."));
+                        continue;
+                    }
+                    embedTranslations = b;
+                }
+
+                found = new LocalizationConfig(domain, sourcePoFile, translationsDirectory, call.GetLocation(), embedTranslations);
             }
         }
 
@@ -130,6 +147,46 @@ internal static class LocalizationConfigDiscovery
                 hasTranslationsDir = true;
         }
         return hasSourcePo && hasTranslationsDir;
+    }
+
+    private static bool TryFindArgument(
+        InvocationExpressionSyntax call,
+        IMethodSymbol method,
+        string parameterName,
+        out ArgumentSyntax? matched)
+    {
+        matched = null;
+        var paramIndex = -1;
+        for (var i = 0; i < method.Parameters.Length; i++)
+        {
+            if (string.Equals(method.Parameters[i].Name, parameterName, StringComparison.Ordinal))
+            {
+                paramIndex = i;
+                break;
+            }
+        }
+        if (paramIndex < 0)
+            return false;
+
+        var args = call.ArgumentList.Arguments;
+        for (var i = 0; i < args.Count; i++)
+        {
+            var arg = args[i];
+            if (arg.NameColon is not null)
+            {
+                if (string.Equals(arg.NameColon.Name.Identifier.ValueText, parameterName, StringComparison.Ordinal))
+                {
+                    matched = arg;
+                    return true;
+                }
+            }
+            else if (i == paramIndex)
+            {
+                matched = arg;
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool TryReadStringArgument(

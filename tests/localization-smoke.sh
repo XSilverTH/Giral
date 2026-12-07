@@ -221,4 +221,14 @@ grep -Fq "error GIRAL052:" "$work/bad-po.log" || {
 }
 cp "$work/en.po.bak" tests/Giral.LocalizationTests/Locales/en.po
 
+# 4. Embedded translations mode (single self-contained binary, no Locales/ folder)
+sed -i 's|.UseLocalization("giral-l10n-tests", "Locales/en.po", "Locales")|.UseLocalization("giral-l10n-tests", "Locales/en.po", "Locales", embedTranslations: true)|' tests/Giral.LocalizationTests/Program.cs
+embedded_pub="$work/embedded-pub"
+dotnet publish tests/Giral.LocalizationTests/Giral.LocalizationTests.csproj -c Release -r linux-x64 -p:PublishAot=true -o "$embedded_pub"
+[[ ! -d "$embedded_pub/Locales" ]] || {
+  echo "embedded mode unexpectedly copied Locales/ to publish output" >&2
+  exit 1
+}
+XDG_CACHE_HOME="$work/xdg-cache" run_gtk_suite "$embedded_pub/Giral.LocalizationTests" "embedded-aot"
+
 echo "localization smoke: ok"
