@@ -136,6 +136,29 @@ BindItems(MediaGrid)
 
 `BindItems(...)` handles keyed reconciliation, duplicate occurrences with distinct native `CollectionRow` identities, typed single (`SelectedItem`) and multiple (`SelectedItems`) selection, column-specific templates/sorting on `Gtk.ColumnView`, live `ItemContext` metadata (`DisplayIndex`, `Count`, `IsSelected`, per-item `Actions(...)`), programmatic and drag-and-drop reordering (`Move`, `AllowReorder`), and automatic recycling (retiring `BindingLifetime` and cancelling prior `FromAsync`/`Async` work while preserving the pooled view's permanent `Lifetime` and `ViewBindings`). For declarative Blueprint `factory:` markup, annotate a `View<TRoot, TItem>` with `[TemplateFactory("AppModels", "MediaCardFactory")]`. Low-level `CollectionModel<T, TKey>`, `ItemSelection<T>`, `MultiItemSelection<T>`, `ItemFactories`, `CollectionTransforms`, and `PagedItems` remain accessible.
 
+### Composable views & feature scopes
+
+Annotate a managed view with `[View(Composable = true)]` (with optional `Lazy`, `NativeNamespace`, and `NativeName` overrides) to generate a lightweight native `ViewHost` (`Gtk.Widget` with `Gtk.BinLayout`) and Blueprint/GIR metadata exported across project references:
+
+```blp
+using Gtk 4.0;
+using Example 1.0;
+
+Overlay {
+  child: Example.PlayerSurface {};
+
+  [overlay]
+  Example.PlayerControls {};
+
+  [overlay]
+  Example.PlayerInspector {
+    lazy: true;
+  }
+}
+```
+
+Composed children support ordinary Microsoft DI constructor injection, inherit their parent's `ViewContext` without creating per-view DI scopes by default, and activate/deactivate/retire automatically with their owner (including anonymous hosts, nested views, cross-assembly views, and hosts embedded inside native `[Component]` templates). Implement `IFeatureScope` (`static void ConfigureServices(IServiceCollection services)`) on a view or call `ViewContext.CreateFeature(...)` to introduce an isolated feature-level DI scope layered over the window/root provider—sharing feature-scoped services across the owning view and its descendants while keeping sibling feature instances isolated and disposing feature-owned services only after children drain. `ViewHost.LoadAsync()`, `ViewHost.ShowAsync<T>()`, `ViewHost.ClearAsync()`, and `ChildViewHost` remain available for lazy loading, dynamic replacement, and imperative `Gtk.Box` hosting.
+
 Run `dotnet msbuild -t:GiralDescribeBlueprint` from a Blueprint project after building. The target lists source and generated file paths, including directories to add to `GI_TYPELIB_PATH` for native metadata lookup.
 
 ## Verification
