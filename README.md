@@ -136,6 +136,42 @@ BindItems(MediaGrid)
 
 `BindItems(...)` handles keyed reconciliation, duplicate occurrences with distinct native `CollectionRow` identities, typed single (`SelectedItem`) and multiple (`SelectedItems`) selection, column-specific templates/sorting on `Gtk.ColumnView`, live `ItemContext` metadata (`DisplayIndex`, `Count`, `IsSelected`, per-item `Actions(...)`), programmatic and drag-and-drop reordering (`Move`, `AllowReorder`), and automatic recycling (retiring `BindingLifetime` and cancelling prior `FromAsync`/`Async` work while preserving the pooled view's permanent `Lifetime` and `ViewBindings`). For declarative Blueprint `factory:` markup, annotate a `View<TRoot, TItem>` with `[TemplateFactory("AppModels", "MediaCardFactory")]`. Low-level `CollectionModel<T, TKey>`, `ItemSelection<T>`, `MultiItemSelection<T>`, `ItemFactories`, `CollectionTransforms`, and `PagedItems` remain accessible.
 
+### Commands, actions, menus & shortcuts
+
+Ordinary .NET commands and code-behind actions integrate directly with standard Blueprint `action-name`, `action-target`, and `menu` declarations without manual `ActionScope` or lifetime boilerplate:
+
+```csharp
+[View]
+internal sealed partial class MediaBrowserView(MediaBrowserViewModel vm)
+    : View<Gtk.Box, MediaBrowserViewModel>(vm)
+{
+    [Action("view.refresh", Shortcut = "<Control>r")]
+    private async Task RefreshAsync(CancellationToken ct)
+    {
+        await ViewModel.ReloadAsync(ct);
+    }
+}
+```
+
+```blp
+menu browser_menu {
+  section {
+    item ("Refresh", "view.refresh")
+    item ("Favorites Only", "view.favorites-only")
+  }
+  section dynamic_categories {}
+}
+
+Gtk.Button {
+  label: "Refresh";
+  action-name: "view.refresh";
+}
+```
+
+- **Declarative & convention mapping:** `[Action]`, `[Shortcut]`, `[ActionIgnore]`, ordinary `ICommand` / `ActionCommand` / `AsyncActionCommand` properties, and optional CommunityToolkit.Mvvm `[RelayCommand]` methods are discovered from source declarations at compile time without relying on peer-generator ordering. View-level actions bind to `Lifetime`, ViewModel commands bind to `BindingLifetime` (replaced cleanly on `ReplaceViewModelAsync`), and item-view commands bind to `ItemContext` (`item.*`, retired on row recycling).
+- **Honest parameterized `CanExecute`:** Because Gio `GSimpleAction` has a single global `Enabled` state, Giral never evaluates `CanExecute(default(T))` for parameterized commands. Global availability defaults to `true` (or an explicit `globalCanExecute` / exclusive-running gate), Blueprint `Gtk.Actionable` controls with `action-target` receive automatic target-specific `Sensitive` bindings (preserved across GTK parenting/muxer updates via `BindActionableSensitivity` / `BindSensitivity`), and `ActionScope` / `ActionParameter<T>` validate incoming `GLib.Variant` types and `CanExecute(actualArg)` before execution.
+- **Menus & shortcuts:** Static Blueprint `menu` / `section` / `submenu` declarations with IDs generate typed `Gio.Menu` members; `NativeMenu` / `MenuBuilder`, `BindMenu`, and `BindMenuItems` drive dynamic native menus and parameterized menu items. `ApplicationBuilder.ConfigureActions` / `RunningApplication.Actions` (`app.*`), `Actions` (`win.*`, `view.*`, `item.*`), `ViewShortcuts`, and `ActivationShortcuts` (`ActiveOnly = true`, `ShortcutScope.Managed`) provide scoped, runtime-remappable shortcuts that run in GTK bubble phase and guard focused `Gtk.Editable` / `Gtk.TextView` controls so playback shortcuts never steal text input.
+
 ### Composable views & feature scopes
 
 Annotate a managed view with `[View(Composable = true)]` (with optional `Lazy`, `NativeNamespace`, and `NativeName` overrides) to generate a lightweight native `ViewHost` (`Gtk.Widget` with `Gtk.BinLayout`) and Blueprint/GIR metadata exported across project references:
@@ -176,6 +212,10 @@ dotnet publish samples/Giral.Gallery -c Release -r linux-x64 -p:PublishAot=true
 bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Release/net10.0/linux-x64/publish/Giral.Gallery
 dotnet publish tests/Giral.ErrorTests -c Release -r linux-x64 -p:PublishAot=true
 bash tests/error-smoke.sh tests/Giral.ErrorTests/bin/Release/net10.0/linux-x64/publish/Giral.ErrorTests
+dotnet build tests/Giral.MvvmTests/Giral.MvvmTests.csproj
+bash tests/mvvm-smoke.sh tests/Giral.MvvmTests/bin/Debug/net10.0/Giral.MvvmTests
+dotnet publish tests/Giral.MvvmTests -c Release -r linux-x64 -p:PublishAot=true
+bash tests/mvvm-smoke.sh tests/Giral.MvvmTests/bin/Release/net10.0/linux-x64/publish/Giral.MvvmTests
 ```
 
 GTK smoke runs require `dbus-run-session`, `gtk4-broadwayd`, and `timeout`. Live portal file selection and external URI launch have not been verified. IDE Blueprint tooling, live editor support, and hot reload are not provided.
