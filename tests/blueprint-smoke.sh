@@ -320,7 +320,7 @@ using Giral;
 public partial class InvalidComposableWindow : Window<Gtk.Window>;
 EOF
 if dotnet build samples/Giral.Hello/Giral.Hello.csproj --no-restore >"$work/invalid-composable-window.log" 2>&1 ||
-   ! grep -Eq 'error GIRAL00[12]:.*Window' "$work/invalid-composable-window.log"; then
+   ! grep -Eq 'error.*GIRAL00[12]:.*Window' "$work/invalid-composable-window.log"; then
   echo 'composable Window did not produce expected GIRAL diagnostic' >&2
   cat "$work/invalid-composable-window.log" >&2
   exit 1
