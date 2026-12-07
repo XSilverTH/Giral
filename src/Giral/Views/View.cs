@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 
 namespace Giral;
@@ -71,6 +72,16 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     }
 
     protected Shortcuts ViewShortcuts => viewShortcuts ??= new Shortcuts(Root, Lifetime);
+
+    protected TWindow OpenWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TWindow>(
+        bool transient = true,
+        Action<TWindow>? configure = null)
+        where TWindow : class, IWindowSource
+    {
+        EnsureUsable();
+        var parentWindow = transient ? (Root as Gtk.Window ?? Root.GetRoot() as Gtk.Window) : null;
+        return ManagedWindowHost.OpenWindow(Context, parentWindow, closeWithParent: transient, configure);
+    }
 
     protected Shortcuts ActivationShortcuts => activationShortcuts ??= new Shortcuts(
         Root,
@@ -736,6 +747,8 @@ public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewM
 
 public abstract class Window<TRoot, TViewModel> : View<TRoot, TViewModel>, IWindowSource where TRoot : Gtk.Window
 {
+    protected Window() { }
+
     protected Window(TViewModel viewModel) : base(viewModel) { }
 
     public Gtk.Window CreateWindow() => CreateWidget();

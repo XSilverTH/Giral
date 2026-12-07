@@ -15,6 +15,7 @@ public sealed class ActionScope : IDisposable
     private readonly IUiDispatcher dispatcher;
     private readonly ActionMap actionMap;
     private readonly System.Action? detach;
+    private readonly Func<string, string, System.Action?>? attachShortcut;
     private readonly Dictionary<string, Route> routes = new(StringComparer.Ordinal);
     private readonly IDisposable lifetimeRegistration;
     private bool disposed;
@@ -24,13 +25,15 @@ public sealed class ActionScope : IDisposable
         IUiDispatcher dispatcher,
         ActionMap actionMap,
         string? prefix,
-        System.Action? detach = null)
+        System.Action? detach = null,
+        Func<string, string, System.Action?>? attachShortcut = null)
     {
         this.lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
         this.dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         this.actionMap = actionMap ?? throw new ArgumentNullException(nameof(actionMap));
         Prefix = prefix;
         this.detach = detach;
+        this.attachShortcut = attachShortcut;
         dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!lifetime.IsActive, lifetime);
         lifetimeRegistration = lifetime.OnRetire(Dispose);
@@ -47,14 +50,35 @@ public sealed class ActionScope : IDisposable
     public static ActionScope ForApplication(Gtk.Application application, LifetimeScope lifetime, IUiDispatcher dispatcher)
     {
         ArgumentNullException.ThrowIfNull(application);
-        return new ActionScope(lifetime, dispatcher, application, "app");
+        return new ActionScope(
+            lifetime,
+            dispatcher,
+            application,
+            "app",
+            attachShortcut: (actionName, trigger) =>
+            {
+                var detailedAction = $"app.{actionName}";
+                application.SetAccelsForAction(detailedAction, [trigger]);
+                return () =>
+                {
+                    if (lifetime.IsActive)
+                        application.SetAccelsForAction(detailedAction, []);
+                };
+            });
     }
 
     public static ActionScope ForWindow(Gtk.Window window, LifetimeScope lifetime, IUiDispatcher dispatcher)
     {
         ArgumentNullException.ThrowIfNull(window);
         if (window is ActionMap map)
-            return new ActionScope(lifetime, dispatcher, map, "win");
+        {
+            return new ActionScope(
+                lifetime,
+                dispatcher,
+                map,
+                "win",
+                attachShortcut: CreateWidgetShortcutAttacher(window, "win", lifetime));
+        }
         return ForWidget(window, "win", lifetime, dispatcher);
     }
 
@@ -67,9 +91,29 @@ public sealed class ActionScope : IDisposable
         dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!lifetime.IsActive, lifetime);
         var group = SimpleActionGroup.New();
-        var scope = new ActionScope(lifetime, dispatcher, group, prefix, () => widget.InsertActionGroup(prefix, null));
+        var scope = new ActionScope(
+            lifetime,
+            dispatcher,
+            group,
+            prefix,
+            () => widget.InsertActionGroup(prefix, null),
+            CreateWidgetShortcutAttacher(widget, prefix, lifetime));
         widget.InsertActionGroup(prefix, group);
         return scope;
+    }
+
+    private static Func<string, string, System.Action?> CreateWidgetShortcutAttacher(
+        Widget widget,
+        string prefix,
+        LifetimeScope lifetime)
+    {
+        Shortcuts? shortcuts = null;
+        return (actionName, trigger) =>
+        {
+            shortcuts ??= new Shortcuts(widget, lifetime);
+            shortcuts.Set(actionName, trigger, $"{prefix}.{actionName}");
+            return () => shortcuts.Remove(actionName);
+        };
     }
 
     public static ActionScope ForActionMap(ActionMap map, LifetimeScope lifetime, IUiDispatcher dispatcher, string? prefix = null) =>
@@ -99,7 +143,7 @@ public sealed class ActionScope : IDisposable
         return string.IsNullOrEmpty(Prefix) ? name : $"{Prefix}.{name}";
     }
 
-    public SimpleAction Add(string name, System.Action execute, Func<bool>? canExecute = null, LifetimeScope? routeLifetime = null)
+    public SimpleAction Add(string name, System.Action execute, Func<bool>? canExecute = null, LifetimeScope? routeLifetime = null, string? shortcut = null)
     {
         ArgumentNullException.ThrowIfNull(execute);
         return Register(
@@ -113,10 +157,11 @@ public sealed class ActionScope : IDisposable
             },
             canExecuteGlobally: canExecute ?? (static () => true),
             command: null,
-            routeLifetime: routeLifetime);
+            routeLifetime: routeLifetime,
+            shortcut: shortcut);
     }
 
-    public SimpleAction Add(string name, ICommand command, LifetimeScope? routeLifetime = null)
+    public SimpleAction Add(string name, ICommand command, LifetimeScope? routeLifetime = null, string? shortcut = null)
     {
         ArgumentNullException.ThrowIfNull(command);
         return Register(
@@ -132,7 +177,8 @@ public sealed class ActionScope : IDisposable
             command: command,
             routeLifetime: routeLifetime,
             globalCanExecuteFromCommand: cmd => cmd?.CanExecute(null) ?? false,
-            targetValidator: (cmd, _) => cmd?.CanExecute(null) ?? false);
+            targetValidator: (cmd, _) => cmd?.CanExecute(null) ?? false,
+            shortcut: shortcut);
     }
 
     /// <summary>
@@ -303,7 +349,8 @@ public sealed class ActionScope : IDisposable
         bool initialState,
         System.Action<bool> execute,
         Func<bool>? canExecute = null,
-        LifetimeScope? routeLifetime = null)
+        LifetimeScope? routeLifetime = null,
+        string? shortcut = null)
     {
         ArgumentNullException.ThrowIfNull(execute);
         using var initial = Variant.NewBoolean(initialState);
@@ -341,7 +388,8 @@ public sealed class ActionScope : IDisposable
             command: null,
             routeLifetime: routeLifetime,
             state: initial,
-            changeState: Change);
+            changeState: Change,
+            shortcut: shortcut);
     }
 
     /// <summary>Registers a parameterless stateful boolean toggle synchronized two-way with a <see cref="BindingEndpoint{T}"/>.</summary>
@@ -349,7 +397,8 @@ public sealed class ActionScope : IDisposable
         string name,
         BindingEndpoint<bool> stateEndpoint,
         Func<bool>? canExecute = null,
-        LifetimeScope? routeLifetime = null)
+        LifetimeScope? routeLifetime = null,
+        string? shortcut = null)
     {
         ArgumentNullException.ThrowIfNull(stateEndpoint);
         var writeState = stateEndpoint.Write
@@ -377,7 +426,8 @@ public sealed class ActionScope : IDisposable
                 }
             },
             canExecute,
-            effectiveLifetime);
+            effectiveLifetime,
+            shortcut);
         actionRef = action;
 
         var sub = Binding.Connect(
@@ -609,7 +659,8 @@ public sealed class ActionScope : IDisposable
         OperationPolicy policy = OperationPolicy.Exclusive,
         Func<bool>? canExecute = null,
         bool disableWhileRunning = true,
-        LifetimeScope? routeLifetime = null)
+        LifetimeScope? routeLifetime = null,
+        string? shortcut = null)
     {
         ArgumentNullException.ThrowIfNull(execute);
         var parentLifetime = ResolveRouteLifetime(routeLifetime);
@@ -632,7 +683,8 @@ public sealed class ActionScope : IDisposable
                     (!gateWhileRunning || !operation.IsRunning) &&
                     (canExecute?.Invoke() ?? true),
                 command: null,
-                routeLifetime: parentLifetime);
+                routeLifetime: parentLifetime,
+                shortcut: shortcut);
 
             var route = routes[name];
             if (gateWhileRunning)
@@ -657,7 +709,8 @@ public sealed class ActionScope : IDisposable
         OperationPolicy policy = OperationPolicy.Exclusive,
         Func<bool>? canExecute = null,
         bool disableWhileRunning = true,
-        LifetimeScope? routeLifetime = null)
+        LifetimeScope? routeLifetime = null,
+        string? shortcut = null)
     {
         ArgumentNullException.ThrowIfNull(execute);
         return AddAsync(
@@ -666,7 +719,8 @@ public sealed class ActionScope : IDisposable
             policy,
             canExecute,
             disableWhileRunning,
-            routeLifetime);
+            routeLifetime,
+            shortcut);
     }
 
     /// <summary>
@@ -1044,7 +1098,8 @@ public sealed class ActionScope : IDisposable
         System.Action<SimpleAction, Variant>? changeState = null,
         Func<ICommand?, bool>? globalCanExecuteFromCommand = null,
         Func<ICommand?, object?, bool>? targetValidator = null,
-        Func<Variant?, (bool Ok, object? Value)>? parameterDecoder = null)
+        Func<Variant?, (bool Ok, object? Value)>? parameterDecoder = null,
+        string? shortcut = null)
     {
         dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(disposed || !lifetime.IsActive, this);
@@ -1081,6 +1136,17 @@ public sealed class ActionScope : IDisposable
             added = true;
             routes.Add(name, route);
             route.Subscribe();
+            if (shortcut is not null)
+            {
+                ArgumentException.ThrowIfNullOrWhiteSpace(shortcut);
+                if (Prefix is null)
+                    throw new InvalidOperationException("Cannot register a keyboard shortcut on an ActionScope without a prefix.");
+                if (attachShortcut is null)
+                    throw new NotSupportedException("This ActionScope is not bound to a Gtk.Application or Gtk.Widget for shortcut registration.");
+                var shortcutCleanup = attachShortcut(name, shortcut);
+                if (shortcutCleanup is not null)
+                    route.AddCleanup(shortcutCleanup);
+            }
             if (!ReferenceEquals(effectiveLifetime, lifetime))
             {
                 var reg = effectiveLifetime.OnRetire(() => RemoveOwnedRoute(name, route));

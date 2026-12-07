@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Giral;
@@ -7,6 +8,7 @@ public sealed class ApplicationBuilder
 {
     private Func<ViewContext, (IWindowSource Controller, ViewContext EffectiveContext)>? windowFactory;
     private readonly ErrorHandlingBuilder errorHandling = new();
+    private readonly List<Action<RunningApplication>> resourceConfigurators = [];
 
     public ApplicationBuilder(string applicationId, string[] args, Func<string, Gio.ApplicationFlags, Gtk.Application> factory)
     {
@@ -26,6 +28,10 @@ public sealed class ApplicationBuilder
     internal string[] Args { get; }
     internal Func<string, Gio.ApplicationFlags, Gtk.Application> ApplicationFactory { get; }
     internal Func<ViewContext, (IWindowSource Controller, ViewContext EffectiveContext)>? WindowFactory => windowFactory;
+    internal Assembly? MainWindowAssembly { get; private set; }
+    internal Assembly? ResourceAssembly { get; private set; }
+    internal string? ResourcePrefix { get; private set; }
+    internal IReadOnlyList<Action<RunningApplication>> ResourceConfigurators => resourceConfigurators;
     internal Func<RunningApplication, string[], int>? CommandLineHandler { get; private set; }
     internal ApplicationMetadata Metadata { get; private set; }
     internal Func<ViewContext, CancellationToken, Task>? Startup { get; private set; }
@@ -38,6 +44,7 @@ public sealed class ApplicationBuilder
     public ApplicationBuilder UseMainWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
         where T : class, IWindowSource
     {
+        MainWindowAssembly = typeof(T).Assembly;
         windowFactory = static context =>
         {
             var effectiveContext = FeatureScopeRegistry.PrepareViewContext(context, typeof(T));
@@ -59,6 +66,68 @@ public sealed class ApplicationBuilder
         ArgumentNullException.ThrowIfNull(metadata);
         Metadata = metadata;
         Services.AddSingleton(metadata);
+        return this;
+    }
+
+    public ApplicationBuilder UseMetadata(string applicationName, string? version = null, string? iconId = null) =>
+        UseMetadata(new ApplicationMetadata(applicationName, version, iconId));
+
+    public ApplicationBuilder UseLocalization(string domain, string? localeDirectory = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(domain);
+        Services.AddSingleton(_ => new NativeLocalization(domain, localeDirectory));
+        return this;
+    }
+
+    public ApplicationBuilder UseResources(string? prefix = null, Assembly? assembly = null)
+    {
+        if (prefix is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
+        ResourcePrefix = prefix;
+        if (assembly is not null)
+            ResourceAssembly = assembly;
+        return this;
+    }
+
+    public ApplicationBuilder UseCss(
+        string relativePath,
+        string? prefix = null,
+        Assembly? assembly = null,
+        uint priority = Gtk.Constants.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(relativePath);
+        if (prefix is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
+
+        resourceConfigurators.Add(app =>
+        {
+            var targetAssembly = assembly ?? app.DefaultResourceAssembly;
+            var targetPrefix = prefix ?? (assembly is null ? app.DefaultResourcePrefix : "/giral/" + (targetAssembly.GetName().Name ?? "App"));
+            var res = ReferenceEquals(targetAssembly, app.DefaultResourceAssembly) &&
+                      string.Equals(targetPrefix, app.DefaultResourcePrefix, StringComparison.Ordinal)
+                ? app.Resources
+                : new ApplicationResources(targetAssembly, targetPrefix, app.Lifetime);
+            res.AddCss(relativePath, priority);
+        });
+        return this;
+    }
+
+    public ApplicationBuilder UseIconPath(string relativePath, string? prefix = null, Assembly? assembly = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(relativePath);
+        if (prefix is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
+
+        resourceConfigurators.Add(app =>
+        {
+            var targetAssembly = assembly ?? app.DefaultResourceAssembly;
+            var targetPrefix = prefix ?? (assembly is null ? app.DefaultResourcePrefix : "/giral/" + (targetAssembly.GetName().Name ?? "App"));
+            var res = ReferenceEquals(targetAssembly, app.DefaultResourceAssembly) &&
+                      string.Equals(targetPrefix, app.DefaultResourcePrefix, StringComparison.Ordinal)
+                ? app.Resources
+                : new ApplicationResources(targetAssembly, targetPrefix, app.Lifetime);
+            res.AddIconPath(relativePath);
+        });
         return this;
     }
 

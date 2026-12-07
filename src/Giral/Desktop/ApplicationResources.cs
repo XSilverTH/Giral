@@ -11,6 +11,14 @@ public sealed class ApplicationResources
     private readonly LifetimeScope lifetime;
 
     /// <summary>Retains the assembly's registered Gio resource until <paramref name="lifetime"/> ends.</summary>
+    public ApplicationResources(ViewContext context, Assembly? assembly = null, string? prefix = null)
+        : this(
+            assembly ?? ResolveDefaultAssembly(),
+            prefix ?? ResolveDefaultPrefix(assembly ?? ResolveDefaultAssembly()),
+            (context ?? throw new ArgumentNullException(nameof(context))).Lifetime)
+    {
+    }
+
     public ApplicationResources(Assembly assembly, string prefix, LifetimeScope lifetime)
     {
         ArgumentNullException.ThrowIfNull(assembly);
@@ -50,6 +58,9 @@ public sealed class ApplicationResources
     public Stream OpenRead(string relativePath) => new MemoryStream(GetBytes(relativePath), writable: false);
 
     /// <summary>Attaches resource CSS to a display until this lifetime ends.</summary>
+    public void AddCss(string relativePath, uint priority = Gtk.Constants.STYLE_PROVIDER_PRIORITY_APPLICATION) =>
+        AddCss(relativePath, GetDefaultDisplay(), priority);
+
     public void AddCss(string relativePath, Gdk.Display display,
         uint priority = Gtk.Constants.STYLE_PROVIDER_PRIORITY_APPLICATION)
     {
@@ -75,6 +86,9 @@ public sealed class ApplicationResources
 
     /// <summary>Adds a resource directory to the display's icon theme.</summary>
     /// <remarks>The search path belongs to GTK's display icon theme; the resource remains scoped.</remarks>
+    public void AddIconPath(string relativePath) =>
+        AddIconPath(relativePath, GetDefaultDisplay());
+
     public void AddIconPath(string relativePath, Gdk.Display display)
     {
         ArgumentNullException.ThrowIfNull(display);
@@ -84,6 +98,15 @@ public sealed class ApplicationResources
         if (theme.GetResourcePath()?.Contains(path, StringComparer.Ordinal) != true)
             theme.AddResourcePath(path);
     }
+
+    private static Gdk.Display GetDefaultDisplay() =>
+        Gdk.Display.GetDefault() ?? throw new InvalidOperationException("No default Gdk.Display is available.");
+
+    private static Assembly ResolveDefaultAssembly() =>
+        Assembly.GetEntryAssembly() ?? typeof(ApplicationResources).Assembly;
+
+    private static string ResolveDefaultPrefix(Assembly assembly) =>
+        "/giral/" + (assembly.GetName().Name ?? "App");
 
     private void VerifyAccess()
     {

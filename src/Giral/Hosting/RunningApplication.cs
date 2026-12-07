@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Giral;
@@ -31,6 +33,7 @@ public sealed class RunningApplication
     private UiDispatcher? dispatcher;
     private ServiceProvider? root;
     private ActionScope? actions;
+    private ApplicationResources? resources;
     private State state;
     private bool held;
     private bool runFailed;
@@ -53,6 +56,18 @@ public sealed class RunningApplication
 
     /// <summary>Application-scoped native Gio actions (<c>app.*</c>).</summary>
     public ActionScope Actions => actions ??= ActionScope.ForApplication(NativeApplication, Lifetime, dispatcher!);
+
+    /// <summary>Application-wide GResource loader for CSS stylesheets, icons, and assets.</summary>
+    public ApplicationResources Resources => resources ??= new ApplicationResources(
+        DefaultResourceAssembly,
+        DefaultResourcePrefix,
+        Lifetime);
+
+    internal Assembly DefaultResourceAssembly =>
+        builder.ResourceAssembly ?? builder.MainWindowAssembly ?? Assembly.GetEntryAssembly() ?? typeof(RunningApplication).Assembly;
+
+    internal string DefaultResourcePrefix =>
+        builder.ResourcePrefix ?? "/giral/" + (DefaultResourceAssembly.GetName().Name ?? "App");
 
     /// <summary>Registers GTK application-level accelerators for a detailed action name (for example <c>app.quit</c>).</summary>
     public void SetAccelerator(string detailedAction, params string[] accelerators)
@@ -138,28 +153,85 @@ public sealed class RunningApplication
         if (state != State.Running)
             throw new InvalidOperationException("Windows can only be opened while the application is running.");
         var factory = builder.WindowFactory ?? throw new InvalidOperationException("No main window has been configured.");
-        var scope = root!.CreateAsyncScope();
-        var windowLifetime = lifetime!.CreateChild();
+        var (window, _) = OpenOwnedWindowCore(startupContext!, factory, parentWindow: null, closeWithParent: false);
+        return window;
+    }
+
+    public TWindow OpenWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TWindow>(
+        Gtk.Window? transientParent = null,
+        Action<TWindow>? configure = null)
+        where TWindow : class, IWindowSource
+    {
+        dispatcher!.VerifyAccess();
+        if (state != State.Running)
+            throw new InvalidOperationException("Windows can only be opened while the application is running.");
+        return OpenOwnedWindow(startupContext!, transientParent, closeWithParent: false, configure);
+    }
+
+    internal TWindow OpenOwnedWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TWindow>(
+        ViewContext parentContext,
+        Gtk.Window? parentWindow,
+        bool closeWithParent,
+        Action<TWindow>? configure)
+        where TWindow : class, IWindowSource
+    {
+        TWindow? created = null;
+        OpenOwnedWindowCore(
+            parentContext,
+            baseContext =>
+            {
+                var effectiveContext = FeatureScopeRegistry.PrepareViewContext(baseContext, typeof(TWindow));
+                created = ActivatorUtilities.CreateInstance<TWindow>(effectiveContext.Services);
+                configure?.Invoke(created);
+                return (created, effectiveContext);
+            },
+            parentWindow,
+            closeWithParent);
+        return created!;
+    }
+
+    private (Gtk.Window Window, IWindowSource Controller) OpenOwnedWindowCore(
+        ViewContext parentContext,
+        Func<ViewContext, (IWindowSource Controller, ViewContext EffectiveContext)> factory,
+        Gtk.Window? parentWindow,
+        bool closeWithParent)
+    {
+        var scope = parentContext.Services.CreateAsyncScope();
+        var windowLifetime = parentContext.Lifetime.CreateChild();
         Gtk.Window? window = null;
         IWindowSource? controller = null;
+        IDisposable? parentRegistration = null;
         try
         {
-            var baseContext = new ViewContext(startupContext!, scope.ServiceProvider, windowLifetime);
+            var baseContext = new ViewContext(parentContext, scope.ServiceProvider, windowLifetime);
             var (created, effectiveContext) = factory(baseContext);
             controller = created;
             var managed = controller as IManagedView;
             managed?.AttachContext(effectiveContext);
             window = controller.CreateWindow();
+            if (parentWindow is not null)
+                window.SetTransientFor(parentWindow);
             managed?.Activate();
             if (Metadata.IconId is { Length: > 0 } iconId)
                 window.SetIconName(iconId);
             windows.Add(window, new OwnedWindow(scope, controller, windowLifetime));
+            if (closeWithParent && !ReferenceEquals(parentContext.Lifetime, lifetime))
+            {
+                var trackedWindow = window;
+                parentRegistration = parentContext.Lifetime.OnRetire(() =>
+                {
+                    if (windows.ContainsKey(trackedWindow))
+                        trackedWindow.Destroy();
+                });
+                windowLifetime.OnRetire(() => parentRegistration?.Dispose());
+            }
             window.Application = application;
             window.Present();
-            return window;
+            return (window, controller);
         }
         catch
         {
+            parentRegistration?.Dispose();
             if (window is not null)
             {
                 windows.Remove(window);
@@ -204,11 +276,13 @@ public sealed class RunningApplication
             });
             errorReporter.AttachServices(root);
             lifetime = new LifetimeScope(errorReporter);
-            startupContext = new ViewContext(root, lifetime, dispatcher!);
+            startupContext = new ViewContext(root, lifetime, dispatcher!).WithRuntimeFeature(this);
             if (root.GetService<NativeLocalization>() is { } localization)
                 startupContext = startupContext.With(localization);
             if (!string.Equals(Metadata.ApplicationName, builder.ApplicationId, StringComparison.Ordinal))
                 GLib.Functions.SetApplicationName(Metadata.ApplicationName);
+            foreach (var configureResource in builder.ResourceConfigurators)
+                configureResource(this);
             builder.ActionConfigurator?.Invoke(Actions, startupContext);
             builder.AcceleratorConfigurator?.Invoke(this);
             startupLifetime = lifetime.CreateChild();
@@ -509,6 +583,7 @@ public sealed class RunningApplication
                 catch (Exception ex) { ReportShutdownFailure(ex, ErrorSubsystem.Lifetime, "ApplicationTeardown"); }
                 lifetime = null;
                 actions = null;
+                resources = null;
                 startupContext = null;
             }
             if (root is not null)
@@ -607,5 +682,86 @@ public sealed class RunningApplication
             if (shutdownHandler is not null) application.OnShutdown -= shutdownHandler;
         }
         if (relay is not null) relay.Target = null;
+    }
+}
+
+internal static class ManagedWindowHost
+{
+    internal static TWindow OpenWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TWindow>(
+        ViewContext parentContext,
+        Gtk.Window? parentWindow,
+        bool closeWithParent,
+        Action<TWindow>? configure)
+        where TWindow : class, IWindowSource
+    {
+        ArgumentNullException.ThrowIfNull(parentContext);
+        parentContext.Dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(!parentContext.Lifetime.IsActive, parentContext.Lifetime);
+
+        if (parentContext.TryGet<RunningApplication>(out var app))
+            return app.OpenOwnedWindow(parentContext, parentWindow, closeWithParent, configure);
+
+        var scope = parentContext.Services.CreateAsyncScope();
+        var windowLifetime = parentContext.Lifetime.CreateChild();
+        Gtk.Window? window = null;
+        TWindow? controller = null;
+        GObject.ReturningSignalHandler<Gtk.Window, bool>? closeHandler = null;
+        IDisposable? retireReg = null;
+        var closing = false;
+        try
+        {
+            var baseContext = new ViewContext(parentContext, scope.ServiceProvider, windowLifetime);
+            var effectiveContext = FeatureScopeRegistry.PrepareViewContext(baseContext, typeof(TWindow));
+            controller = ActivatorUtilities.CreateInstance<TWindow>(effectiveContext.Services);
+            configure?.Invoke(controller);
+            var managed = controller as IManagedView;
+            managed?.AttachContext(effectiveContext);
+            window = controller.CreateWindow();
+            if (parentWindow is not null)
+                window.SetTransientFor(parentWindow);
+            managed?.Activate();
+
+            windowLifetime.OnReleaseAsync(async () =>
+            {
+                if (managed is not null)
+                    await managed.DeactivateAsync();
+                await scope.DisposeAsync();
+            });
+
+            var trackedWindow = window;
+            closeHandler = (_, _) =>
+            {
+                if (closeHandler is not null)
+                    trackedWindow.OnCloseRequest -= closeHandler;
+                closing = true;
+                windowLifetime.RetireSupervised();
+                return false;
+            };
+            window.OnCloseRequest += closeHandler;
+            retireReg = windowLifetime.OnRetire(() =>
+            {
+                if (!closing)
+                {
+                    if (closeHandler is not null)
+                        trackedWindow.OnCloseRequest -= closeHandler;
+                    trackedWindow.Destroy();
+                }
+            });
+
+            window.Present();
+            return controller;
+        }
+        catch
+        {
+            retireReg?.Dispose();
+            if (window is not null)
+            {
+                if (closeHandler is not null)
+                    window.OnCloseRequest -= closeHandler;
+                window.Destroy();
+            }
+            windowLifetime.RetireSupervised();
+            throw;
+        }
     }
 }
