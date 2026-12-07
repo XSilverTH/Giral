@@ -1,0 +1,81 @@
+using Gtk 4.0;
+using Adw 1;
+
+Gtk.Box media_browser_root {
+  orientation: vertical;
+  spacing: 10;
+
+  Gtk.Label {
+    label: "Media Browser (Virtualized Grid + Multi-Selection + Incremental Loading)";
+    xalign: 0;
+    styles ["heading"]
+  }
+
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 8;
+
+    Gtk.SearchEntry search_entry {
+      placeholder-text: "Filter media by title or category…";
+      hexpand: true;
+    }
+
+    Gtk.DropDown category_dropdown {}
+
+    Gtk.DropDown sort_dropdown {}
+  }
+
+  Gtk.ScrolledWindow {
+    height-request: 220;
+    propagate-natural-height: false;
+    child: Gtk.GridView media_grid {
+      min-columns: 2;
+      max-columns: 4;
+      enable-rubberband: true;
+    };
+  }
+
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 8;
+
+    Gtk.Button load_more_button {
+      label: "Load Next Batch";
+      clicked => $OnLoadMore();
+    }
+
+    Gtk.Button select_all_button {
+      label: "Select All";
+      clicked => $OnSelectAll();
+    }
+
+    Gtk.Button clear_selection_button {
+      label: "Clear Selection";
+      clicked => $OnClearSelection();
+    }
+
+    Gtk.Spinner page_spinner {}
+
+    Gtk.Label status_label {
+      label: "0 loaded";
+      hexpand: true;
+      xalign: 0;
+    }
+  }
+
+  Gtk.Box {
+    orientation: vertical;
+    spacing: 4;
+
+    Gtk.Label selection_summary_label {
+      label: "No items selected";
+      xalign: 0;
+      styles ["caption"]
+    }
+
+    Adw.WrapBox selected_tags_wrap {
+      child-spacing: 6;
+      line-spacing: 6;
+    }
+  }
+}

@@ -1,0 +1,26 @@
+using Gtk 4.0;
+
+Gtk.Box probe_card_root {
+  orientation: horizontal;
+  spacing: 6;
+  height-request: 28;
+
+  Gtk.Label pos_label {
+    label: "";
+  }
+
+  Gtk.Label name_label {
+    label: "";
+    hexpand: true;
+  }
+
+  Gtk.Picture thumb_picture {
+    width-request: 16;
+    height-request: 16;
+  }
+
+  Gtk.Button action_button {
+    label: "Act";
+    action-name: "item.bump";
+  }
+}

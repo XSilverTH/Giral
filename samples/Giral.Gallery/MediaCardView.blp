@@ -1,0 +1,73 @@
+using Gtk 4.0;
+
+Gtk.Box media_card_root {
+  orientation: vertical;
+  spacing: 6;
+  margin-top: 6;
+  margin-bottom: 6;
+  margin-start: 6;
+  margin-end: 6;
+  width-request: 150;
+  styles ["card"]
+
+  Gtk.Overlay {
+    child: Gtk.Picture preview_picture {
+      width-request: 138;
+      height-request: 78;
+      content-fit: cover;
+    };
+
+    [overlay]
+    Gtk.Spinner preview_spinner {
+      halign: center;
+      valign: center;
+    }
+
+    [overlay]
+    Gtk.Label position_badge {
+      halign: start;
+      valign: start;
+      margin-top: 4;
+      margin-start: 4;
+      label: "#0";
+      styles ["caption", "osd"]
+    }
+  }
+
+  Gtk.Label title_label {
+    label: "";
+    xalign: 0;
+    ellipsize: end;
+    margin-start: 6;
+    margin-end: 6;
+    styles ["heading"]
+  }
+
+  Gtk.Label subtitle_label {
+    label: "";
+    xalign: 0;
+    ellipsize: end;
+    margin-start: 6;
+    margin-end: 6;
+    styles ["caption", "dim-label"]
+  }
+
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 4;
+    margin-start: 6;
+    margin-end: 6;
+    margin-bottom: 6;
+
+    Gtk.Button favorite_button {
+      label: "Star";
+      hexpand: true;
+      action-name: "item.favorite";
+    }
+
+    Gtk.Button open_button {
+      label: "Inspect";
+      action-name: "item.open";
+    }
+  }
+}

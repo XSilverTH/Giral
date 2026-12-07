@@ -1,0 +1,40 @@
+using Gtk 4.0;
+
+Gtk.Box record_card_root {
+  orientation: horizontal;
+  spacing: 8;
+  margin-top: 4;
+  margin-bottom: 4;
+  margin-start: 6;
+  margin-end: 6;
+
+  Gtk.Label index_badge {
+    label: "#0";
+    width-chars: 5;
+    xalign: 1;
+    styles ["dim-label", "numeric"]
+  }
+
+  Gtk.Label title_label {
+    label: "";
+    hexpand: true;
+    xalign: 0;
+  }
+
+  Gtk.Label category_badge {
+    label: "";
+    styles ["caption"]
+  }
+
+  Gtk.Label detail_label {
+    label: "";
+    styles ["dim-label"]
+  }
+
+  Gtk.Spinner detail_spinner {}
+
+  Gtk.Button pin_button {
+    label: "Pin";
+    action-name: "item.toggle-pin";
+  }
+}

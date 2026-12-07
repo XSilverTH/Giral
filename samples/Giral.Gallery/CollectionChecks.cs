@@ -1,15 +1,33 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using Giral;
+using Giral.Adwaita;
+using Microsoft.Extensions.DependencyInjection;
 
 internal static class CollectionChecks
 {
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+
     internal static async Task RunAsync(Gtk.Window window, IUiDispatcher dispatcher)
     {
         dispatcher.VerifyAccess();
+        // Low-level collection primitives
         await CheckCollectionChangesAsync(dispatcher);
         await CheckTypedSelectionAsync(dispatcher);
         await CheckPagingAsync(dispatcher);
         await CheckListViewFactoryAsync(window, dispatcher);
+
+        // High-level BindItems + Blueprint-backed template view suite
+        await CheckVirtualizationAndRecyclingAsync(window, dispatcher);
+        await CheckKeyedReconciliationDuplicatesAndStaleAsync(window, dispatcher);
+        await CheckCollectibilityAsync(window, dispatcher);
+        await CheckSingleAndMultipleSelectionAsync(window, dispatcher);
+        await CheckColumnViewAndTransformsAsync(window, dispatcher);
+        await CheckEagerContainersAsync(window, dispatcher);
+        await CheckContextActionsPagingReorderScrollAsync(window, dispatcher);
+        await CheckDeclarativeTemplateFactoryAsync(window, dispatcher);
+        await CheckMediaBrowserViewAsync(window, dispatcher);
     }
 
     private static async Task CheckCollectionChangesAsync(IUiDispatcher dispatcher)
@@ -25,7 +43,6 @@ internal static class CollectionChecks
         Require(model.Count == 3 && model.Store.GetNItems() == 3,
             "The native collection did not publish its initial items.");
         var first = NativeItem(model, 0);
-        var second = NativeItem(model, 1);
         var third = NativeItem(model, 2);
 
         source.Add(new Entry(4, "four"));
@@ -160,13 +177,13 @@ internal static class CollectionChecks
 
         try
         {
-            await setup.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            var token = await bound.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await setup.Task.WaitAsync(Timeout);
+            var token = await bound.Task.WaitAsync(Timeout);
             Require(!token.IsCancellationRequested,
                 "The list item bind scope was already cancelled while bound.");
 
             source.RemoveAt(0);
-            await unbound.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await unbound.Task.WaitAsync(Timeout);
             Require(token.IsCancellationRequested,
                 "Unbinding a recycled list item did not cancel its binding scope.");
         }
@@ -177,6 +194,746 @@ internal static class CollectionChecks
             await owner.DisposeAsync();
         }
     }
+
+    private static async Task CheckVirtualizationAndRecyclingAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var tracker = new ProbeTracker();
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        await using var owner = new LifetimeScope();
+        var context = new ViewContext(services, owner, dispatcher);
+        var scope = new BindingScope(context);
+
+        var items = Enumerable.Range(1, 3000)
+            .Select(i => new ProbeItem(i, $"Item {i:D4}", $"G{i % 5}", i))
+            .ToArray();
+
+        var listView = Gtk.ListView.New(null, null);
+        var scroller = Gtk.ScrolledWindow.New();
+        scroller.SetChild(listView);
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(window);
+        testWindow.SetDefaultSize(320, 220);
+        testWindow.SetChild(scroller);
+
+        var binding = scope.BindItems(listView)
+            .ItemsSource(items)
+            .Key(x => x.Id)
+            .Template<ProbeCardView>()
+            .Connect();
+
+        testWindow.Present();
+        try
+        {
+            await WaitUntilAsync(dispatcher, () => tracker.BoundCount > 0);
+            var initialCreated = tracker.CreatedCount;
+            Require(initialCreated > 0 && initialCreated < 400,
+                $"Gtk.ListView did not virtualize 3,000 items: created {initialCreated} views.");
+            Require(tracker.ActivatedCount == tracker.BoundCount && tracker.RetiredCount == 0,
+                "Item views did not activate on bind or retired prematurely.");
+
+            // Repeatedly jump across the 3,000-item list to force GTK widget recycling.
+            foreach (var pos in new uint[] { 1500, 2999, 750, 2400, 0 })
+            {
+                binding.ScrollToPosition(pos);
+                await WaitFramesAsync(dispatcher, 3);
+            }
+
+            Require(tracker.BoundCount > tracker.CreatedCount,
+                $"Repeated scrolling did not recycle item views: created={tracker.CreatedCount}, bound={tracker.BoundCount}.");
+            Require(tracker.DeactivatedCount > tracker.CreatedCount && tracker.RetiredCount < tracker.CreatedCount / 4,
+                $"Recycling did not reuse pooled views across unbind/bind cycles: deactivated={tracker.DeactivatedCount}, retired={tracker.RetiredCount}, created={tracker.CreatedCount}.");
+            Require(tracker.CreatedCount < 450,
+                $"Virtualization created too many pooled views after scrolling: {tracker.CreatedCount}.");
+        }
+        finally
+        {
+            testWindow.Close();
+        }
+
+        // GridView virtualization check
+        var gridTracker = new ProbeTracker();
+        var gridServices = BuildServices(s => s.AddSingleton(gridTracker));
+        await using var gridOwner = new LifetimeScope();
+        var gridScope = new BindingScope(new ViewContext(gridServices, gridOwner, dispatcher));
+        var gridView = Gtk.GridView.New(null, null);
+        gridView.SetMinColumns(2);
+        gridView.SetMaxColumns(4);
+        var gridScroller = Gtk.ScrolledWindow.New();
+        gridScroller.SetChild(gridView);
+        var gridWindow = Gtk.Window.New();
+        gridWindow.SetTransientFor(window);
+        gridWindow.SetDefaultSize(360, 240);
+        gridWindow.SetChild(gridScroller);
+
+        var gridBinding = gridScope.BindItems(gridView)
+            .ItemsSource(items)
+            .Key(x => x.Id)
+            .Template<ProbeCardView>()
+            .Connect();
+
+        gridWindow.Present();
+        try
+        {
+            await WaitUntilAsync(dispatcher, () => gridTracker.BoundCount > 0);
+            Require(gridTracker.CreatedCount > 0 && gridTracker.CreatedCount < 450,
+                $"Gtk.GridView did not virtualize 3,000 items: created {gridTracker.CreatedCount} views.");
+            gridBinding.ScrollToPosition(2800);
+            await WaitFramesAsync(dispatcher, 3);
+            Require(gridTracker.BoundCount > gridTracker.CreatedCount,
+                "Gtk.GridView did not recycle item views on scroll.");
+        }
+        finally
+        {
+            gridWindow.Close();
+        }
+    }
+
+    private static async Task CheckKeyedReconciliationDuplicatesAndStaleAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var gate1 = NewSignal<Gdk.MemoryTexture?>();
+        var gate2 = NewSignal<Gdk.MemoryTexture?>();
+        var gate3 = NewSignal<Gdk.MemoryTexture?>();
+        var started = new List<(int Id, CancellationToken Token)>();
+        var step = 0;
+
+        var tracker = new ProbeTracker
+        {
+            AsyncLoader = (item, ct) =>
+            {
+                var current = Interlocked.Increment(ref step);
+                started.Add((item.Id, ct));
+                return current switch
+                {
+                    1 => new ValueTask<Gdk.MemoryTexture?>(gate1.Task),
+                    2 => new ValueTask<Gdk.MemoryTexture?>(gate2.Task),
+                    _ => new ValueTask<Gdk.MemoryTexture?>(gate3.Task)
+                };
+            }
+        };
+
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        await using var owner = new LifetimeScope();
+        var vm = new ProbeCollectionVm
+        {
+            Items = [new ProbeItem(1, "First", "A", 10)]
+        };
+
+        var listView = Gtk.ListView.New(null, null);
+        var scroller = Gtk.ScrolledWindow.New();
+        scroller.SetChild(listView);
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(window);
+        testWindow.SetDefaultSize(280, 160);
+        testWindow.SetChild(scroller);
+
+        var scope = new BindingScope(new ViewContext(services, owner, dispatcher)).For(vm);
+        var binding = scope.BindItems(listView)
+            .ItemsSource(m => m.Items)
+            .Key(x => x.Id)
+            .Template<ProbeCardView>()
+            .Connect();
+
+        var tex1 = AsyncShowcaseView.CreateSolidTexture(200, 40, 40);
+        var tex2 = AsyncShowcaseView.CreateSolidTexture(40, 140, 220);
+        var tex3 = AsyncShowcaseView.CreateSolidTexture(40, 200, 90);
+
+        testWindow.Present();
+        try
+        {
+            await WaitUntilAsync(dispatcher, () => started.Count == 1);
+            var token1 = started[0].Token;
+            Require(!token1.IsCancellationRequested, "Initial async bind token was cancelled prematurely.");
+            var initialViews = tracker.CreatedCount;
+
+            // Replace snapshot with same key -> reuses view, cancels old async operation, updates binding.
+            vm.Items = [new ProbeItem(1, "First Updated", "A", 20)];
+            await WaitUntilAsync(dispatcher, () => started.Count == 2);
+            var token2 = started[1].Token;
+            Require(tracker.CreatedCount == initialViews, "Keyed snapshot replacement created an extra view.");
+            Require(token1.IsCancellationRequested, "Keyed replacement did not cancel prior async load.");
+            Require(tracker.Views[0].TryGetTarget(out var view0) && view0.NameControl.GetLabel() == "First Updated",
+                "Keyed replacement did not update managed binding on recycled view.");
+
+            // Replace with different key -> unbinds old slot, cancels token2, starts load 3.
+            vm.Items = [new ProbeItem(2, "Second", "B", 30)];
+            await WaitUntilAsync(dispatcher, () => started.Count == 3 && token2.IsCancellationRequested);
+
+            var activeView = tracker.Views
+                .Select(w => w.TryGetTarget(out var target) ? target : null)
+                .FirstOrDefault(v => v?.BoundItem?.Id == 2)
+                ?? throw new InvalidOperationException("No active view bound to replacement item 2.");
+
+            // Complete newest load first, then stale non-cooperative loads 1 and 2.
+            gate3.TrySetResult(tex3);
+            await DrainAsync(dispatcher);
+            Require(ReferenceEquals(activeView.ThumbControl.GetPaintable(), tex3),
+                "Current item did not display latest async preview.");
+
+            gate1.TrySetResult(tex1);
+            gate2.TrySetResult(tex2);
+            await DrainAsync(dispatcher);
+            await Task.Delay(20);
+            await DrainAsync(dispatcher);
+
+            Require(ReferenceEquals(activeView.ThumbControl.GetPaintable(), tex3),
+                "Stale non-cooperative async results overwrote the current preview.");
+            Require(tex1.Handle.IsClosed || tex1.Handle.IsInvalid, "Stale owned tex1 was not disposed.");
+            Require(tex2.Handle.IsClosed || tex2.Handle.IsInvalid, "Stale owned tex2 was not disposed.");
+            Require(!tex3.Handle.IsClosed && !tex3.Handle.IsInvalid, "Active owned tex3 was disposed prematurely.");
+
+            // Duplicate keys & identical occurrences keep distinct native rows and independent bindings.
+            tracker.AsyncLoader = null;
+            var dup1 = new ProbeItem(7, "Dup A", "D", 1);
+            var dup2 = new ProbeItem(7, "Dup B", "D", 2);
+            vm.Items = [dup1, dup2];
+            await DrainAsync(dispatcher);
+            Require(binding.Count == 2, "Duplicate keys collapsed into one native item.");
+            Require(!ReferenceEquals(binding.Store.GetObject(0), binding.Store.GetObject(1)),
+                "Duplicate keyed items shared the same native CollectionRow.");
+            var row0 = binding.Store.GetObject(0);
+            var row1 = binding.Store.GetObject(1);
+            vm.Items = [new ProbeItem(7, "Dup A2", "D", 3), new ProbeItem(7, "Dup B2", "D", 4)];
+            await DrainAsync(dispatcher);
+            Require(ReferenceEquals(row0, binding.Store.GetObject(0)) && ReferenceEquals(row1, binding.Store.GetObject(1)),
+                "Duplicate occurrences did not preserve positional occurrence identity across replacement.");
+        }
+        finally
+        {
+            gate1.TrySetCanceled();
+            gate2.TrySetCanceled();
+            gate3.TrySetCanceled();
+            testWindow.Close();
+        }
+    }
+
+    private static async Task CheckCollectibilityAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var tracker = new ProbeTracker();
+        var (weakRemoved, weakRemaining, weakViews, cleanup) = await SetupCollectibleScenarioAsync(window, dispatcher, tracker);
+
+        // Removed items must be collectible even while the ListView and pooled views remain active.
+        ForceFullGc();
+        Require(weakRemoved.All(w => !w.TryGetTarget(out _)),
+            "Removed collection items were retained after removal.");
+
+        await cleanup();
+        ForceFullGc();
+
+        Require(weakRemaining.All(w => !w.TryGetTarget(out _)),
+            "Remaining collection items were retained after ListView scope disposal.");
+        Require(weakViews.All(w => !w.TryGetTarget(out _)),
+            "Template item views were retained after teardown and scope disposal.");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<(
+        WeakReference<ProbeItem>[] Removed,
+        WeakReference<ProbeItem>[] Remaining,
+        WeakReference<ProbeCardView>[] Views,
+        Func<Task> Cleanup)> SetupCollectibleScenarioAsync(
+            Gtk.Window window,
+            IUiDispatcher dispatcher,
+            ProbeTracker tracker)
+    {
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        var owner = new LifetimeScope();
+        var source = new ObservableCollection<ProbeItem>
+        {
+            new(1, "Keep 1", "A", 10),
+            new(2, "Drop 2", "A", 20),
+            new(3, "Drop 3", "A", 30),
+            new(4, "Keep 4", "A", 40)
+        };
+        var removedRefs = new[] { new WeakReference<ProbeItem>(source[1]), new WeakReference<ProbeItem>(source[2]) };
+        var remainingRefs = new[] { new WeakReference<ProbeItem>(source[0]), new WeakReference<ProbeItem>(source[3]) };
+
+        var listView = Gtk.ListView.New(null, null);
+        var scroller = Gtk.ScrolledWindow.New();
+        scroller.SetChild(listView);
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(window);
+        testWindow.SetDefaultSize(280, 160);
+        testWindow.SetChild(scroller);
+
+        var scope = new BindingScope(new ViewContext(services, owner, dispatcher));
+        scope.BindItems(listView)
+            .ItemsSource(source)
+            .Key(x => x.Id)
+            .Template<ProbeCardView>()
+            .Connect();
+
+        testWindow.Present();
+        await WaitUntilAsync(dispatcher, () => tracker.BoundCount >= 4);
+
+        // Remove middle items and drop local references.
+        source.RemoveAt(2);
+        source.RemoveAt(1);
+        await WaitFramesAsync(dispatcher, 2);
+
+        var viewRefs = tracker.Views.ToArray();
+        tracker.Views.Clear();
+
+        return (removedRefs, remainingRefs, viewRefs, async () =>
+        {
+            source.Clear();
+            testWindow.Close();
+            await owner.DisposeAsync();
+            await DrainAsync(dispatcher);
+        });
+    }
+
+    private static async Task CheckSingleAndMultipleSelectionAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var tracker = new ProbeTracker();
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        await using var owner = new LifetimeScope();
+
+        var a = new ProbeItem(1, "Alpha", "G", 10);
+        var b = new ProbeItem(2, "Beta", "G", 20);
+        var c = new ProbeItem(3, "Gamma", "G", 30);
+
+        var singleVm = new ProbeCollectionVm
+        {
+            Items = [a, b, c],
+            Selected = b
+        };
+
+        var listView = Gtk.ListView.New(null, null);
+        var scope = new BindingScope(new ViewContext(services, owner, dispatcher)).For(singleVm);
+        var singleBinding = scope.BindItems(listView)
+            .ItemsSource(m => m.Items)
+            .Key(x => x.Id)
+            .SelectedItem(m => m.Selected)
+            .Template<ProbeCardView>()
+            .Connect();
+
+        await DrainAsync(dispatcher);
+        Require(ReferenceEquals(singleBinding.SelectedItem, b) && singleBinding.SelectedPosition == 1,
+            "Initial two-way SelectedItem did not sync to SingleSelection.");
+
+        // Reorder snapshot so 'b' moves to index 0 -> selection must follow 'b'.
+        singleVm.Items = [b, c, a];
+        await DrainAsync(dispatcher);
+        Require(singleBinding.SelectedItem?.Id == 2 && singleBinding.SelectedPosition == 0,
+            "Selection was lost across keyed reorder.");
+
+        // Select via native selection -> ViewModel updates.
+        singleBinding.SingleSelection!.Native.SetSelected(2);
+        await DrainAsync(dispatcher);
+        Require(singleVm.Selected?.Id == 1,
+            "Native SingleSelection change did not update ViewModel.Selected.");
+
+        // Multiple selection with both ObservableCollection and IReadOnlyList
+        var multiListView = Gtk.ListView.New(null, null);
+        var multiVm = new ProbeCollectionVm
+        {
+            Items = [a, b, c]
+        };
+        var multiScope = new BindingScope(new ViewContext(services, owner, dispatcher)).For(multiVm);
+        var multiBinding = multiScope.BindItems(multiListView)
+            .ItemsSource(m => m.Items)
+            .Key(x => x.Id)
+            .SelectedItems(m => m.MultiSelected)
+            .Template<ProbeCardView>()
+            .Connect();
+
+        multiBinding.MultiSelection!.SelectRange(0, 2, unselectOthers: true);
+        await DrainAsync(dispatcher);
+        Require(multiVm.MultiSelected.Count == 2 && multiVm.MultiSelected[0].Id == 1 && multiVm.MultiSelected[1].Id == 2,
+            "MultiSelection changes did not sync into ObservableCollection<T>.");
+
+        multiVm.MultiSelected.Add(c);
+        await DrainAsync(dispatcher);
+        Require(multiBinding.SelectedItems.Count == 3,
+            "Adding to ViewModel ObservableCollection did not select item in MultiSelection.");
+
+        multiBinding.MultiSelection.UnselectAll();
+        await DrainAsync(dispatcher);
+        Require(multiVm.MultiSelected.Count == 0,
+            "UnselectAll did not clear ViewModel.MultiSelected.");
+    }
+
+    private static async Task CheckColumnViewAndTransformsAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var tracker = new ProbeTracker();
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        await using var owner = new LifetimeScope();
+
+        var vm = new ColumnTableViewModel
+        {
+            Items =
+            [
+                new ProbeItem(1, "Zebra", "Zoo", 40),
+                new ProbeItem(2, "Alpha", "Art", 95),
+                new ProbeItem(3, "Middle", "Mid", 70)
+            ],
+            MinScore = 50
+        };
+
+        var host = new ColumnTableHost(vm);
+        host.AttachContext(new ViewContext(services, owner, dispatcher));
+        var root = host.CreateWidget();
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(window);
+        testWindow.SetDefaultSize(420, 220);
+        testWindow.SetChild(root);
+        testWindow.Present();
+
+        try
+        {
+            await WaitUntilAsync(dispatcher, () => tracker.BoundCount >= 2);
+            Require(host.Binding!.Count == 2,
+                $"ColumnView filter expected 2 items with Score >= 50, got {host.Binding.Count}.");
+
+            host.TableControl.SortByColumn(host.ScoreColumnControl, Gtk.SortType.Descending);
+            await DrainAsync(dispatcher);
+            var first = host.Binding[0];
+            Require(first.Id == 2, "ColumnView descending sort did not put highest score first.");
+
+            // Updating an item with the same key so its score now passes filter must automatically include it.
+            vm.Items =
+            [
+                new ProbeItem(1, "Zebra", "Zoo", 99),
+                new ProbeItem(2, "Alpha", "Art", 95),
+                new ProbeItem(3, "Middle", "Mid", 70)
+            ];
+            await DrainAsync(dispatcher);
+            Require(host.Binding.Count == 3,
+                "In-place keyed update did not re-evaluate ColumnView filter.");
+            var newTop = host.Binding[0];
+            Require(newTop.Id == 1,
+                "In-place keyed update did not re-evaluate ColumnView sort order.");
+
+            vm.MinScore = 80;
+            await DrainAsync(dispatcher);
+            Require(host.Binding.Count == 2,
+                "Reactive Filter argument change did not refilter ColumnView.");
+        }
+        finally
+        {
+            testWindow.Close();
+        }
+    }
+
+    private static async Task CheckEagerContainersAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var tracker = new ProbeTracker();
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        await using var owner = new LifetimeScope();
+        var context = new ViewContext(services, owner, dispatcher);
+
+        var items = new ObservableCollection<ProbeItem>
+        {
+            new(1, "One", "A", 10),
+            new(2, "Two", "B", 20),
+            new(3, "Three", "C", 30)
+        };
+
+        // 1. Gtk.Box + Move + Keyed Update without recreating views
+        var box = Gtk.Box.New(Gtk.Orientation.Vertical, 4);
+        var boxScope = new BindingScope(context);
+        var boxBinding = boxScope.BindItems(box)
+            .ItemsSource(items)
+            .Key(x => x.Id)
+            .Template<ProbeCardView>()
+            .Connect();
+        Require(tracker.CreatedCount == 3, $"Gtk.Box expected 3 created views, got {tracker.CreatedCount}.");
+        var createdBeforeMove = tracker.CreatedCount;
+
+        items.Move(2, 0);
+        await DrainAsync(dispatcher);
+        Require(tracker.CreatedCount == createdBeforeMove,
+            "Reordering Gtk.Box items recreated item views unnecessarily.");
+
+        items[0] = new ProbeItem(3, "Three Updated", "C", 35);
+        await DrainAsync(dispatcher);
+        Require(tracker.CreatedCount == createdBeforeMove,
+            "Keyed replacement in Gtk.Box recreated item view unnecessarily.");
+
+        // 2. Gtk.ListBox with Single Selection + Activation
+        var listBox = Gtk.ListBox.New();
+        var listVm = new ProbeCollectionVm { Items = [items[0], items[1]] };
+        var activatedIds = new List<int>();
+        var listBoxBinding = new BindingScope(context).For(listVm)
+            .BindItems(listBox)
+            .ItemsSource(m => m.Items)
+            .Key(x => x.Id)
+            .SelectedItem(m => m.Selected)
+            .OnActivate(item => activatedIds.Add(item.Id))
+            .Template<ProbeCardView>()
+            .Connect();
+        listVm.Selected = listVm.Items[1];
+        await DrainAsync(dispatcher);
+        Require(listBoxBinding.SelectedItem?.Id == 1 && listBox.GetSelectedRow()?.GetIndex() == 1,
+            "Gtk.ListBox selection did not sync with SelectedItem.");
+
+        // 3. Gtk.FlowBox, Adw.PreferencesGroup, Adw.WrapBox
+        var flowBox = Gtk.FlowBox.New();
+        new BindingScope(context).BindItems(flowBox)
+            .ItemsSource(items)
+            .Key(x => x.Id)
+            .Template<ProbeCardView>()
+            .Connect();
+        Require(flowBox.GetChildAtIndex(2) is not null, "Gtk.FlowBox did not mount all 3 items.");
+
+        var prefsGroup = Adw.PreferencesGroup.New();
+        var prefsBinding = new BindingScope(context).BindItems(prefsGroup)
+            .ItemsSource(items)
+            .Key(x => x.Id)
+            .Template(static () => Adw.ActionRow.New(), static (row, item) => item.Bind(row, r => r.Title).From(i => i.Name))
+            .Connect();
+        Require(prefsBinding.Count == 3, "Adw.PreferencesGroup did not bind all 3 items.");
+
+        var wrapBox = Adw.WrapBox.New();
+        var wrapBinding = new BindingScope(context).BindItems(wrapBox)
+            .ItemsSource(items)
+            .Key(x => x.Id)
+            .Template<ProbeCardView>()
+            .Connect();
+        Require(wrapBinding.Count == 3, "Adw.WrapBox did not bind all 3 items.");
+    }
+
+    private static async Task CheckContextActionsPagingReorderScrollAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var tracker = new ProbeTracker();
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        await using var owner = new LifetimeScope();
+
+        var actionLog = new List<int>();
+        var asyncActionStarted = NewSignal<CancellationToken>();
+        var listView = Gtk.ListView.New(null, null);
+        var scroller = Gtk.ScrolledWindow.New();
+        scroller.SetChild(listView);
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(window);
+        testWindow.SetDefaultSize(300, 160);
+        testWindow.SetChild(scroller);
+
+        var source = new ObservableCollection<ProbeItem>
+        {
+            new(1, "Alpha", "G", 10),
+            new(2, "Beta", "G", 20),
+            new(3, "Gamma", "G", 30)
+        };
+
+        var scope = new BindingScope(new ViewContext(services, owner, dispatcher));
+        var binding = scope.BindItems(listView)
+            .ItemsSource(source)
+            .Key(x => x.Id)
+            .Action("bump", item => actionLog.Add(item.Id))
+            .ActionAsync("bumpAsync", async (item, ct) =>
+            {
+                asyncActionStarted.TrySetResult(ct);
+                await Task.Delay(50, ct);
+            })
+            .AllowReorder()
+            .PreserveScroll()
+            .Template<ProbeCardView>()
+            .Connect();
+
+        testWindow.Present();
+        try
+        {
+            await WaitUntilAsync(dispatcher, () =>
+                tracker.Views.Any(w => w.TryGetTarget(out var v) && v.BoundItem?.Id == 2));
+            await DrainAsync(dispatcher);
+            var view1 = tracker.Views
+                .Select(w => w.TryGetTarget(out var v) ? v : null)
+                .First(v => v?.BoundItem?.Id == 2)!;
+            Require(view1.PosControl.GetLabel().StartsWith("2/3:", StringComparison.Ordinal),
+                $"Expected live ItemContext '2/3:...', got '{view1.PosControl.GetLabel()}' (pos={view1.LiveItemContext?.Position}, updates={tracker.PermanentContextUpdates}, bound={view1.LiveItemContext?.IsBound}).");
+
+            // Insert at index 0 -> view1's ItemContext position & count must update live to 3/4!
+            source.Insert(0, new ProbeItem(0, "Zero", "G", 5));
+            await DrainAsync(dispatcher);
+            Require(view1.PosControl.GetLabel().StartsWith("3/4:", StringComparison.Ordinal),
+                $"ItemContext did not update live after insertion: '{view1.PosControl.GetLabel()}'.");
+
+            // Trigger per-item action directly via the button inside the item view.
+            ComponentChecks.Click(view1.ActionControl);
+            await DrainAsync(dispatcher);
+            Require(actionLog.SequenceEqual([2]),
+                $"Per-item action invoked wrong item: [{string.Join(", ", actionLog)}].");
+
+            // Reorder programmatically via ItemsBinding.Move
+            binding.Move(0, 3);
+            await DrainAsync(dispatcher);
+            Require(binding[3].Id == 0,
+                "ItemsBinding.Move did not reorder the underlying ObservableCollection.");
+
+            // Scroll state capture/restore
+            var saved = binding.SaveScrollPosition();
+            binding.RestoreScrollPosition(saved);
+        }
+        finally
+        {
+            testWindow.Close();
+        }
+
+        // High-level IncrementalLoading on BindItems
+        await using var incOwner = new LifetimeScope();
+        var incList = Gtk.ListView.New(null, null);
+        var pageGate = NewSignal<PagedItemsPage<ProbeItem>>();
+        var pageStarted = NewSignal();
+        var calls = 0;
+
+        var incBinding = new BindingScope(new ViewContext(services, incOwner, dispatcher))
+            .BindItems(incList)
+            .IncrementalLoading<ProbeItem>((offset, size, ct) =>
+            {
+                calls++;
+                if (calls == 1)
+                    return Task.FromResult(new PagedItemsPage<ProbeItem>(
+                        Enumerable.Range(1, size).Select(i => new ProbeItem(i, $"P1-{i}", "G", i)).ToArray(),
+                        HasMore: true));
+                pageStarted.TrySetResult();
+                return pageGate.Task;
+            }, pageSize: 5, prefetchThreshold: 2)
+            .Key(x => x.Id)
+            .Template<ProbeCardView>()
+            .Connect();
+
+        try
+        {
+            await WaitUntilAsync(dispatcher, () => incBinding.Count == 5);
+            Require(incBinding.Incremental is { Offset: 5, HasMore: true, CanLoadMore: true },
+                "Initial incremental page did not populate 5 items.");
+
+            var pending = incBinding.Incremental!.LoadMoreAsync();
+            await pageStarted.Task.WaitAsync(Timeout);
+            Require(await incBinding.Incremental.LoadMoreAsync() == OperationDisposition.Rejected,
+                "IncrementalLoading allowed concurrent LoadMoreAsync calls.");
+
+            incBinding.Incremental.Reset();
+            pageGate.SetResult(new PagedItemsPage<ProbeItem>([new ProbeItem(99, "Stale", "G", 99)], false));
+            Require(await pending == OperationDisposition.Cancelled && incBinding.Count == 0,
+                "IncrementalLoading Reset applied a stale page.");
+        }
+        finally
+        {
+            pageGate.TrySetCanceled();
+        }
+    }
+
+    private static async Task CheckDeclarativeTemplateFactoryAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var services = BuildServices(s => s.AddSingleton<RecordDetailLoader>());
+        await using var owner = new LifetimeScope();
+
+        var catalog = new GalleryCollectionModel();
+        var host = new DeclarativeListHost(catalog);
+        host.AttachContext(new ViewContext(services, owner, dispatcher));
+        var root = host.CreateWidget();
+
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(window);
+        testWindow.SetDefaultSize(360, 200);
+        testWindow.SetChild(root);
+        testWindow.Present();
+
+        try
+        {
+            await WaitUntilAsync(dispatcher, () => host.Binding is { Count: 2400 } &&
+                host.ListControl.GetFactory() is IItemTemplateFactory<GalleryRecord>);
+            await WaitFramesAsync(dispatcher, 3);
+        }
+        finally
+        {
+            testWindow.Close();
+        }
+    }
+
+    private static async Task CheckMediaBrowserViewAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var services = BuildServices(s => s.AddSingleton<MediaPreviewService>());
+        await using var owner = new LifetimeScope();
+
+        var vm = new MediaBrowserViewModel();
+        var view = new MediaBrowserView(vm);
+        view.AttachContext(new ViewContext(services, owner, dispatcher));
+        var root = view.CreateWidget();
+
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(window);
+        testWindow.SetDefaultSize(680, 420);
+        testWindow.SetChild(root);
+        testWindow.Present();
+
+        try
+        {
+            // Initial page of 60 items loads via IncrementalLoading
+            await WaitUntilAsync(dispatcher, () => view.MediaBinding is { Count: 60 });
+
+            // Populate full 3,000-item catalog
+            vm.PopulateFullCatalog();
+            await DrainAsync(dispatcher);
+            Require(view.MediaBinding!.Count == 3000,
+                $"Expected 3,000 items in MediaBrowserView, got {view.MediaBinding.Count}.");
+
+            // Filter by category and query
+            vm.SelectedCategory = "Video";
+            await DrainAsync(dispatcher);
+            Require(view.MediaBinding.Count == 750,
+                $"Expected 750 Video items in MediaBrowserView, got {view.MediaBinding.Count}.");
+
+            vm.SearchQuery = "0004";
+            await DrainAsync(dispatcher);
+            Require(view.MediaBinding.Count == 1,
+                $"Expected 1 Video matching '0004', got {view.MediaBinding.Count}.");
+
+            // Select the filtered item and verify non-virtualized tag chips update
+            view.MediaBinding.MultiSelection!.SelectAll();
+            await DrainAsync(dispatcher);
+            Require(vm.SelectedItems.Count == 1 &&
+                view.SelectionSummaryControl.GetLabel().Contains("Asset 0004", StringComparison.Ordinal),
+                "MediaBrowserView multi-selection summary did not update.");
+            Require(view.TagsWrapControl.GetFirstChild() is not null,
+                "MediaBrowserView Adw.WrapBox tag chips did not render.");
+        }
+        finally
+        {
+            testWindow.Close();
+        }
+    }
+
+    private static IServiceProvider BuildServices(Action<ServiceCollection> configure)
+    {
+        var services = new ServiceCollection();
+        configure(services);
+        return services.BuildServiceProvider();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ForceFullGc()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+    }
+
+    private static async Task WaitFramesAsync(IUiDispatcher dispatcher, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            await Task.Delay(15);
+            await DrainAsync(dispatcher);
+        }
+    }
+
+    private static async Task WaitUntilAsync(IUiDispatcher dispatcher, Func<bool> predicate)
+    {
+        var deadline = DateTime.UtcNow + Timeout;
+        while (!predicate())
+        {
+            if (DateTime.UtcNow >= deadline)
+                throw new TimeoutException("Timed out waiting for collection condition.");
+            await Task.Delay(15);
+            await DrainAsync(dispatcher);
+        }
+    }
+
+    private static Task DrainAsync(IUiDispatcher dispatcher) =>
+        dispatcher.InvokeAsync(static () => { });
 
     private static GObject.Object NativeItem(CollectionModel<Entry, int> model, int index) =>
         model.Store.GetObject((uint)index) ?? throw new InvalidOperationException("A native item was missing.");
@@ -194,4 +951,29 @@ internal static class CollectionChecks
     }
 
     private sealed record Entry(int Id, string Name);
+
+    internal sealed class ProbeCollectionVm : INotifyPropertyChanged
+    {
+        private IReadOnlyList<ProbeItem> items = [];
+        private ProbeItem? selected;
+
+        public ObservableCollection<ProbeItem> MultiSelected { get; } = [];
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public IReadOnlyList<ProbeItem> Items
+        {
+            get => items;
+            set { items = value; OnPropertyChanged(); }
+        }
+
+        public ProbeItem? Selected
+        {
+            get => selected;
+            set { selected = value; OnPropertyChanged(); }
+        }
+
+        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
 }

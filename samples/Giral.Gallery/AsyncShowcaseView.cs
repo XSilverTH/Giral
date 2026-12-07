@@ -26,9 +26,7 @@ internal sealed class TelemetryModel : INotifyPropertyChanged
 internal sealed partial class AsyncShowcaseView : View<Gtk.Box>
 {
     private readonly TelemetryModel telemetry = new();
-    private CollectionModel<VideoCardItem, int>? videoModel;
-    private ItemSelection<VideoCardItem>? videoSelection;
-    private PagedItems<VideoCardItem, int>? pager;
+    private ItemsBinding<VideoCardItem>? videoBinding;
     private ScopedDelay? osdHideDelay;
     private int osdVolume = 40;
     private int telemetryUpdates;
@@ -55,42 +53,20 @@ internal sealed partial class AsyncShowcaseView : View<Gtk.Box>
             .ErrorStyle(SearchEntry)
             .Fallback("Search unavailable");
 
-        // 2. Recycled video cards loading native Gdk.MemoryTexture thumbnails with Owned ownership
-        videoModel = new CollectionModel<VideoCardItem, int>(Lifetime, static item => item.Id);
-        videoSelection = new ItemSelection<VideoCardItem>(videoModel.Store, Lifetime);
-        var template = new ItemTemplate<VideoCardItem, Gtk.Box>(
-            static () =>
-            {
-                var row = Gtk.Box.New(Gtk.Orientation.Horizontal, 8);
-                var picture = Gtk.Picture.New();
-                picture.SetSizeRequest(32, 24);
-                var title = Gtk.Label.New(string.Empty);
-                title.SetXalign(0);
-                row.Append(picture);
-                row.Append(title);
-                return row;
-            },
-            static (row, item) =>
-            {
-                var picture = (Gtk.Picture)row.GetFirstChild()!;
-                var title = (Gtk.Label)picture.GetNextSibling()!;
+        // 2 & 3. Recycled Blueprint-backed video cards with incremental paging
+        videoBinding = BindItems(VideoList)
+            .IncrementalLoading(FetchPageAsync, pageSize: 4, prefetchThreshold: 0)
+            .Key(static item => item.Id)
+            .Template<VideoCardView>()
+            .Connect();
 
-                item.Bind(title, l => l.Label_).From(v => v.Title);
-                item.Bind(picture, p => p.Paintable)
-                    .FromAsync(ct => LoadThumbnailAsync(item.Item, ct))
-                    .PendingValue(null)
-                    .Owned();
-            });
-        VideoList.SetModel(videoSelection.Native);
-        VideoList.SetFactory(ItemFactories.Create(Context, template));
-
-        // 3. Paginated list preventing simultaneous next-page requests (OperationPolicy.Exclusive)
-        pager = new PagedItems<VideoCardItem, int>(Context, videoModel, FetchPageAsync, pageSize: 4);
-        Bind(LoadMoreButton, b => b.Sensitive).From(pager, p => p.CanLoadMore);
-        Bind(PageSpinner, s => s.Spinning).From(pager, p => p.IsLoading);
-        Bind(PageStatusLabel, l => l.Label_)
-            .From(pager, p => $"{p.Offset} items{(p.HasMore ? " (more available)" : " (end)")}");
-        pager.TriggerLoadMore();
+        if (videoBinding.Incremental is { } pager)
+        {
+            Bind(LoadMoreButton, b => b.Sensitive).From(pager, p => p.CanLoadMore);
+            Bind(PageSpinner, s => s.Spinning).From(pager, p => p.IsLoading);
+            Bind(PageStatusLabel, l => l.Label_)
+                .From(pager, p => $"{p.Offset} items{(p.HasMore ? " (more available)" : " (end)")}");
+        }
 
         // 4. High-frequency playback/telemetry updates throttled for presentation
         Bind(TelemetryBar, p => p.Fraction)
@@ -104,12 +80,12 @@ internal sealed partial class AsyncShowcaseView : View<Gtk.Box>
         osdHideDelay = Async.CreateDelay(TimeSpan.FromMilliseconds(900), () => OsdRevealer.SetRevealChild(false));
     }
 
-    private void OnLoadMore() => pager?.TriggerLoadMore();
+    private void OnLoadMore() => videoBinding?.Incremental?.TriggerLoadMore();
 
     private void OnResetPages()
     {
-        pager?.Reset();
-        pager?.TriggerLoadMore();
+        videoBinding?.Incremental?.Reset();
+        videoBinding?.Incremental?.TriggerLoadMore();
     }
 
     private void OnTelemetryBurst()
@@ -142,12 +118,6 @@ internal sealed partial class AsyncShowcaseView : View<Gtk.Box>
         return string.IsNullOrWhiteSpace(query)
             ? "Type to search catalog"
             : $"Suggestions for '{query.Trim()}': 3 matches";
-    }
-
-    private static async Task<Gdk.Texture?> LoadThumbnailAsync(VideoCardItem item, CancellationToken cancellationToken)
-    {
-        await Task.Delay(TimeSpan.FromMilliseconds(35), cancellationToken);
-        return CreateSolidTexture(item.Red, item.Green, item.Blue);
     }
 
     private static async Task<PagedItemsPage<VideoCardItem>> FetchPageAsync(

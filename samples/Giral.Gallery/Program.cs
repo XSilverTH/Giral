@@ -9,6 +9,8 @@ var builder = AdwaitaApplication.CreateBuilder("org.giral.Gallery", args);
 builder.Services.AddScoped<GalleryScope>();
 builder.Services.AddScoped<GalleryForm>();
 builder.Services.AddScoped<CompositionProbe>();
+builder.Services.AddSingleton<RecordDetailLoader>();
+builder.Services.AddSingleton<MediaPreviewService>();
 builder.Services.AddSingleton(static _ => new NativeLocalization("giral-gallery"));
 builder.UseMainWindow<MainWindow>()
     .UseMetadata(new ApplicationMetadata("Giral Gallery"))
@@ -62,7 +64,7 @@ static int RouteCommand(RunningApplication app, string[] arguments)
 internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) : Window<Adw.ApplicationWindow, GalleryForm>(form)
 {
     private int incrementCount;
-    private GalleryCollection? collection;
+    private GalleryCollectionModel? collection;
     private GalleryNavigation.Session? navigation;
     private GalleryDesktop? desktop;
 
@@ -70,7 +72,24 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
     {
         _ = scope;
         GalleryStatus.SetLabel("Giral Gallery · Blueprint view ready");
-        collection = GalleryCollection.Attach(GalleryList, CollectionFilterButton, Lifetime, Context.Dispatcher);
+        collection = new GalleryCollectionModel();
+        ViewBindings.BindItems(GalleryList)
+            .ItemsSource(collection, c => c.Records)
+            .Key(static r => r.Id)
+            .Filter(collection, c => c.EngineeringOnly, static (record, engOnly) => !engOnly || record.Category == "Engineering")
+            .SelectedItem(collection, c => c.SelectedRecord)
+            .Action("toggle-pin", collection.TogglePin)
+            .PreserveScroll()
+            .Template<RecordCard>();
+        collection.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(GalleryCollectionModel.EngineeringOnly))
+            {
+                var filtered = collection.EngineeringOnly;
+                CollectionFilterButton.SetLabel(filtered ? "Show all records" : "Filter engineering");
+                GalleryList.SetTooltipText(filtered ? "Showing Engineering records" : "Showing all records");
+            }
+        };
         var child = new ChildViewHost(ComposedPanelSlot, Context.With(new CompositionMarker("Context-owned child")));
         Lifetime.Run(async token => { await child.ShowAsync<ChildPanel>(token); });
         navigation = GalleryNavigation.Attach(NavigationStack, Context);

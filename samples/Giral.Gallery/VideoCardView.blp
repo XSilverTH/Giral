@@ -1,0 +1,19 @@
+using Gtk 4.0;
+
+Gtk.Box video_card_root {
+  orientation: horizontal;
+  spacing: 8;
+  margin-top: 2;
+  margin-bottom: 2;
+
+  Gtk.Picture thumbnail_picture {
+    width-request: 32;
+    height-request: 24;
+  }
+
+  Gtk.Label video_title_label {
+    label: "";
+    xalign: 0;
+    hexpand: true;
+  }
+}

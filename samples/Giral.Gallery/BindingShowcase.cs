@@ -363,6 +363,7 @@ internal sealed partial class ShowcaseWindow : Window<Adw.Window>
     private PlayerView? playerView;
     private InspectorCardView? inspectorView;
     private AsyncShowcaseView? asyncShowcaseView;
+    private MediaBrowserView? mediaBrowserView;
     private int trackStep;
 
     protected override void OnInitialized()
@@ -386,6 +387,11 @@ internal sealed partial class ShowcaseWindow : Window<Adw.Window>
         asyncShowcaseView.AttachContext(Context.CreateChild());
         AsyncSlot.Append(asyncShowcaseView.CreateWidget());
         asyncShowcaseView.Activate();
+
+        mediaBrowserView = new MediaBrowserView(new MediaBrowserViewModel());
+        mediaBrowserView.AttachContext(Context.CreateChild());
+        MediaBrowserSlot.Append(mediaBrowserView.CreateWidget());
+        mediaBrowserView.Activate();
 
         showcaseModel.SelectedItem = items[0];
         Bind(ItemPicker.AsSelection(items, item => item.Name))

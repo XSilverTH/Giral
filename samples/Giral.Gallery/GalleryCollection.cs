@@ -1,24 +1,16 @@
-using Giral;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 
-internal sealed class GalleryCollection : IDisposable
+internal sealed class GalleryCollectionModel : INotifyPropertyChanged
 {
-    private readonly CollectionModel<GalleryRecord, int> model;
-    private readonly ItemSelection<GalleryRecord> selection;
-    private readonly Gtk.ListView list;
-    private readonly Gtk.Button filterButton;
-    private readonly GalleryRecord[] records;
-    private IReadOnlyList<GalleryRecord> currentRecords;
-    private bool filtered;
+    private readonly GalleryRecord[] initialRecords;
+    private IReadOnlyList<GalleryRecord> records;
+    private GalleryRecord? selectedRecord;
+    private bool engineeringOnly;
 
-    private GalleryCollection(
-        Gtk.ListView list,
-        Gtk.Button filterButton,
-        LifetimeScope lifetime,
-        IUiDispatcher dispatcher)
+    public GalleryCollectionModel()
     {
-        this.list = list;
-        this.filterButton = filterButton;
-        records = Enumerable.Range(1, 2400)
+        initialRecords = Enumerable.Range(1, 2400)
             .Select(static id => new GalleryRecord(
                 id,
                 $"Record {id:D4}",
@@ -31,75 +23,73 @@ internal sealed class GalleryCollection : IDisposable
                 },
                 (id * 37) % 101))
             .ToArray();
-        currentRecords = records;
-
-        model = new CollectionModel<GalleryRecord, int>(lifetime, static record => record.Id);
-        model.SetItems(records);
-        selection = new ItemSelection<GalleryRecord>(model.Store, lifetime);
-
-        var template = new ItemTemplate<GalleryRecord, Gtk.Label>(
-            static () => Gtk.Label.New(string.Empty),
-            BindRecord);
-        list.SetModel(selection.Native);
-        list.SetFactory(ItemFactories.Create(lifetime, dispatcher, template));
-        lifetime.OnRelease(Dispose);
+        records = initialRecords;
     }
 
-    internal static GalleryCollection Attach(
-        Gtk.ListView list,
-        Gtk.Button filterButton,
-        LifetimeScope lifetime,
-        IUiDispatcher dispatcher) => new(list, filterButton, lifetime, dispatcher);
+    public event PropertyChangedEventHandler? PropertyChanged;
 
-    internal void Reset()
+    public IReadOnlyList<GalleryRecord> Records
     {
-        filtered = false;
-        filterButton.SetLabel("Filter engineering");
-        currentRecords = records;
-        model.SetItems(currentRecords);
+        get => records;
+        private set
+        {
+            if (ReferenceEquals(records, value)) return;
+            records = value;
+            OnPropertyChanged();
+        }
     }
 
-    internal void ReplaceRecords()
+    public bool EngineeringOnly
     {
-        filtered = false;
-        filterButton.SetLabel("Filter engineering");
-        currentRecords = records
+        get => engineeringOnly;
+        set
+        {
+            if (engineeringOnly == value) return;
+            engineeringOnly = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public GalleryRecord? SelectedRecord
+    {
+        get => selectedRecord;
+        set
+        {
+            if (ReferenceEquals(selectedRecord, value)) return;
+            selectedRecord = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public void Reset()
+    {
+        EngineeringOnly = false;
+        Records = initialRecords;
+    }
+
+    public void ReplaceRecords()
+    {
+        EngineeringOnly = false;
+        Records = Records
             .Select(static record => record with
             {
-                Name = $"Updated {record.Name}",
+                Name = record.Name.StartsWith("Updated ", StringComparison.Ordinal)
+                    ? record.Name
+                    : $"Updated {record.Name}",
                 Score = (record.Score + 19) % 101
             })
             .ToArray();
-        model.SetItems(currentRecords);
     }
 
-    internal void ToggleFilter()
+    public void ToggleFilter() => EngineeringOnly = !EngineeringOnly;
+
+    public void TogglePin(GalleryRecord record)
     {
-        filtered = !filtered;
-        filterButton.SetLabel(filtered ? "Show all records" : "Filter engineering");
-        list.SetTooltipText(filtered ? "Showing Engineering records" : "Showing all records");
-        model.SetItems(filtered
-            ? currentRecords.Where(static record => record.Category == "Engineering")
-            : currentRecords);
+        Records = Records
+            .Select(item => item.Id == record.Id ? item with { Pinned = !item.Pinned } : item)
+            .ToArray();
     }
 
-    public void Dispose()
-    {
-        selection.Dispose();
-        model.Dispose();
-    }
-
-    private static void BindRecord(Gtk.Label label, ItemContext<GalleryRecord> context)
-    {
-        var record = context.Item;
-        context.Bind(label, l => l.Label_)
-            .FromAsync(async ct =>
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(350), ct);
-                return $"{record.Name}  ·  {record.Category}  ·  score {record.Score}  ·  details ready";
-            })
-            .PendingValue($"{record.Name}  ·  {record.Category}  ·  score {record.Score}  ·  loading details…");
-    }
-
-    private sealed record GalleryRecord(int Id, string Name, string Category, int Score);
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }

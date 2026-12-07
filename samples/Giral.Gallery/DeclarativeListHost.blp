@@ -1,0 +1,13 @@
+using Gtk 4.0;
+using GalleryModels 1.0;
+
+Gtk.Box declarative_list_root {
+  orientation: vertical;
+
+  Gtk.ScrolledWindow {
+    vexpand: true;
+    child: Gtk.ListView declarative_list {
+      factory: GalleryModels.RecordCardFactory {};
+    };
+  }
+}

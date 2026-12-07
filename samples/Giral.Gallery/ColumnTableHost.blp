@@ -1,0 +1,21 @@
+using Gtk 4.0;
+
+Gtk.Box column_table_root {
+  orientation: vertical;
+
+  Gtk.ScrolledWindow {
+    vexpand: true;
+    child: Gtk.ColumnView table_view {
+      Gtk.ColumnViewColumn name_column {
+        title: "Name";
+        expand: true;
+      }
+      Gtk.ColumnViewColumn group_column {
+        title: "Group";
+      }
+      Gtk.ColumnViewColumn score_column {
+        title: "Score";
+      }
+    };
+  }
+}
