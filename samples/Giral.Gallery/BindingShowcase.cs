@@ -14,6 +14,7 @@ internal sealed class AccountSettings : INotifyPropertyChanged
 {
     private string displayName = "Ada Lovelace";
     private string apiKey = "dev-key-001";
+    private string workspacePath = "/var/tmp";
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -27,6 +28,12 @@ internal sealed class AccountSettings : INotifyPropertyChanged
     {
         get => apiKey;
         set => SetField(ref apiKey, value);
+    }
+
+    public string WorkspacePath
+    {
+        get => workspacePath;
+        set => SetField(ref workspacePath, value);
     }
 
     private void SetField<T>(ref T field, T value, [CallerMemberName] string? name = null)
@@ -125,7 +132,10 @@ internal sealed partial class PreferencesView(PreferencesModel model) : View<Gtk
     internal Adw.SpinRow OpacityControl => OpacityRow;
     internal Adw.ComboRow ThemeControl => ThemeRow;
     internal Adw.EntryRow ApiKeyControl => ApiKeyRow;
+    internal Adw.EntryRow WorkspacePathControl => WorkspacePathRow;
+    internal Gtk.Spinner PathCheckSpinnerControl => PathCheckSpinner;
     internal Gtk.Label ValidationControl => ValidationLabel;
+    internal Gtk.Label PathValidationControl => PathValidationLabel;
     internal Gtk.Label SummaryControl => SummaryLabel;
 
     protected override void OnViewModelBound()
@@ -136,6 +146,15 @@ internal sealed partial class PreferencesView(PreferencesModel model) : View<Gtk
             .Validate(name => !string.IsNullOrWhiteSpace(name), "Display name is required")
             .ValidationStyle(DisplayNameRow)
             .ValidationTo(ValidationLabel, l => l.Label_, error => error ?? "Preferences valid");
+
+        Bind(WorkspacePathRow, r => r.Text_)
+            .From(vm => vm.Account.WorkspacePath)
+            .TwoWay()
+            .Validate(path => !string.IsNullOrWhiteSpace(path), "Path is required")
+            .ValidateAsync(ValidateWorkspacePathAsync, TimeSpan.FromMilliseconds(120))
+            .ValidatingTo(PathCheckSpinner, s => s.Spinning)
+            .ValidationStyle(WorkspacePathRow)
+            .ValidationTo(PathValidationLabel, l => l.Label_, error => error ?? "Path verified");
 
         Bind(NotificationsRow, r => r.Active)
             .From(vm => vm.NotificationsEnabled)
@@ -163,6 +182,12 @@ internal sealed partial class PreferencesView(PreferencesModel model) : View<Gtk
     internal void ApplyApiKey() => apiKeyBinding?.UpdateSource();
 
     private void OnApplyApiKey() => ApplyApiKey();
+
+    private static async ValueTask<string?> ValidateWorkspacePathAsync(string path, CancellationToken cancellationToken)
+    {
+        await Task.Delay(TimeSpan.FromMilliseconds(40), cancellationToken);
+        return path.StartsWith('/') ? null : "Path must be absolute (start with '/')";
+    }
 
     private static string FormatTheme(GalleryTheme theme) => theme switch
     {
@@ -337,6 +362,7 @@ internal sealed partial class ShowcaseWindow : Window<Adw.Window>
     private PreferencesView? preferencesView;
     private PlayerView? playerView;
     private InspectorCardView? inspectorView;
+    private AsyncShowcaseView? asyncShowcaseView;
     private int trackStep;
 
     protected override void OnInitialized()
@@ -355,6 +381,11 @@ internal sealed partial class ShowcaseWindow : Window<Adw.Window>
         inspectorView.AttachContext(Context.CreateChild());
         InspectorSlot.Append(inspectorView.CreateWidget());
         inspectorView.Activate();
+
+        asyncShowcaseView = new AsyncShowcaseView();
+        asyncShowcaseView.AttachContext(Context.CreateChild());
+        AsyncSlot.Append(asyncShowcaseView.CreateWidget());
+        asyncShowcaseView.Activate();
 
         showcaseModel.SelectedItem = items[0];
         Bind(ItemPicker.AsSelection(items, item => item.Name))

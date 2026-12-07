@@ -6,7 +6,6 @@ internal sealed class GalleryCollection : IDisposable
     private readonly ItemSelection<GalleryRecord> selection;
     private readonly Gtk.ListView list;
     private readonly Gtk.Button filterButton;
-    private readonly IUiDispatcher dispatcher;
     private readonly GalleryRecord[] records;
     private IReadOnlyList<GalleryRecord> currentRecords;
     private bool filtered;
@@ -19,7 +18,6 @@ internal sealed class GalleryCollection : IDisposable
     {
         this.list = list;
         this.filterButton = filterButton;
-        this.dispatcher = dispatcher;
         records = Enumerable.Range(1, 2400)
             .Select(static id => new GalleryRecord(
                 id,
@@ -43,7 +41,7 @@ internal sealed class GalleryCollection : IDisposable
             static () => Gtk.Label.New(string.Empty),
             BindRecord);
         list.SetModel(selection.Native);
-        list.SetFactory(ItemFactories.Create(lifetime, template));
+        list.SetFactory(ItemFactories.Create(lifetime, dispatcher, template));
         lifetime.OnRelease(Dispose);
     }
 
@@ -91,20 +89,16 @@ internal sealed class GalleryCollection : IDisposable
         model.Dispose();
     }
 
-    private void BindRecord(Gtk.Label label, ItemContext<GalleryRecord> context)
+    private static void BindRecord(Gtk.Label label, ItemContext<GalleryRecord> context)
     {
         var record = context.Item;
-        label.SetLabel($"{record.Name}  ·  {record.Category}  ·  score {record.Score}  ·  loading details…");
-        var lifetime = context.Lifetime;
-        lifetime.Run(async cancellationToken =>
-        {
-            await Task.Delay(TimeSpan.FromMilliseconds(350), cancellationToken);
-            await dispatcher.InvokeAsync(() =>
+        context.Bind(label, l => l.Label_)
+            .FromAsync(async ct =>
             {
-                if (!cancellationToken.IsCancellationRequested)
-                    label.SetLabel($"{record.Name}  ·  {record.Category}  ·  score {record.Score}  ·  details ready");
-            }, cancellationToken);
-        });
+                await Task.Delay(TimeSpan.FromMilliseconds(350), ct);
+                return $"{record.Name}  ·  {record.Category}  ·  score {record.Score}  ·  details ready";
+            })
+            .PendingValue($"{record.Name}  ·  {record.Category}  ·  score {record.Score}  ·  loading details…");
     }
 
     private sealed record GalleryRecord(int Id, string Name, string Category, int Score);

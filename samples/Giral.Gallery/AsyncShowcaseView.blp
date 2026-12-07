@@ -1,0 +1,108 @@
+using Gtk 4.0;
+
+Gtk.Box async_showcase_root {
+  orientation: vertical;
+  spacing: 12;
+
+  Gtk.Label {
+    label: "Async Presentation Showcase";
+    xalign: 0;
+    styles ["heading"]
+  }
+
+  // 1. Debounced search suggestions with loading & error presentation
+  Gtk.Box {
+    orientation: vertical;
+    spacing: 6;
+
+    Gtk.Box {
+      orientation: horizontal;
+      spacing: 8;
+
+      Gtk.SearchEntry search_entry {
+        placeholder-text: "Search videos (try 'error' for error state)…";
+        hexpand: true;
+      }
+
+      Gtk.Spinner search_spinner {}
+    }
+
+    Gtk.Label suggestions_label {
+      label: "";
+      xalign: 0;
+    }
+
+    Gtk.Label search_error_label {
+      label: "";
+      xalign: 0;
+      styles ["error"]
+    }
+  }
+
+  // 2. Recycled video cards loading Gdk.Texture thumbnails (Owned)
+  Gtk.ScrolledWindow {
+    height-request: 130;
+    propagate-natural-height: false;
+    child: Gtk.ListView video_list {};
+  }
+
+  // 3. Paginated catalog (Exclusive next-page requests)
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 8;
+
+    Gtk.Button load_more_button {
+      label: "Load Next Page";
+      clicked => $OnLoadMore();
+    }
+
+    Gtk.Button reset_pages_button {
+      label: "Reset Pages";
+      clicked => $OnResetPages();
+    }
+
+    Gtk.Spinner page_spinner {}
+
+    Gtk.Label page_status_label {
+      label: "0 items loaded";
+      hexpand: true;
+      xalign: 0;
+    }
+  }
+
+  // 4. Throttled high-frequency telemetry
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 8;
+
+    Gtk.Button burst_telemetry_button {
+      label: "Simulate Telemetry Burst";
+      clicked => $OnTelemetryBurst();
+    }
+
+    Gtk.ProgressBar telemetry_bar {
+      hexpand: true;
+      valign: center;
+      show-text: true;
+    }
+  }
+
+  // 5. OSD resettable auto-hide delay
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 8;
+
+    Gtk.Button osd_trigger_button {
+      label: "Bump Volume OSD";
+      clicked => $OnBumpOsd();
+    }
+
+    Gtk.Revealer osd_revealer {
+      transition-type: crossfade;
+      child: Gtk.Label osd_label {
+        label: "Volume: 0%";
+        styles ["accent"]
+      };
+    }
+  }
+}

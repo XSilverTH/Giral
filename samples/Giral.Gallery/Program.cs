@@ -111,7 +111,8 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(350), cancellationToken);
                 return $"Preview: {query}";
-            });
+            })
+            .LoadingStyle(AsyncPreview);
     }
 
     private void OnOpenShowcase()

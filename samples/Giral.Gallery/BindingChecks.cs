@@ -1063,6 +1063,21 @@ internal static class BindingChecks
         await DrainAsync(dispatcher);
         Require(prefModel.Account.ApiKey == "pending-key", "Explicit-trigger ApplyApiKey did not update model.");
 
+        prefView.WorkspacePathControl.SetText("relative/path");
+        await Task.Delay(200);
+        await DrainAsync(dispatcher);
+        Require(prefModel.Account.WorkspacePath == "/var/tmp" &&
+                prefView.WorkspacePathControl.HasCssClass("error") &&
+                prefView.PathValidationControl.GetLabel().Contains("absolute", StringComparison.Ordinal),
+            $"PreferencesView async path validation did not reject relative path: '{prefView.PathValidationControl.GetLabel()}'.");
+        prefView.WorkspacePathControl.SetText("/opt/giral");
+        await Task.Delay(220);
+        await DrainAsync(dispatcher);
+        Require(prefModel.Account.WorkspacePath == "/opt/giral" &&
+                !prefView.WorkspacePathControl.HasCssClass("error") &&
+                prefView.PathValidationControl.GetLabel() == "Path verified",
+            $"PreferencesView async path validation did not recover on valid path: '{prefView.PathValidationControl.GetLabel()}'.");
+
         // PlayerView (immutable presentation state record + ReplaceViewModelAsync)
         var initialState = new PlayerPresentationState(
             new TrackSnapshot("First Light", "Giral Ensemble", TimeSpan.FromSeconds(185)),

@@ -34,6 +34,14 @@ Gtk.Box preferences_root {
     Adw.EntryRow api_key_row {
       title: "API key (explicit apply)";
     }
+
+    Adw.EntryRow workspace_path_row {
+      title: "Workspace path (async validated)";
+      [suffix]
+      Gtk.Spinner path_check_spinner {
+        valign: center;
+      }
+    }
   }
 
   Gtk.Box {
@@ -49,6 +57,11 @@ Gtk.Box preferences_root {
       label: "";
       hexpand: true;
       xalign: 0;
+    }
+
+    Gtk.Label path_validation_label {
+      label: "";
+      xalign: 1;
     }
   }
 

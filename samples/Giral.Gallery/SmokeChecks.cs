@@ -171,6 +171,7 @@ internal static class SmokeChecks
 
             await LifetimeChecks.RunAsync(dispatcher);
             await OperationChecks.RunAsync(dispatcher);
+            await AsyncPresentationChecks.RunAsync(window, dispatcher);
             await ActionChecks.RunAsync(window, dispatcher);
             await CollectionChecks.RunAsync(window, dispatcher);
             ComponentChecks.Run(label, dispatcher);

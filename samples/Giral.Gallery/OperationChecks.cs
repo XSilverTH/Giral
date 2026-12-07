@@ -6,6 +6,7 @@ internal static class OperationChecks
     {
         dispatcher.VerifyAccess();
         await CheckLatestWinsAsync(dispatcher);
+        await CheckExclusiveReuseAsync(dispatcher);
         await CheckSequentialFifoAsync(dispatcher);
         await CheckConcurrentCompletionAsync(dispatcher);
         await CheckSchedulerAsync(dispatcher);
