@@ -115,11 +115,18 @@ public sealed class ComponentGeneration : IIncrementalGenerator
                 if (inherited.Name != "Create" && inherited.DeclaredAccessibility != Microsoft.CodeAnalysis.Accessibility.Private)
                     memberNames.Add(inherited.Name.TrimStart('@'));
         foreach (var property in properties)
+        {
             if (!memberNames.Add(property.Name))
             {
                 context.ReportDiagnostic(Diagnostic.Create(InvalidMember, location, $"Component property '{property.Name}' conflicts with another member."));
                 return;
             }
+            if (!memberNames.Add(property.Name + "PropertyDefinition"))
+            {
+                context.ReportDiagnostic(Diagnostic.Create(InvalidMember, location, $"Component property '{property.Name}PropertyDefinition' conflicts with another member."));
+                return;
+            }
+        }
         foreach (var signal in signals)
             if (!memberNames.Add(signal.EventName) || !memberNames.Add(signal.EmitName) || !memberNames.Add(signal.FieldName))
             {
@@ -408,9 +415,12 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         ComputedClosures.AppendTrampolines(builder, closures);
         foreach (var property in properties)
         {
-            builder.Append("    public partial ").Append(property.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat
+            var propTypeName = property.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat
                 .WithMiscellaneousOptions(SymbolDisplayFormat.FullyQualifiedFormat.MiscellaneousOptions |
-                    SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier))).Append(' ').Append(Escape(property.Name)).AppendLine();
+                    SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier));
+            builder.Append("    public static readonly global::GObject.Property<").Append(propTypeName).Append(", ").Append(typeName).Append("> ")
+                .Append(property.Name).Append("PropertyDefinition = new(").Append(Literal(property.NativeName)).Append(", nameof(").Append(Escape(property.Name)).AppendLine("));");
+            builder.Append("    public partial ").Append(propTypeName).Append(' ').Append(Escape(property.Name)).AppendLine();
             builder.AppendLine("    {");
             builder.AppendLine("        get");
             builder.AppendLine("        {");

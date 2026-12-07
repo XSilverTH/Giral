@@ -1,0 +1,2200 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
+using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
+
+namespace Giral.Generator;
+
+[Generator(LanguageNames.CSharp)]
+public sealed class BindingGenerator : IIncrementalGenerator
+{
+    private static readonly DiagnosticDescriptor InvalidTargetSelector = new(
+        "GIRAL030",
+        "Invalid binding target selector",
+        "{0}",
+        "Giral",
+        DiagnosticSeverity.Error,
+        true);
+
+    private static readonly DiagnosticDescriptor UnsupportedTargetProperty = new(
+        "GIRAL031",
+        "Unsupported binding target property",
+        "{0}",
+        "Giral",
+        DiagnosticSeverity.Error,
+        true);
+
+    private static readonly DiagnosticDescriptor InvalidSourceSelector = new(
+        "GIRAL032",
+        "Invalid binding source selector",
+        "{0}",
+        "Giral",
+        DiagnosticSeverity.Error,
+        true);
+
+    private static readonly DiagnosticDescriptor InvalidBindingDirection = new(
+        "GIRAL033",
+        "Invalid binding mode or direction",
+        "{0}",
+        "Giral",
+        DiagnosticSeverity.Error,
+        true);
+
+    private static readonly DiagnosticDescriptor InaccessibleBindingType = new(
+        "GIRAL034",
+        "Inaccessible type in compile-time binding",
+        "{0}",
+        "Giral",
+        DiagnosticSeverity.Error,
+        true);
+
+    private static readonly SymbolDisplayFormat FullTypeFormat = SymbolDisplayFormat.FullyQualifiedFormat
+        .WithMiscellaneousOptions(
+            SymbolDisplayFormat.FullyQualifiedFormat.MiscellaneousOptions |
+            SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
+
+    public void Initialize(IncrementalGeneratorInitializationContext context)
+    {
+        var candidates = context.SyntaxProvider.CreateSyntaxProvider(
+            static (node, _) => IsCandidateInvocation(node),
+            static (ctx, _) => (InvocationExpressionSyntax)ctx.Node);
+
+        var input = context.CompilationProvider.Combine(context.AdditionalTextsProvider.Collect());
+        context.RegisterSourceOutput(candidates.Collect().Combine(input), static (spc, pair) =>
+        {
+            var invocations = pair.Left;
+            if (invocations.IsDefaultOrEmpty)
+                return;
+
+            var compilation = pair.Right.Left;
+            var additionalTexts = pair.Right.Right;
+            var ct = spc.CancellationToken;
+            var blueprintLookup = BlueprintMetadataLookup.Create(compilation, additionalTexts, ct);
+            var semanticModels = new Dictionary<SyntaxTree, SemanticModel>();
+            var items = ImmutableArray.CreateBuilder<SiteItem>(invocations.Length);
+
+            foreach (var invocation in invocations)
+            {
+                if (!semanticModels.TryGetValue(invocation.SyntaxTree, out var model))
+                {
+                    model = compilation.GetSemanticModel(invocation.SyntaxTree);
+                    semanticModels[invocation.SyntaxTree] = model;
+                }
+
+                if (Transform(invocation, model, blueprintLookup, ct) is { } item)
+                    items.Add(item);
+            }
+
+            EmitAll(spc, items.ToImmutable());
+        });
+    }
+
+    private static bool IsCandidateInvocation(SyntaxNode node)
+    {
+        if (node is not InvocationExpressionSyntax invocation)
+            return false;
+
+        var name = invocation.Expression switch
+        {
+            IdentifierNameSyntax id => id.Identifier.ValueText,
+            GenericNameSyntax generic => generic.Identifier.ValueText,
+            MemberAccessExpressionSyntax { Name: IdentifierNameSyntax id } => id.Identifier.ValueText,
+            MemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => generic.Identifier.ValueText,
+            _ => null
+        };
+
+        return name is "Bind" or "From" or "FromAsync" or "ValidationTo";
+    }
+
+    private static SiteItem? Transform(
+        InvocationExpressionSyntax invocation,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        var symbolInfo = model.GetSymbolInfo(invocation, ct);
+        IMethodSymbol? method = symbolInfo.Symbol as IMethodSymbol;
+        var kind = method is not null && method.OriginalDefinition.ContainingNamespace?.ToDisplayString() == "Giral"
+            ? ClassifyMethod(method.OriginalDefinition)
+            : InvocationKind.None;
+
+        if (kind == InvocationKind.None)
+        {
+            var argCount = invocation.ArgumentList.Arguments.Count;
+            foreach (var candidate in symbolInfo.CandidateSymbols.OfType<IMethodSymbol>())
+            {
+                if (candidate.OriginalDefinition.ContainingNamespace?.ToDisplayString() != "Giral")
+                    continue;
+                if (candidate.Parameters.Length != argCount)
+                    continue;
+                var candidateKind = ClassifyMethod(candidate.OriginalDefinition);
+                if (candidateKind != InvocationKind.None)
+                {
+                    method = candidate;
+                    kind = candidateKind;
+                    break;
+                }
+            }
+        }
+
+        if (method is null || kind == InvocationKind.None)
+        {
+            if (symbolInfo.Symbol is IMethodSymbol)
+                return null;
+            return TryTransformUnresolvedChainCall(invocation, model, blueprintLookup, ct);
+        }
+
+        var location = model.GetInterceptableLocation(invocation, ct);
+        if (location is null)
+            return null;
+
+        var attrSyntax = location.GetInterceptsLocationAttributeSyntax();
+        var diagLocation = invocation.GetLocation();
+
+        return kind switch
+        {
+            InvocationKind.BindTarget => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isValidation: false, ct),
+            InvocationKind.ValidationTo => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isValidation: true, ct),
+            InvocationKind.SourceSingle => BuildSingleSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isAsync: false, ct),
+            InvocationKind.SourceAsync => BuildSingleSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct),
+            InvocationKind.SourceMulti2 => BuildMultiSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, 2, ct),
+            InvocationKind.SourceMulti3 => BuildMultiSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, 3, ct),
+            _ => null
+        };
+    }
+
+    private static SiteItem? TryTransformUnresolvedChainCall(
+        InvocationExpressionSyntax invocation,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        if (invocation.Expression is not MemberAccessExpressionSyntax member)
+            return null;
+
+        var methodName = member.Name switch
+        {
+            IdentifierNameSyntax id => id.Identifier.ValueText,
+            GenericNameSyntax gen => gen.Identifier.ValueText,
+            _ => null
+        };
+
+        if (methodName is not ("From" or "FromAsync" or "ValidationTo"))
+            return null;
+
+        var compilation = model.Compilation;
+        var location = model.GetInterceptableLocation(invocation, ct);
+        if (location is null)
+            return null;
+
+        var attrSyntax = location.GetInterceptsLocationAttributeSyntax();
+        var diagLocation = invocation.GetLocation();
+        var args = invocation.ArgumentList.Arguments;
+
+        if (methodName == "ValidationTo")
+        {
+            if (args.Count is not (2 or 3))
+                return null;
+            var builderType = ResolveFluentBuilderType(member.Expression, model, blueprintLookup, ct);
+            if (builderType is null)
+                return null;
+            var widgetType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+            if (widgetType is null)
+                return null;
+            var valMethodDef = builderType.GetMembers("ValidationTo").OfType<IMethodSymbol>()
+                .FirstOrDefault(m => m.Parameters.Length == 3 && IsFunc2(m.Parameters[1].Type));
+            if (valMethodDef is null)
+                return null;
+            var constructed = valMethodDef.Construct(widgetType);
+            return BuildTargetSite(invocation, constructed, model, blueprintLookup, attrSyntax, diagLocation, isValidation: true, ct);
+        }
+
+        // From or FromAsync
+        var bindInfo = ResolveRootBindInfo(member.Expression, model, blueprintLookup, ct);
+        if (bindInfo is null || ContainsUnresolvedType(bindInfo.Value.TargetValueType))
+            return null;
+
+        var targetValType = bindInfo.Value.TargetValueType;
+        var implicitSourceType = bindInfo.Value.ImplicitSourceType;
+
+        if (methodName == "From")
+        {
+            if (args.Count == 1 && implicitSourceType is not null)
+            {
+                if (ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct) is INamedTypeSymbol argNamed &&
+                    argNamed.OriginalDefinition.MetadataName == "BindingEndpoint`1")
+                    return null;
+
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, implicitSourceType, model, ct, out _, out _, out _, out var srcValType) &&
+                    !TryGetChainResultType(invocation, args[0].Expression, implicitSourceType, model, ct, out srcValType))
+                {
+                    if (AnalyzeFluentChain(invocation, model, ct).ExplicitOneTime)
+                        return null;
+                    return SiteItem.Error(InvalidSourceSelector, diagLocation,
+                        "Source selector must be an inline lambda expression (such as vm => vm.Property) so dependencies can be tracked without reflection; use BindingEndpoint<T> for dynamic delegates.");
+                }
+                var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`2")!.Construct(implicitSourceType, targetValType);
+                var fromDef = tb.GetMembers("From").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 1 && IsFunc2(m.Parameters[0].Type));
+                if (fromDef is null)
+                    return null;
+                return BuildSingleSourceSite(invocation, fromDef.Construct(srcValType!), model, blueprintLookup, attrSyntax, diagLocation, isAsync: false, ct);
+            }
+
+            if (args.Count == 2)
+            {
+                var explicitSrcType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (explicitSrcType is null)
+                    return null;
+                if (!TryBindLambdaSpeculatively(invocation, args[1].Expression, explicitSrcType, model, ct, out _, out _, out _, out var srcValType))
+                    return null;
+                var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`1")!.Construct(targetValType);
+                var fromDef = tb.GetMembers("From").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 2 && IsFunc2(m.Parameters[1].Type));
+                if (fromDef is null)
+                    return null;
+                return BuildSingleSourceSite(invocation, fromDef.Construct(explicitSrcType, srcValType!), model, blueprintLookup, attrSyntax, diagLocation, isAsync: false, ct);
+            }
+
+            if (args.Count == 3 && implicitSourceType is not null && args[0].Expression is LambdaExpressionSyntax)
+            {
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, implicitSourceType, model, ct, out _, out _, out _, out var t1) ||
+                    !TryBindLambdaSpeculatively(invocation, args[1].Expression, implicitSourceType, model, ct, out _, out _, out _, out var t2) ||
+                    !TryBindCombineSpeculatively(invocation, args[2].Expression, [t1!, t2!], model, ct, out var resType))
+                    return null;
+                var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`2")!.Construct(implicitSourceType, targetValType);
+                var fromDef = tb.GetMembers("From").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 3 && IsFunc2(m.Parameters[0].Type) && IsFunc2(m.Parameters[1].Type));
+                if (fromDef is null)
+                    return null;
+                return BuildMultiSourceSite(invocation, fromDef.Construct(t1!, t2!, resType!), model, blueprintLookup, attrSyntax, diagLocation, 2, ct);
+            }
+        }
+        else if (methodName == "FromAsync")
+        {
+            if (args.Count == 2 && implicitSourceType is not null)
+            {
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, implicitSourceType, model, ct, out _, out _, out _, out var inputType) ||
+                    !TryInferAsyncResultType(invocation, args[1].Expression, inputType!, model, ct, out var asyncResType))
+                    return null;
+                var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`2")!.Construct(implicitSourceType, targetValType);
+                var fromAsyncDef = tb.GetMembers("FromAsync").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 2 && IsFunc2(m.Parameters[0].Type));
+                if (fromAsyncDef is null)
+                    return null;
+                return BuildSingleSourceSite(invocation, fromAsyncDef.Construct(inputType!, asyncResType!), model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct);
+            }
+
+            if (args.Count == 3)
+            {
+                var explicitSrcType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (explicitSrcType is null)
+                    return null;
+                if (!TryBindLambdaSpeculatively(invocation, args[1].Expression, explicitSrcType, model, ct, out _, out _, out _, out var inputType) ||
+                    !TryInferAsyncResultType(invocation, args[2].Expression, inputType!, model, ct, out var asyncResType))
+                    return null;
+                var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`1")!.Construct(targetValType);
+                var fromAsyncDef = tb.GetMembers("FromAsync").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 3 && IsFunc2(m.Parameters[1].Type));
+                if (fromAsyncDef is null)
+                    return null;
+                return BuildSingleSourceSite(invocation, fromAsyncDef.Construct(explicitSrcType, inputType!, asyncResType!), model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct);
+            }
+        }
+
+        return null;
+    }
+
+    private static (ITypeSymbol? ImplicitSourceType, ITypeSymbol TargetValueType)? ResolveRootBindInfo(
+        ExpressionSyntax expr,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        expr = UnwrapParentheses(expr);
+        if (expr is not InvocationExpressionSyntax bindInv)
+            return null;
+
+        var args = bindInv.ArgumentList.Arguments;
+        ITypeSymbol? targetValType = null;
+        if (args.Count == 2)
+        {
+            var targetType = ResolveExpressionType(args[0].Expression, bindInv, model, blueprintLookup, ct);
+            if (TryExtractTargetProperty(args[1].Expression, targetType, model, ct, out var prop, out _))
+                targetValType = prop!.Type;
+        }
+        else if (args.Count == 1)
+        {
+            var argType = ResolveExpressionType(args[0].Expression, bindInv, model, blueprintLookup, ct) as INamedTypeSymbol;
+            if (argType?.OriginalDefinition.MetadataName == "BindingEndpoint`1")
+                targetValType = argType.TypeArguments[0];
+        }
+
+        if (targetValType is null)
+            return null;
+
+        ITypeSymbol? implicitSource = null;
+        if (bindInv.Expression is MemberAccessExpressionSyntax recvMember)
+        {
+            var hostType = ResolveExpressionType(recvMember.Expression, bindInv, model, blueprintLookup, ct) as INamedTypeSymbol;
+            implicitSource = ExtractImplicitSourceFromHost(hostType);
+        }
+        else
+        {
+            var enclosing = model.GetEnclosingSymbol(bindInv.SpanStart, ct)?.ContainingType;
+            implicitSource = ExtractImplicitSourceFromHost(enclosing);
+        }
+
+        return (implicitSource, targetValType);
+    }
+
+    private static ITypeSymbol? ExtractImplicitSourceFromHost(INamedTypeSymbol? type)
+    {
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            var def = current.OriginalDefinition;
+            if (def.ContainingNamespace?.ToDisplayString() != "Giral")
+                continue;
+            if ((def.Name == "View" || def.Name == "Window") && def.TypeParameters.Length == 2)
+                return current.TypeArguments[1];
+            if (def.Name == "BindingScope" && def.TypeParameters.Length == 1)
+                return current.TypeArguments[0];
+        }
+        return null;
+    }
+
+    private static INamedTypeSymbol? ResolveFluentBuilderType(
+        ExpressionSyntax expr,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        var current = UnwrapParentheses(expr);
+        while (current is InvocationExpressionSyntax inv &&
+               inv.Expression is MemberAccessExpressionSyntax member)
+        {
+            var name = (member.Name as SimpleNameSyntax)?.Identifier.ValueText;
+            if (name == "From")
+            {
+                var bindInfo = ResolveRootBindInfo(member.Expression, model, blueprintLookup, ct);
+                if (bindInfo is null)
+                    return null;
+                var args = inv.ArgumentList.Arguments;
+                ITypeSymbol? srcValType = null;
+                if (args.Count == 1 && bindInfo.Value.ImplicitSourceType is { } impSrc)
+                {
+                    TryBindLambdaSpeculatively(inv, args[0].Expression, impSrc, model, ct, out _, out _, out _, out srcValType);
+                }
+                else if (args.Count == 2)
+                {
+                    var expSrc = ResolveExpressionType(args[0].Expression, inv, model, blueprintLookup, ct);
+                    if (expSrc is not null)
+                        TryBindLambdaSpeculatively(inv, args[1].Expression, expSrc, model, ct, out _, out _, out _, out srcValType);
+                }
+                if (srcValType is null)
+                    return null;
+                return model.Compilation.GetTypeByMetadataName("Giral.BindingBuilder`2")!
+                    .Construct(srcValType, bindInfo.Value.TargetValueType);
+            }
+            current = UnwrapParentheses(member.Expression);
+        }
+        return null;
+    }
+
+    private static bool TryGetChainResultType(
+        SyntaxNode contextNode,
+        ExpressionSyntax selectorExpr,
+        ITypeSymbol sourceType,
+        SemanticModel model,
+        CancellationToken ct,
+        out ITypeSymbol? resultType)
+    {
+        resultType = null;
+        var info = model.GetTypeInfo(selectorExpr, ct);
+        if (info.ConvertedType is INamedTypeSymbol { Name: "Func", Arity: 2 } func &&
+            !ContainsUnresolvedType(func.TypeArguments[1]))
+        {
+            resultType = func.TypeArguments[1];
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryBindLambdaSpeculatively(
+        SyntaxNode contextNode,
+        ExpressionSyntax selectorExpr,
+        ITypeSymbol sourceType,
+        SemanticModel model,
+        CancellationToken ct,
+        out SemanticModel? specModel,
+        out IParameterSymbol? specParam,
+        out ExpressionSyntax? specBody,
+        out ITypeSymbol? resultType)
+    {
+        specModel = null;
+        specParam = null;
+        specBody = null;
+        resultType = null;
+
+        string paramName;
+        string bodyText;
+        if (selectorExpr is SimpleLambdaExpressionSyntax simple && simple.Body is ExpressionSyntax simpleBody)
+        {
+            paramName = simple.Parameter.Identifier.ValueText;
+            bodyText = simpleBody.ToFullString();
+        }
+        else if (selectorExpr is ParenthesizedLambdaExpressionSyntax paren &&
+                 paren.ParameterList.Parameters.Count == 1 &&
+                 paren.Body is ExpressionSyntax parenBody)
+        {
+            paramName = paren.ParameterList.Parameters[0].Identifier.ValueText;
+            bodyText = parenBody.ToFullString();
+        }
+        else
+        {
+            return false;
+        }
+
+        var stmt = contextNode.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
+        if (stmt is null)
+            return false;
+
+        var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+        var specStmt = SyntaxFactory.ParseStatement($"var _giral_spec = ({sourceFull} {paramName}) => {bodyText};");
+        if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out specModel) || specModel is null)
+            return false;
+
+        var specLambda = specStmt.DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().FirstOrDefault();
+        if (specLambda?.Body is not ExpressionSyntax lambdaBody)
+            return false;
+
+        specParam = specModel.GetDeclaredSymbol(specLambda.ParameterList.Parameters[0], ct);
+        specBody = lambdaBody;
+        var typeInfo = specModel.GetTypeInfo(lambdaBody, ct);
+        resultType = typeInfo.Type ?? typeInfo.ConvertedType;
+        return specParam is not null && resultType is not null && !ContainsUnresolvedType(resultType);
+    }
+
+    private static bool TryBindCombineSpeculatively(
+        SyntaxNode contextNode,
+        ExpressionSyntax combineExpr,
+        ITypeSymbol[] inputTypes,
+        SemanticModel model,
+        CancellationToken ct,
+        out ITypeSymbol? resultType)
+    {
+        resultType = null;
+        if (combineExpr is not ParenthesizedLambdaExpressionSyntax paren ||
+            paren.ParameterList.Parameters.Count != inputTypes.Length ||
+            paren.Body is not ExpressionSyntax body)
+            return false;
+
+        var stmt = contextNode.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
+        if (stmt is null)
+            return false;
+
+        var paramList = string.Join(", ", paren.ParameterList.Parameters.Select((p, i) =>
+            $"{inputTypes[i].ToDisplayString(FullTypeFormat)} {p.Identifier.ValueText}"));
+        var specStmt = SyntaxFactory.ParseStatement($"var _giral_spec = ({paramList}) => {body.ToFullString()};");
+        if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) || specModel is null)
+            return false;
+
+        var specLambda = specStmt.DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().FirstOrDefault();
+        if (specLambda?.Body is not ExpressionSyntax lambdaBody)
+            return false;
+
+        var typeInfo = specModel.GetTypeInfo(lambdaBody, ct);
+        resultType = typeInfo.Type ?? typeInfo.ConvertedType;
+        return resultType is not null && !ContainsUnresolvedType(resultType);
+    }
+
+    private static bool TryInferAsyncResultType(
+        SyntaxNode contextNode,
+        ExpressionSyntax executeExpr,
+        ITypeSymbol inputType,
+        SemanticModel model,
+        CancellationToken ct,
+        out ITypeSymbol? resultType)
+    {
+        resultType = null;
+        if (executeExpr is not ParenthesizedLambdaExpressionSyntax paren ||
+            paren.ParameterList.Parameters.Count != 2)
+            return false;
+
+        var stmt = contextNode.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
+        if (stmt is null)
+            return false;
+
+        var p0 = paren.ParameterList.Parameters[0].Identifier.ValueText;
+        var p1 = paren.ParameterList.Parameters[1].Identifier.ValueText;
+        var inputFull = inputType.ToDisplayString(FullTypeFormat);
+        var asyncModifier = paren.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword) ? "async " : "";
+        var bodyText = paren.Body.ToFullString();
+        var specStmt = SyntaxFactory.ParseStatement($"var _giral_spec = {asyncModifier}({inputFull} {p0}, global::System.Threading.CancellationToken {p1}) => {bodyText};");
+        if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) || specModel is null)
+            return false;
+
+        var specLambda = specStmt.DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().FirstOrDefault();
+        if (specLambda is null)
+            return false;
+
+        var typeInfo = specModel.GetTypeInfo(specLambda, ct);
+        if ((typeInfo.Type ?? typeInfo.ConvertedType) is INamedTypeSymbol { DelegateInvokeMethod.ReturnType: INamedTypeSymbol taskType } &&
+            taskType.TypeArguments.Length == 1)
+        {
+            resultType = taskType.TypeArguments[0];
+            return !ContainsUnresolvedType(resultType);
+        }
+
+        return false;
+    }
+
+    private static InvocationKind ClassifyMethod(IMethodSymbol original)
+    {
+        var typeName = original.ContainingType.MetadataName;
+        return (typeName, original.Name, original.Parameters.Length) switch
+        {
+            ("BindingScope", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
+            ("BindingScope`1", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
+            ("View`1", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
+            ("View`2", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
+
+            ("BindingBuilder`2", "ValidationTo", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ValidationTo,
+
+            ("TargetBinding`1", "From", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.SourceSingle,
+            ("TargetBinding`2", "From", 1) when IsFunc2(original.Parameters[0].Type) => InvocationKind.SourceSingle,
+
+            ("TargetBinding`1", "FromAsync", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.SourceAsync,
+            ("TargetBinding`2", "FromAsync", 2) when IsFunc2(original.Parameters[0].Type) => InvocationKind.SourceAsync,
+
+            ("TargetBinding`1", "From", 4) when IsFunc2(original.Parameters[1].Type) && IsFunc2(original.Parameters[2].Type) => InvocationKind.SourceMulti2,
+            ("TargetBinding`2", "From", 3) when IsFunc2(original.Parameters[0].Type) && IsFunc2(original.Parameters[1].Type) => InvocationKind.SourceMulti2,
+
+            ("TargetBinding`1", "From", 5) when IsFunc2(original.Parameters[1].Type) && IsFunc2(original.Parameters[2].Type) && IsFunc2(original.Parameters[3].Type) => InvocationKind.SourceMulti3,
+            ("TargetBinding`2", "From", 4) when IsFunc2(original.Parameters[0].Type) && IsFunc2(original.Parameters[1].Type) && IsFunc2(original.Parameters[2].Type) => InvocationKind.SourceMulti3,
+
+            _ => InvocationKind.None
+        };
+    }
+
+    private static bool IsFunc2(ITypeSymbol type) =>
+        type is INamedTypeSymbol { Name: "Func", Arity: 2 } named &&
+        named.ContainingNamespace?.ToDisplayString() == "System";
+
+    private static SiteItem BuildTargetSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        string attrSyntax,
+        Location diagLocation,
+        bool isValidation,
+        CancellationToken ct)
+    {
+        var args = invocation.ArgumentList.Arguments;
+        var targetExpr = args[0].Expression;
+        var selectorExpr = args[1].Expression;
+
+        var resolvedTargetType = ResolveExpressionType(targetExpr, invocation, model, blueprintLookup, ct);
+        if (!TryExtractTargetProperty(selectorExpr, resolvedTargetType, model, ct, out var property, out var errorMsg))
+            return SiteItem.Error(InvalidTargetSelector, diagLocation, errorMsg!);
+
+        var propDefInfo = FindPropertyDefinition(property!, model.Compilation);
+        if (propDefInfo is null)
+        {
+            return SiteItem.Error(
+                UnsupportedTargetProperty,
+                diagLocation,
+                $"Property '{property!.ContainingType.ToDisplayString()}.{property.Name}' does not expose a native Gir.Core PropertyDefinition or [ComponentProperty]; use BindProperty or BindingEndpoint<T>.");
+        }
+
+        var canRead = property!.GetMethod is not null &&
+                      model.Compilation.IsSymbolAccessibleWithin(property.GetMethod, model.Compilation.Assembly);
+        var canWrite = property.SetMethod is not null &&
+                       !property.SetMethod.IsInitOnly &&
+                       model.Compilation.IsSymbolAccessibleWithin(property.SetMethod, model.Compilation.Assembly);
+
+        if (isValidation)
+        {
+            if (property.Type.SpecialType != SpecialType.System_String || !canWrite)
+            {
+                return SiteItem.Error(
+                    InvalidBindingDirection,
+                    diagLocation,
+                    $"Validation target property '{property.ContainingType.Name}.{property.Name}' must be a writable string property.");
+            }
+        }
+        else
+        {
+            var chain = AnalyzeFluentChain(invocation, model, ct);
+            if ((chain.ExplicitTwoWay || chain.ExplicitOneWay || chain.ExplicitOneTime) && !canWrite)
+            {
+                return SiteItem.Error(
+                    InvalidBindingDirection,
+                    diagLocation,
+                    $"Target property '{property.ContainingType.Name}.{property.Name}' is read-only and cannot be used with {chain.ModeLabel}.");
+            }
+            if ((chain.ExplicitTwoWay || chain.ExplicitOneWayToSource) && !canRead)
+            {
+                return SiteItem.Error(
+                    InvalidBindingDirection,
+                    diagLocation,
+                    $"Target property '{property.ContainingType.Name}.{property.Name}' is write-only and cannot be used with {chain.ModeLabel}.");
+            }
+            if (!canWrite && !chain.ExplicitOneWayToSource && chain.HasFromInChain && chain.EndsAsStatementOrConnect)
+            {
+                return SiteItem.Error(
+                    InvalidBindingDirection,
+                    diagLocation,
+                    $"Target property '{property.ContainingType.Name}.{property.Name}' is read-only; add .OneWayToSource() or choose a writable property.");
+            }
+        }
+
+        var ownerType = propDefInfo.Value.OwnerType;
+        var propDefName = propDefInfo.Value.FieldName;
+        var ownerFull = ownerType.ToDisplayString(FullTypeFormat);
+        var propValueFull = propDefInfo.Value.ValueType.ToDisplayString(FullTypeFormat);
+
+        var compilation = model.Compilation;
+        if (!IsAccessible(ownerType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Property owner type '{ownerType.ToDisplayString()}' must be internal or public for compile-time binding generation.");
+        }
+
+        var useGeneric = !IsAccessible(ownerType, compilation);
+        if (!useGeneric)
+        {
+            var receiverAccessible = IsAccessible(method.ContainingType, compilation);
+            if (!receiverAccessible)
+            {
+                if (isValidation)
+                {
+                    var inferredBuilder = ResolveValidationReceiverBuilderType(invocation, model, blueprintLookup, ct);
+                    useGeneric = inferredBuilder is null || !IsAccessible(inferredBuilder, compilation);
+                }
+                else
+                {
+                    useGeneric = true;
+                }
+            }
+        }
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+
+        if (isValidation)
+        {
+            var targetWidgetType = resolvedTargetType ?? method.TypeArguments[0];
+            var builderType = IsAccessible(method.ContainingType, compilation) && !ContainsUnresolvedType(method.ContainingType)
+                ? (INamedTypeSymbol)method.ContainingType
+                : ResolveValidationReceiverBuilderType(invocation, model, blueprintLookup, ct);
+
+            if (!useGeneric && builderType is not null && IsAccessible(targetWidgetType, compilation))
+            {
+                var builderFull = builderType.ToDisplayString(FullTypeFormat);
+                var widgetFull = targetWidgetType.ToDisplayString(FullTypeFormat);
+                sb.AppendLine($"        internal static {builderFull} Intercept_{SitePlaceholder}(this {builderFull} builder, {widgetFull} widget, global::System.Func<{widgetFull}, string?> property, global::System.Func<string?, string>? format = null)");
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.ValidationToProperty(builder, widget, {ownerFull}.{propDefName}, format);");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static global::Giral.BindingBuilder<T0, T1> Intercept_{SitePlaceholder}<T0, T1, TTargetWidget>(this global::Giral.BindingBuilder<T0, T1> builder, TTargetWidget widget, global::System.Func<TTargetWidget, string?> property, global::System.Func<string?, string>? format = null) where TTargetWidget : global::GObject.Object");
+                sb.AppendLine($"            => builder.OnValidationChanged(error => {ownerFull}.{propDefName}.Set(({ownerFull})(object)widget, format is null ? error ?? string.Empty : format(error)));");
+            }
+
+            return SiteItem.Code(sb.ToString());
+        }
+
+        var containingMeta = method.ContainingType.OriginalDefinition.MetadataName;
+        var isView2 = containingMeta == "View`2";
+        var isView1 = containingMeta == "View`1";
+        var isScope1 = containingMeta == "BindingScope`1";
+
+        var finalTargetType = resolvedTargetType ?? method.TypeArguments[0];
+        var finalTargetValType = property!.Type;
+        if (!useGeneric && (!IsAccessible(finalTargetType, compilation) || !IsAccessible(finalTargetValType, compilation)))
+            useGeneric = true;
+
+        if (!useGeneric)
+        {
+            var receiverFull = method.ContainingType.ToDisplayString(FullTypeFormat);
+            var targetTypeFull = finalTargetType.ToDisplayString(FullTypeFormat);
+            var targetValFull = finalTargetValType.ToDisplayString(FullTypeFormat);
+            var retFull = ComputeTargetBindingReturnType(method, finalTargetValType, compilation).ToDisplayString(FullTypeFormat);
+
+            sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} host, {targetTypeFull} target, global::System.Func<{targetTypeFull}, {targetValFull}> property)");
+            if (isView2)
+            {
+                var vmFull = method.ContainingType.TypeArguments[1].ToDisplayString(FullTypeFormat);
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindProperty(((global::Giral.IBindingHost<{vmFull}>)host).ViewModelBindingScope, target, {ownerFull}.{propDefName}, {BoolLiteral(canRead)}, {BoolLiteral(canWrite)});");
+            }
+            else if (isView1)
+            {
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindProperty(((global::Giral.IBindingHost)host).BindingScope, target, {ownerFull}.{propDefName}, {BoolLiteral(canRead)}, {BoolLiteral(canWrite)});");
+            }
+            else if (isScope1)
+            {
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindProperty(host, target, {ownerFull}.{propDefName}, {BoolLiteral(canRead)}, {BoolLiteral(canWrite)});");
+            }
+            else
+            {
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindProperty(host, target, {ownerFull}.{propDefName}, {BoolLiteral(canRead)}, {BoolLiteral(canWrite)});");
+            }
+        }
+        else
+        {
+            if (isView2)
+            {
+                sb.AppendLine($"        internal static global::Giral.TargetBinding<TVm, TVal> Intercept_{SitePlaceholder}<TRoot, TVm, TTarget, TVal>(this global::Giral.View<TRoot, TVm> host, TTarget target, global::System.Func<TTarget, TVal> property) where TRoot : global::Gtk.Widget where TTarget : global::GObject.Object");
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindEndpoint(((global::Giral.IBindingHost<TVm>)host).ViewModelBindingScope, (global::Giral.BindingEndpoint<TVal>)(object)global::Giral.BindingEndpoint<{propValueFull}>.ForNativeProperty(({ownerFull})(object)target, {ownerFull}.{propDefName}, readOnly: {BoolLiteral(!canWrite)}, writeOnly: {BoolLiteral(!canRead)}));");
+            }
+            else if (isView1)
+            {
+                sb.AppendLine($"        internal static global::Giral.TargetBinding<TVal> Intercept_{SitePlaceholder}<TRoot, TTarget, TVal>(this global::Giral.View<TRoot> host, TTarget target, global::System.Func<TTarget, TVal> property) where TRoot : global::Gtk.Widget where TTarget : global::GObject.Object");
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindEndpoint(((global::Giral.IBindingHost)host).BindingScope, (global::Giral.BindingEndpoint<TVal>)(object)global::Giral.BindingEndpoint<{propValueFull}>.ForNativeProperty(({ownerFull})(object)target, {ownerFull}.{propDefName}, readOnly: {BoolLiteral(!canWrite)}, writeOnly: {BoolLiteral(!canRead)}));");
+            }
+            else if (isScope1)
+            {
+                sb.AppendLine($"        internal static global::Giral.TargetBinding<TVm, TVal> Intercept_{SitePlaceholder}<TVm, TTarget, TVal>(this global::Giral.BindingScope<TVm> host, TTarget target, global::System.Func<TTarget, TVal> property) where TTarget : global::GObject.Object");
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindEndpoint(host, (global::Giral.BindingEndpoint<TVal>)(object)global::Giral.BindingEndpoint<{propValueFull}>.ForNativeProperty(({ownerFull})(object)target, {ownerFull}.{propDefName}, readOnly: {BoolLiteral(!canWrite)}, writeOnly: {BoolLiteral(!canRead)}));");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static global::Giral.TargetBinding<TVal> Intercept_{SitePlaceholder}<TTarget, TVal>(this global::Giral.BindingScope host, TTarget target, global::System.Func<TTarget, TVal> property) where TTarget : global::GObject.Object");
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindEndpoint(host, (global::Giral.BindingEndpoint<TVal>)(object)global::Giral.BindingEndpoint<{propValueFull}>.ForNativeProperty(({ownerFull})(object)target, {ownerFull}.{propDefName}, readOnly: {BoolLiteral(!canWrite)}, writeOnly: {BoolLiteral(!canRead)}));");
+            }
+        }
+
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildSingleSourceSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        string attrSyntax,
+        Location diagLocation,
+        bool isAsync,
+        CancellationToken ct)
+    {
+        var isImplicitSource = method.ContainingType.OriginalDefinition.MetadataName == "TargetBinding`2";
+        var selectorArgIndex = isImplicitSource ? 0 : 1;
+        var selectorExpr = invocation.ArgumentList.Arguments[selectorArgIndex].Expression;
+        var chain = isAsync ? default : AnalyzeFluentChain(invocation, model, ct);
+
+        var compilation = model.Compilation;
+        var resolvedTargetValType = ResolveTargetBindingValueType(invocation, method, model, blueprintLookup, ct);
+        var sourceType = isImplicitSource
+            ? method.ContainingType.TypeArguments[0]
+            : method.TypeArguments[0];
+        if (ContainsUnresolvedType(sourceType) && !isImplicitSource)
+            sourceType = ResolveExpressionType(invocation.ArgumentList.Arguments[0].Expression, invocation, model, blueprintLookup, ct) ?? sourceType;
+
+        var resultType = method.TypeArguments[isImplicitSource ? 0 : 1];
+        var activeModel = model;
+        if (!TryGetSingleParamLambda(selectorExpr, model, ct, out var paramSymbol, out var lambdaBody))
+        {
+            if (chain.ExplicitOneTime && !isAsync)
+            {
+                return EmitOneTimePassthrough(method, resolvedTargetValType, attrSyntax, isImplicitSource, compilation);
+            }
+            return SiteItem.Error(
+                InvalidSourceSelector,
+                diagLocation,
+                "Source selector must be an inline lambda expression (such as vm => vm.Property) so dependencies can be tracked without reflection; use BindingEndpoint<T> for dynamic delegates.");
+        }
+
+        if ((ContainsUnresolvedType(paramSymbol!.Type) || ContainsUnresolvedType(resultType)) &&
+            !ContainsUnresolvedType(sourceType) &&
+            IsAccessible(sourceType, compilation) &&
+            TryBindLambdaSpeculatively(invocation, selectorExpr, sourceType, model, ct,
+                out var specModel, out var specParam, out var specBody, out var specResultType))
+        {
+            activeModel = specModel!;
+            paramSymbol = specParam!;
+            lambdaBody = specBody!;
+            resultType = specResultType!;
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, resultType, activeModel, ct);
+
+        if (!isAsync && (chain.ExplicitTwoWay || chain.ExplicitOneWayToSource))
+        {
+            if (!analysis.IsWritablePath)
+            {
+                return SiteItem.Error(
+                    InvalidBindingDirection,
+                    diagLocation,
+                    analysis.NonWritableReason ?? $"Source expression cannot be written back in {chain.ModeLabel} binding.");
+            }
+        }
+
+        var targetBindingType = ConstructTargetBindingType(method, sourceType, resolvedTargetValType, isImplicitSource, compilation);
+        var useGeneric = !IsAccessible(sourceType, compilation) ||
+                         !IsAccessible(resultType, compilation) ||
+                         !IsAccessible(resolvedTargetValType, compilation) ||
+                         ContainsUnresolvedType(sourceType) ||
+                         ContainsUnresolvedType(resultType) ||
+                         ContainsUnresolvedType(resolvedTargetValType) ||
+                         (isAsync && (!IsAccessible(method.TypeArguments[isImplicitSource ? 1 : 2], compilation) || ContainsUnresolvedType(method.TypeArguments[isImplicitSource ? 1 : 2])));
+
+        if (analysis.RequiresConcreteTypes && !IsAccessible(sourceType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested or two-way compile-time binding generation; use BindingEndpoint<T> for private types.");
+        }
+
+        if (analysis.InaccessibleType is { } badType && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{badType.ToDisplayString()}' must be internal or public for nested or two-way compile-time binding generation; use BindingEndpoint<T> for private types.");
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+
+        if (!useGeneric)
+        {
+            var receiverFull = targetBindingType.ToDisplayString(FullTypeFormat);
+            var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+            var resultFull = resultType.ToDisplayString(FullTypeFormat);
+            var targetValFull = resolvedTargetValType.ToDisplayString(FullTypeFormat);
+
+            if (isAsync)
+            {
+                var asyncResultType = method.TypeArguments[isImplicitSource ? 1 : 2];
+                var asyncResultFull = asyncResultType.ToDisplayString(FullTypeFormat);
+                var retFull = $"global::Giral.AsyncBindingBuilder<{resultFull}, {asyncResultFull}, {targetValFull}>";
+                if (isImplicitSource)
+                {
+                    sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {resultFull}> selector, global::System.Func<{resultFull}, global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<{asyncResultFull}>> execute)");
+                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitEndpointExpression("target.Scope", "target.Source", "selector", sourceType, resultType, analysis, chain.ExplicitOneTime, compilation)}, execute);");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {resultFull}> selector, global::System.Func<{resultFull}, global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<{asyncResultFull}>> execute)");
+                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitEndpointExpression("target.Scope", "source", "selector", sourceType, resultType, analysis, chain.ExplicitOneTime, compilation)}, execute);");
+                }
+            }
+            else
+            {
+                var retFull = $"global::Giral.BindingBuilder<{resultFull}, {targetValFull}>";
+                if (isImplicitSource)
+                {
+                    sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {resultFull}> selector)");
+                    sb.AppendLine($"            => target.CreateBuilder({EmitEndpointExpression("target.Scope", "target.Source", "selector", sourceType, resultType, analysis, chain.ExplicitOneTime, compilation)});");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {resultFull}> selector)");
+                    sb.AppendLine($"            => target.CreateBuilder({EmitEndpointExpression("target.Scope", "source", "selector", sourceType, resultType, analysis, chain.ExplicitOneTime, compilation)});");
+                }
+            }
+        }
+        else
+        {
+            if (analysis.IsWritablePath && (chain.ExplicitTwoWay || chain.ExplicitOneWayToSource))
+            {
+                return SiteItem.Error(
+                    InaccessibleBindingType,
+                    diagLocation,
+                    $"Type '{sourceType.ToDisplayString()}' must be internal or public for two-way compile-time binding generation; use BindingEndpoint<T> for private types.");
+            }
+
+            if (!analysis.IsSingleHop && !chain.ExplicitOneTime)
+            {
+                return SiteItem.Error(
+                    InaccessibleBindingType,
+                    diagLocation,
+                    $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested or multi-value compile-time binding generation; use BindingEndpoint<T> for private types.");
+            }
+
+            if (isAsync)
+            {
+                if (isImplicitSource)
+                {
+                    sb.AppendLine($"        internal static global::Giral.AsyncBindingBuilder<TInput, TAsyncResult, TTargetVal> Intercept_{SitePlaceholder}<TSrc, TTargetVal, TInput, TAsyncResult>(this global::Giral.TargetBinding<TSrc, TTargetVal> target, global::System.Func<TSrc, TInput> selector, global::System.Func<TInput, global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<TAsyncResult>> execute)");
+                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitGenericSingleHopEndpoint("target.Source", "selector", analysis)}, execute);");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static global::Giral.AsyncBindingBuilder<TInput, TAsyncResult, TTargetVal> Intercept_{SitePlaceholder}<TTargetVal, TSrc, TInput, TAsyncResult>(this global::Giral.TargetBinding<TTargetVal> target, TSrc source, global::System.Func<TSrc, TInput> selector, global::System.Func<TInput, global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<TAsyncResult>> execute)");
+                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitGenericSingleHopEndpoint("source", "selector", analysis)}, execute);");
+                }
+            }
+            else
+            {
+                if (isImplicitSource)
+                {
+                    sb.AppendLine($"        internal static global::Giral.BindingBuilder<TSrcVal, TTargetVal> Intercept_{SitePlaceholder}<TSrc, TTargetVal, TSrcVal>(this global::Giral.TargetBinding<TSrc, TTargetVal> target, global::System.Func<TSrc, TSrcVal> selector)");
+                    sb.AppendLine($"            => target.CreateBuilder({EmitGenericSingleHopEndpoint("target.Source", "selector", analysis)});");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static global::Giral.BindingBuilder<TSrcVal, TTargetVal> Intercept_{SitePlaceholder}<TTargetVal, TSrc, TSrcVal>(this global::Giral.TargetBinding<TTargetVal> target, TSrc source, global::System.Func<TSrc, TSrcVal> selector)");
+                    sb.AppendLine($"            => target.CreateBuilder({EmitGenericSingleHopEndpoint("source", "selector", analysis)});");
+                }
+            }
+        }
+
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildMultiSourceSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        string attrSyntax,
+        Location diagLocation,
+        int arity,
+        CancellationToken ct)
+    {
+        var isImplicitSource = method.ContainingType.OriginalDefinition.MetadataName == "TargetBinding`2";
+        var firstSelectorArg = isImplicitSource ? 0 : 1;
+        var chain = AnalyzeFluentChain(invocation, model, ct);
+        if (chain.ExplicitTwoWay || chain.ExplicitOneWayToSource)
+        {
+            return SiteItem.Error(
+                InvalidBindingDirection,
+                diagLocation,
+                $"Multi-value bindings are read-only and cannot be used with {chain.ModeLabel}.");
+        }
+
+        var compilation = model.Compilation;
+        var resolvedTargetValType = ResolveTargetBindingValueType(invocation, method, model, blueprintLookup, ct);
+        var sourceType = isImplicitSource ? method.ContainingType.TypeArguments[0] : method.TypeArguments[0];
+        if (!IsAccessible(sourceType, compilation) || !IsAccessible(resolvedTargetValType, compilation) || ContainsUnresolvedType(resolvedTargetValType))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{sourceType.ToDisplayString()}' must be internal or public for multi-value compile-time binding generation.");
+        }
+
+        var endpoints = new string[arity];
+        for (var i = 0; i < arity; i++)
+        {
+            var argExpr = invocation.ArgumentList.Arguments[firstSelectorArg + i].Expression;
+            var valueType = method.TypeArguments[(isImplicitSource ? 0 : 1) + i];
+            if (!TryGetSingleParamLambda(argExpr, model, ct, out var paramSymbol, out var lambdaBody))
+            {
+                if (chain.ExplicitOneTime)
+                {
+                    var sourceVar = isImplicitSource ? "target.Source" : "source";
+                    var paramName = $"s{i + 1}";
+                    endpoints[i] = $"new global::Giral.BindingEndpoint<{valueType.ToDisplayString(FullTypeFormat)}>(() => {paramName}({sourceVar}))";
+                    continue;
+                }
+                return SiteItem.Error(
+                    InvalidSourceSelector,
+                    diagLocation,
+                    "Multi-value source selectors must be inline lambda expressions.");
+            }
+
+            var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, valueType, model, ct);
+            if (analysis.InaccessibleType is { } badType)
+            {
+                return SiteItem.Error(
+                    InaccessibleBindingType,
+                    diagLocation,
+                    $"Type '{badType.ToDisplayString()}' must be internal or public for compile-time binding generation.");
+            }
+
+            endpoints[i] = EmitEndpointExpression(
+                "target.Scope",
+                isImplicitSource ? "target.Source" : "source",
+                $"s{i + 1}",
+                sourceType,
+                valueType,
+                analysis,
+                chain.ExplicitOneTime,
+                compilation);
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+        var targetBindingType = ConstructTargetBindingType(method, sourceType, resolvedTargetValType, isImplicitSource, compilation);
+        var receiverFull = targetBindingType.ToDisplayString(FullTypeFormat);
+        var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+        var t1 = method.TypeArguments[isImplicitSource ? 0 : 1].ToDisplayString(FullTypeFormat);
+        var t2 = method.TypeArguments[isImplicitSource ? 1 : 2].ToDisplayString(FullTypeFormat);
+        var res = method.TypeArguments[isImplicitSource ? arity : arity + 1].ToDisplayString(FullTypeFormat);
+        var retFull = $"global::Giral.BindingBuilder<{res}, {resolvedTargetValType.ToDisplayString(FullTypeFormat)}>";
+
+        if (arity == 2)
+        {
+            if (isImplicitSource)
+            {
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {t1}> s1, global::System.Func<{sourceFull}, {t2}> s2, global::System.Func<{t1}, {t2}, {res}> combine)");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {t1}> s1, global::System.Func<{sourceFull}, {t2}> s2, global::System.Func<{t1}, {t2}, {res}> combine)");
+            }
+            sb.AppendLine($"            => target.CreateBuilder(global::Giral.BindingEndpoint<object>.Combine({endpoints[0]}, {endpoints[1]}, combine));");
+        }
+        else
+        {
+            var t3 = method.TypeArguments[isImplicitSource ? 2 : 3].ToDisplayString(FullTypeFormat);
+            if (isImplicitSource)
+            {
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {t1}> s1, global::System.Func<{sourceFull}, {t2}> s2, global::System.Func<{sourceFull}, {t3}> s3, global::System.Func<{t1}, {t2}, {t3}, {res}> combine)");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {t1}> s1, global::System.Func<{sourceFull}, {t2}> s2, global::System.Func<{sourceFull}, {t3}> s3, global::System.Func<{t1}, {t2}, {t3}, {res}> combine)");
+            }
+            sb.AppendLine($"            => target.CreateBuilder(global::Giral.BindingEndpoint<object>.Combine({endpoints[0]}, {endpoints[1]}, {endpoints[2]}, combine));");
+        }
+
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem EmitOneTimePassthrough(
+        IMethodSymbol method,
+        ITypeSymbol resolvedTargetValType,
+        string attrSyntax,
+        bool isImplicitSource,
+        Compilation compilation)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+        var sourceType = isImplicitSource ? method.ContainingType.TypeArguments[0] : method.TypeArguments[0];
+        var resultType = method.TypeArguments[isImplicitSource ? 0 : 1];
+        var useGeneric = !IsAccessible(sourceType, compilation) ||
+                         !IsAccessible(resultType, compilation) ||
+                         !IsAccessible(resolvedTargetValType, compilation) ||
+                         ContainsUnresolvedType(sourceType) ||
+                         ContainsUnresolvedType(resultType) ||
+                         ContainsUnresolvedType(resolvedTargetValType);
+
+        if (!useGeneric)
+        {
+            var receiverFull = ConstructTargetBindingType(method, sourceType, resolvedTargetValType, isImplicitSource, compilation).ToDisplayString(FullTypeFormat);
+            var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+            var resultFull = resultType.ToDisplayString(FullTypeFormat);
+            var retFull = $"global::Giral.BindingBuilder<{resultFull}, {resolvedTargetValType.ToDisplayString(FullTypeFormat)}>";
+            if (isImplicitSource)
+            {
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {resultFull}> selector)");
+                sb.AppendLine($"            => target.CreateBuilder(new global::Giral.BindingEndpoint<{resultFull}>(() => selector(target.Source)));");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {resultFull}> selector)");
+                sb.AppendLine($"            => target.CreateBuilder(new global::Giral.BindingEndpoint<{resultFull}>(() => selector(source)));");
+            }
+        }
+        else
+        {
+            if (isImplicitSource)
+            {
+                sb.AppendLine($"        internal static global::Giral.BindingBuilder<TSrcVal, TTargetVal> Intercept_{SitePlaceholder}<TSrc, TTargetVal, TSrcVal>(this global::Giral.TargetBinding<TSrc, TTargetVal> target, global::System.Func<TSrc, TSrcVal> selector)");
+                sb.AppendLine($"            => target.CreateBuilder(new global::Giral.BindingEndpoint<TSrcVal>(() => selector(target.Source)));");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static global::Giral.BindingBuilder<TSrcVal, TTargetVal> Intercept_{SitePlaceholder}<TTargetVal, TSrc, TSrcVal>(this global::Giral.TargetBinding<TTargetVal> target, TSrc source, global::System.Func<TSrc, TSrcVal> selector)");
+                sb.AppendLine($"            => target.CreateBuilder(new global::Giral.BindingEndpoint<TSrcVal>(() => selector(source)));");
+            }
+        }
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static string EmitGenericSingleHopEndpoint(string sourceVar, string selectorVar, SourceAnalysis analysis)
+    {
+        if (analysis.Chains.Count == 1 && analysis.Chains[0].Steps.Count == 1)
+        {
+            var propName = Literal(analysis.Chains[0].Steps[0].Property.Name);
+            return $"global::Giral.Internal.BindingRuntime.CreatePropertyEndpoint({sourceVar}, {propName}, {selectorVar})";
+        }
+        if (analysis.Chains.Count == 0 && !analysis.ObserveWholeRoot)
+        {
+            return $"new global::Giral.BindingEndpoint<TSrcVal>(() => {selectorVar}({sourceVar}))";
+        }
+        var propNameFallback = analysis.Chains.Count == 1 && analysis.Chains[0].Steps.Count == 1
+            ? Literal(analysis.Chains[0].Steps[0].Property.Name)
+            : "null";
+        return $"global::Giral.Internal.BindingRuntime.CreatePropertyEndpoint({sourceVar}, {propNameFallback}!, {selectorVar})";
+    }
+
+    private static string EmitEndpointExpression(
+        string scopeExpr,
+        string sourceExpr,
+        string selectorExpr,
+        ITypeSymbol sourceType,
+        ITypeSymbol resultType,
+        SourceAnalysis analysis,
+        bool isOneTime,
+        Compilation compilation)
+    {
+        var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+        var resultFull = resultType.ToDisplayString(FullTypeFormat);
+
+        if (isOneTime)
+            return $"new global::Giral.BindingEndpoint<{resultFull}>(() => {selectorExpr}({sourceExpr}))";
+
+        if (analysis.IsSinglePath && analysis.Chains.Count == 1)
+        {
+            var chain = analysis.Chains[0];
+            if (chain.Steps.Count == 1)
+            {
+                var step = chain.Steps[0];
+                var propLiteral = Literal(step.Property.Name);
+                var rootGuard = sourceType.IsReferenceType
+                    ? "if (s is null) throw new global::System.InvalidOperationException(\"Cannot update a null binding source.\"); "
+                    : string.Empty;
+                var writeExpr = analysis.IsWritablePath
+                    ? $"static ({sourceFull} s, {resultFull} v) => {{ {rootGuard}s.{Escape(step.Property.Name)} = v; }}"
+                    : "null";
+                return $"global::Giral.Internal.BindingRuntime.CreatePropertyEndpoint<{sourceFull}, {resultFull}>({sourceExpr}, {propLiteral}, {selectorExpr}, {writeExpr})";
+            }
+
+            var tryReadExpr = BuildTryReadLambda(sourceType, resultType, chain);
+            var pathWriteExpr = analysis.IsWritablePath
+                ? BuildPathWriteLambda(sourceType, resultType, chain)
+                : "null";
+            var stepsExpr = BuildPathStepsArray(sourceType, chain, compilation);
+            return $"global::Giral.Internal.BindingRuntime.CreatePathEndpoint<{sourceFull}, {resultFull}>({scopeExpr}, {sourceExpr}, {tryReadExpr}, {pathWriteExpr}, {stepsExpr})";
+        }
+
+        if (analysis.Chains.Count == 0 && !analysis.ObserveWholeRoot)
+            return $"new global::Giral.BindingEndpoint<{resultFull}>(() => {selectorExpr}({sourceExpr}))";
+
+        var chainsBuilder = new StringBuilder();
+        chainsBuilder.Append("new global::Giral.Internal.PathChain[] { ");
+        for (var i = 0; i < analysis.Chains.Count; i++)
+        {
+            if (i > 0) chainsBuilder.Append(", ");
+            chainsBuilder.Append("new(").Append(BuildPathStepsArray(sourceType, analysis.Chains[i], compilation)).Append(')');
+        }
+        chainsBuilder.Append(" }");
+
+        return $"global::Giral.Internal.BindingRuntime.CreateComputedEndpoint<{sourceFull}, {resultFull}>({scopeExpr}, {sourceExpr}, {selectorExpr}, {chainsBuilder}, observeWholeRoot: {BoolLiteral(analysis.ObserveWholeRoot)})";
+    }
+
+    private static string BuildTryReadLambda(ITypeSymbol sourceType, ITypeSymbol resultType, PropertyChain chain)
+    {
+        var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+        var resultFull = resultType.ToDisplayString(FullTypeFormat);
+        var sb = new StringBuilder();
+        sb.Append($"static ({sourceFull} root, out {resultFull} value) => {{ ");
+        sb.Append($"if (root is null) {{ value = default!; return false; }} ");
+
+        var currentVar = "root";
+        for (var i = 0; i < chain.Steps.Count - 1; i++)
+        {
+            var step = chain.Steps[i];
+            var nextVar = $"s{i}";
+            var propAccess = $"{currentVar}.{Escape(step.Property.Name)}";
+            var stepType = step.Property.Type;
+
+            if (stepType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+            {
+                sb.Append($"var {nextVar}Raw = {propAccess}; ");
+                sb.Append($"if (!{nextVar}Raw.HasValue) {{ value = default!; return false; }} ");
+                sb.Append($"var {nextVar} = {nextVar}Raw.GetValueOrDefault(); ");
+            }
+            else if (!stepType.IsValueType)
+            {
+                sb.Append($"var {nextVar} = {propAccess}; ");
+                sb.Append($"if ({nextVar} is null) {{ value = default!; return false; }} ");
+            }
+            else
+            {
+                sb.Append($"var {nextVar} = {propAccess}; ");
+            }
+
+            currentVar = nextVar;
+        }
+
+        var leaf = chain.Steps[chain.Steps.Count - 1].Property;
+        var leafAccess = $"{currentVar}.{Escape(leaf.Name)}";
+        if (!SymbolEqualityComparer.Default.Equals(leaf.Type, resultType))
+            leafAccess = $"({resultFull}){leafAccess}";
+        sb.Append($"value = {leafAccess}; return true; }}");
+        return sb.ToString();
+    }
+
+    private static string BuildPathWriteLambda(ITypeSymbol sourceType, ITypeSymbol valueType, PropertyChain chain)
+    {
+        var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+        var valueFull = valueType.ToDisplayString(FullTypeFormat);
+        var sb = new StringBuilder();
+        sb.Append($"static ({sourceFull} root, {valueFull} value) => {{ ");
+        if (sourceType.IsReferenceType)
+            sb.Append("if (root is null) throw new global::System.InvalidOperationException(\"Cannot update a null binding source.\"); ");
+        var currentVar = "root";
+        for (var i = 0; i < chain.Steps.Count - 1; i++)
+        {
+            var step = chain.Steps[i];
+            var nextVar = $"s{i}";
+            sb.Append($"var {nextVar} = {currentVar}.{Escape(step.Property.Name)}; ");
+            sb.Append($"if ({nextVar} is null) throw new global::System.InvalidOperationException(\"Cannot update a null binding source segment '{step.Property.Name}'.\"); ");
+            currentVar = nextVar;
+        }
+        var leaf = chain.Steps[chain.Steps.Count - 1].Property;
+        sb.Append($"{currentVar}.{Escape(leaf.Name)} = value; }}");
+        return sb.ToString();
+    }
+
+    private static string BuildPathStepsArray(ITypeSymbol sourceType, PropertyChain chain, Compilation compilation)
+    {
+        var trimmedCount = 0;
+        var currentReceiver = sourceType;
+        for (var i = 0; i < chain.Steps.Count; i++)
+        {
+            if (!CanObserveObject(currentReceiver, compilation))
+                break;
+            trimmedCount++;
+            currentReceiver = chain.Steps[i].Property.Type;
+        }
+
+        if (trimmedCount == 0)
+            return "global::System.Array.Empty<global::Giral.Internal.PathStep>()";
+
+        var sb = new StringBuilder();
+        sb.Append("new global::Giral.Internal.PathStep[] { ");
+        var stepReceiver = sourceType;
+        for (var i = 0; i < trimmedCount; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            var step = chain.Steps[i];
+            var propLit = Literal(step.Property.Name);
+            if (i < trimmedCount - 1)
+            {
+                var recvFull = stepReceiver.ToDisplayString(FullTypeFormat.WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.None));
+                // Strip nullable annotation from cast target type
+                var recvCast = StripNullableAnnotation(stepReceiver);
+                sb.Append($"new({propLit}, static obj => (({recvCast})obj).{Escape(step.Property.Name)})");
+            }
+            else
+            {
+                sb.Append($"new({propLit}, null)");
+            }
+            stepReceiver = step.Property.Type;
+        }
+        sb.Append(" }");
+        return sb.ToString();
+    }
+
+    private static string StripNullableAnnotation(ITypeSymbol type)
+    {
+        if (type.NullableAnnotation == NullableAnnotation.Annotated && !type.IsValueType)
+            return type.WithNullableAnnotation(NullableAnnotation.NotAnnotated).ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        return type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+    }
+
+    private static bool CanObserveObject(ITypeSymbol type, Compilation compilation)
+    {
+        if (type.SpecialType == SpecialType.System_String)
+            return false;
+        if (type.IsValueType)
+            return ImplementsInpc(type, compilation);
+        if (ImplementsInpc(type, compilation))
+            return true;
+        return !type.IsSealed;
+    }
+
+    private static bool ImplementsInpc(ITypeSymbol type, Compilation compilation)
+    {
+        var inpc = compilation.GetTypeByMetadataName("System.ComponentModel.INotifyPropertyChanged");
+        if (inpc is null)
+            return false;
+        if (SymbolEqualityComparer.Default.Equals(type, inpc))
+            return true;
+        return type.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, inpc));
+    }
+
+    private static SourceAnalysis AnalyzeLambdaSource(
+        IParameterSymbol paramSymbol,
+        ExpressionSyntax body,
+        ITypeSymbol resultType,
+        SemanticModel model,
+        CancellationToken ct)
+    {
+        var compilation = model.Compilation;
+        var unwrapped = UnwrapParentheses(body);
+
+        if (TryExtractPropertyChain(unwrapped, paramSymbol, null, model, ct, out var singleChain))
+        {
+            ITypeSymbol? inaccessible = null;
+            foreach (var step in singleChain.Steps)
+            {
+                if (!IsAccessible(step.Property.Type, compilation))
+                {
+                    inaccessible = step.Property.Type;
+                    break;
+                }
+            }
+
+            var leaf = singleChain.Steps[singleChain.Steps.Count - 1].Property;
+            var writable = true;
+            string? reason = null;
+            for (var i = 0; i < singleChain.Steps.Count - 1; i++)
+            {
+                if (singleChain.Steps[i].Property.Type.IsValueType)
+                {
+                    writable = false;
+                    reason = $"Cannot bind two-way through value-type property '{singleChain.Steps[i].Property.Name}'.";
+                    break;
+                }
+            }
+
+            if (writable)
+            {
+                if (leaf.SetMethod is null || leaf.SetMethod.IsInitOnly ||
+                    !compilation.IsSymbolAccessibleWithin(leaf.SetMethod, compilation.Assembly))
+                {
+                    writable = false;
+                    reason = $"Property '{leaf.ContainingType.Name}.{leaf.Name}' is read-only and cannot be used in a two-way or write-back binding.";
+                }
+                else if (!SymbolEqualityComparer.Default.Equals(leaf.Type, resultType))
+                {
+                    writable = false;
+                    reason = $"Property '{leaf.ContainingType.Name}.{leaf.Name}' cannot be written back through a conditional or converting path.";
+                }
+            }
+
+            return new SourceAnalysis(
+                IsSinglePath: true,
+                IsSingleHop: singleChain.Steps.Count == 1,
+                IsWritablePath: writable,
+                NonWritableReason: reason,
+                RequiresConcreteTypes: singleChain.Steps.Count > 1 || writable,
+                InaccessibleType: inaccessible,
+                ObserveWholeRoot: false,
+                Chains: [singleChain]);
+        }
+
+        // General computed / multi-property expression: collect all chains rooted at paramSymbol or pattern aliases
+        var aliases = new Dictionary<ILocalSymbol, List<ChainStep>>(SymbolEqualityComparer.Default);
+        CollectPatternAliases(unwrapped, paramSymbol, aliases, model, ct);
+
+        var chains = new List<PropertyChain>();
+        var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+        var observeWholeRoot = false;
+        ITypeSymbol? computedInaccessible = null;
+
+        CollectDependencies(unwrapped, paramSymbol, aliases, model, ct, chains, seenKeys, ref observeWholeRoot, ref computedInaccessible, compilation);
+
+        return new SourceAnalysis(
+            IsSinglePath: false,
+            IsSingleHop: false,
+            IsWritablePath: false,
+            NonWritableReason: "Computed or multi-value source expressions are read-only and cannot be used with TwoWay or OneWayToSource.",
+            RequiresConcreteTypes: chains.Count > 0,
+            InaccessibleType: computedInaccessible,
+            ObserveWholeRoot: observeWholeRoot,
+            Chains: chains);
+    }
+
+    private static void CollectPatternAliases(
+        SyntaxNode root,
+        IParameterSymbol paramSymbol,
+        Dictionary<ILocalSymbol, List<ChainStep>> aliases,
+        SemanticModel model,
+        CancellationToken ct)
+    {
+        foreach (var isPattern in root.DescendantNodesAndSelf().OfType<IsPatternExpressionSyntax>())
+        {
+            var baseSteps = new List<ChainStep>();
+            if (!WalkChain(isPattern.Expression, paramSymbol, aliases, model, ct, baseSteps))
+                continue;
+            CollectPatternDesignations(isPattern.Pattern, baseSteps, aliases, model, ct);
+        }
+
+        foreach (var switchExpr in root.DescendantNodesAndSelf().OfType<SwitchExpressionSyntax>())
+        {
+            var baseSteps = new List<ChainStep>();
+            if (!WalkChain(switchExpr.GoverningExpression, paramSymbol, aliases, model, ct, baseSteps))
+                continue;
+            foreach (var arm in switchExpr.Arms)
+                CollectPatternDesignations(arm.Pattern, baseSteps, aliases, model, ct);
+        }
+    }
+
+    private static void CollectPatternDesignations(
+        PatternSyntax pattern,
+        List<ChainStep> baseSteps,
+        Dictionary<ILocalSymbol, List<ChainStep>> aliases,
+        SemanticModel model,
+        CancellationToken ct)
+    {
+        if (pattern is ParenthesizedPatternSyntax paren)
+        {
+            CollectPatternDesignations(paren.Pattern, baseSteps, aliases, model, ct);
+            return;
+        }
+
+        SingleVariableDesignationSyntax? designation = pattern switch
+        {
+            DeclarationPatternSyntax decl => decl.Designation as SingleVariableDesignationSyntax,
+            RecursivePatternSyntax rec => rec.Designation as SingleVariableDesignationSyntax,
+            VarPatternSyntax varPat => varPat.Designation as SingleVariableDesignationSyntax,
+            _ => null
+        };
+
+        if (designation is not null &&
+            model.GetDeclaredSymbol(designation, ct) is ILocalSymbol local)
+        {
+            aliases[local] = [.. baseSteps];
+        }
+
+        if (pattern is RecursivePatternSyntax { PropertyPatternClause.Subpatterns: var subpatterns })
+        {
+            foreach (var sub in subpatterns)
+            {
+                var prop = sub.ExpressionColon?.Expression is { } exprColon
+                    ? model.GetSymbolInfo(exprColon, ct).Symbol as IPropertySymbol
+                    : sub.NameColon?.Name is { } nameColon
+                        ? model.GetSymbolInfo(nameColon, ct).Symbol as IPropertySymbol
+                        : null;
+                if (prop is null)
+                    continue;
+                var nextSteps = new List<ChainStep>(baseSteps.Count + 1);
+                nextSteps.AddRange(baseSteps);
+                nextSteps.Add(new ChainStep(prop));
+                CollectPatternDesignations(sub.Pattern, nextSteps, aliases, model, ct);
+            }
+        }
+    }
+
+    private static void CollectDependencies(
+        SyntaxNode node,
+        IParameterSymbol paramSymbol,
+        Dictionary<ILocalSymbol, List<ChainStep>> aliases,
+        SemanticModel model,
+        CancellationToken ct,
+        List<PropertyChain> chains,
+        HashSet<string> seenKeys,
+        ref bool observeWholeRoot,
+        ref ITypeSymbol? inaccessibleType,
+        Compilation compilation)
+    {
+        if (node is LambdaExpressionSyntax)
+            return;
+
+        if (node is ExpressionSyntax expr && TryExtractPropertyChain(expr, paramSymbol, aliases, model, ct, out var chain))
+        {
+            var key = string.Join(".", chain.Steps.Select(s => s.Property.Name));
+            if (seenKeys.Add(key))
+            {
+                foreach (var step in chain.Steps)
+                {
+                    if (!IsAccessible(step.Property.Type, compilation))
+                        inaccessibleType ??= step.Property.Type;
+                }
+                chains.Add(chain);
+            }
+            return;
+        }
+
+        if (node is IdentifierNameSyntax id &&
+            SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(id, ct).Symbol, paramSymbol))
+        {
+            observeWholeRoot = true;
+            return;
+        }
+
+        foreach (var child in node.ChildNodes())
+        {
+            CollectDependencies(child, paramSymbol, aliases, model, ct, chains, seenKeys, ref observeWholeRoot, ref inaccessibleType, compilation);
+        }
+    }
+
+    private static bool TryExtractPropertyChain(
+        ExpressionSyntax expr,
+        IParameterSymbol paramSymbol,
+        Dictionary<ILocalSymbol, List<ChainStep>>? aliases,
+        SemanticModel model,
+        CancellationToken ct,
+        out PropertyChain chain)
+    {
+        chain = null!;
+        var steps = new List<ChainStep>();
+        if (!WalkChain(expr, paramSymbol, aliases, model, ct, steps) || steps.Count == 0)
+            return false;
+
+        chain = new PropertyChain(steps);
+        return true;
+    }
+
+    private static bool WalkChain(
+        ExpressionSyntax expr,
+        IParameterSymbol paramSymbol,
+        Dictionary<ILocalSymbol, List<ChainStep>>? aliases,
+        SemanticModel model,
+        CancellationToken ct,
+        List<ChainStep> steps)
+    {
+        expr = UnwrapParentheses(expr);
+
+        if (expr is IdentifierNameSyntax id)
+        {
+            var sym = model.GetSymbolInfo(id, ct).Symbol;
+            if (SymbolEqualityComparer.Default.Equals(sym, paramSymbol))
+                return true;
+            if (aliases is not null && sym is ILocalSymbol local && aliases.TryGetValue(local, out var aliasSteps))
+            {
+                steps.AddRange(aliasSteps);
+                return true;
+            }
+            return false;
+        }
+
+        if (expr is MemberAccessExpressionSyntax memberAccess)
+        {
+            if (model.GetSymbolInfo(memberAccess, ct).Symbol is not IPropertySymbol prop)
+                return false;
+            if (!WalkChain(memberAccess.Expression, paramSymbol, aliases, model, ct, steps))
+                return false;
+            steps.Add(new ChainStep(prop));
+            return true;
+        }
+
+        if (expr is ConditionalAccessExpressionSyntax cond)
+        {
+            if (!WalkChain(cond.Expression, paramSymbol, aliases, model, ct, steps))
+                return false;
+            return WalkConditionalTail(cond.WhenNotNull, model, ct, steps);
+        }
+
+        return false;
+    }
+
+    private static bool WalkConditionalTail(
+        ExpressionSyntax expr,
+        SemanticModel model,
+        CancellationToken ct,
+        List<ChainStep> steps)
+    {
+        expr = UnwrapParentheses(expr);
+
+        if (expr is MemberBindingExpressionSyntax binding)
+        {
+            if (model.GetSymbolInfo(binding, ct).Symbol is not IPropertySymbol prop)
+                return false;
+            steps.Add(new ChainStep(prop));
+            return true;
+        }
+
+        if (expr is MemberAccessExpressionSyntax memberAccess)
+        {
+            if (model.GetSymbolInfo(memberAccess, ct).Symbol is not IPropertySymbol prop)
+                return false;
+            if (!WalkConditionalTail(memberAccess.Expression, model, ct, steps))
+                return false;
+            steps.Add(new ChainStep(prop));
+            return true;
+        }
+
+        if (expr is ConditionalAccessExpressionSyntax nested)
+        {
+            if (!WalkConditionalTail(nested.Expression, model, ct, steps))
+                return false;
+            return WalkConditionalTail(nested.WhenNotNull, model, ct, steps);
+        }
+
+        return false;
+    }
+
+    private static bool TryGetSingleParamLambda(
+        ExpressionSyntax expr,
+        SemanticModel model,
+        CancellationToken ct,
+        out IParameterSymbol? paramSymbol,
+        out ExpressionSyntax? body)
+    {
+        paramSymbol = null;
+        body = null;
+
+        if (expr is SimpleLambdaExpressionSyntax simple)
+        {
+            if (simple.Body is not ExpressionSyntax exprBody)
+                return false;
+            paramSymbol = model.GetDeclaredSymbol(simple.Parameter, ct);
+            body = exprBody;
+            return paramSymbol is not null;
+        }
+
+        if (expr is ParenthesizedLambdaExpressionSyntax paren && paren.ParameterList.Parameters.Count == 1)
+        {
+            if (paren.Body is not ExpressionSyntax exprBody)
+                return false;
+            paramSymbol = model.GetDeclaredSymbol(paren.ParameterList.Parameters[0], ct);
+            body = exprBody;
+            return paramSymbol is not null;
+        }
+
+        return false;
+    }
+
+    private static bool TryExtractTargetProperty(
+        ExpressionSyntax expr,
+        ITypeSymbol? resolvedTargetType,
+        SemanticModel model,
+        CancellationToken ct,
+        out IPropertySymbol? property,
+        out string? errorMessage)
+    {
+        property = null;
+        errorMessage = null;
+
+        if (!TryGetSingleParamLambda(expr, model, ct, out var paramSymbol, out var body))
+        {
+            errorMessage = "Target property selector must be a direct property lambda such as label => label.Label_.";
+            return false;
+        }
+
+        var unwrapped = UnwrapParentheses(body!);
+        if (unwrapped is not MemberAccessExpressionSyntax memberAccess ||
+            UnwrapParentheses(memberAccess.Expression) is not IdentifierNameSyntax receiver ||
+            !SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(receiver, ct).Symbol, paramSymbol))
+        {
+            errorMessage = "Target property selector must access a single property directly on the lambda parameter (for example w => w.Label_).";
+            return false;
+        }
+
+        property = model.GetSymbolInfo(memberAccess, ct).Symbol as IPropertySymbol;
+        if (property is null && resolvedTargetType is not null)
+        {
+            property = LookupPropertyOnType(resolvedTargetType, memberAccess.Name.Identifier.ValueText);
+        }
+
+        if (property is null)
+        {
+            errorMessage = "Target selector must refer to a property.";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static IPropertySymbol? LookupPropertyOnType(ITypeSymbol type, string name)
+    {
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            if (current.GetMembers(name).OfType<IPropertySymbol>().FirstOrDefault() is { } prop)
+                return prop;
+        }
+        foreach (var iface in type.AllInterfaces)
+        {
+            if (iface.GetMembers(name).OfType<IPropertySymbol>().FirstOrDefault() is { } prop)
+                return prop;
+        }
+        return null;
+    }
+
+    private static ITypeSymbol? ResolveExpressionType(
+        ExpressionSyntax expr,
+        SyntaxNode contextNode,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        expr = UnwrapParentheses(expr);
+        var info = model.GetTypeInfo(expr, ct);
+        if (info.Type is { TypeKind: not TypeKind.Error } directType && !ContainsUnresolvedType(directType))
+            return directType;
+
+        var enclosing = model.GetEnclosingSymbol(contextNode.SpanStart, ct)?.ContainingType;
+        if (expr is IdentifierNameSyntax id)
+        {
+            for (var current = enclosing; current is not null; current = current.ContainingType)
+            {
+                if (blueprintLookup.ResolveGeneratedMemberType(current, id.Identifier.ValueText) is { } found)
+                    return found;
+            }
+            return null;
+        }
+
+        if (expr is MemberAccessExpressionSyntax memberAccess)
+        {
+            var leftType = ResolveExpressionType(memberAccess.Expression, contextNode, model, blueprintLookup, ct);
+            if (leftType is not null)
+            {
+                var prop = LookupPropertyOnType(leftType, memberAccess.Name.Identifier.ValueText);
+                if (prop is not null)
+                    return prop.Type;
+            }
+        }
+
+        if (expr is InvocationExpressionSyntax inv && inv.Expression is MemberAccessExpressionSyntax ma)
+        {
+            var leftType = ResolveExpressionType(ma.Expression, contextNode, model, blueprintLookup, ct);
+            if (leftType is not null && !ContainsUnresolvedType(leftType))
+            {
+                var stmt = contextNode.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
+                if (stmt is not null)
+                {
+                    var leftFull = leftType.ToDisplayString(FullTypeFormat);
+                    var replaced = inv.WithExpression(ma.WithExpression(SyntaxFactory.ParseExpression($"(({leftFull})default!)")));
+                    var specStmt = SyntaxFactory.ParseStatement($"var _giral_type = {replaced.ToFullString()};");
+                    if (model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) && specModel is not null)
+                    {
+                        var specDecl = specStmt as LocalDeclarationStatementSyntax;
+                        var specInit = specDecl?.Declaration.Variables[0].Initializer?.Value;
+                        if (specInit is not null)
+                        {
+                            var specInfo = specModel.GetTypeInfo(specInit, ct);
+                            var resolved = specInfo.Type ?? specInfo.ConvertedType;
+                            if (resolved is { TypeKind: not TypeKind.Error } && !ContainsUnresolvedType(resolved))
+                                return resolved;
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static ITypeSymbol ResolveTargetBindingValueType(
+        InvocationExpressionSyntax fromInvocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        var currentVal = method.ContainingType.TypeArguments[method.ContainingType.TypeArguments.Length - 1];
+        if (!ContainsUnresolvedType(currentVal))
+            return currentVal;
+
+        if (fromInvocation.Expression is MemberAccessExpressionSyntax { Expression: var receiverExpr } &&
+            UnwrapParentheses(receiverExpr) is InvocationExpressionSyntax bindInvocation)
+        {
+            var args = bindInvocation.ArgumentList.Arguments;
+            if (args.Count == 2)
+            {
+                var targetType = ResolveExpressionType(args[0].Expression, bindInvocation, model, blueprintLookup, ct);
+                if (TryExtractTargetProperty(args[1].Expression, targetType, model, ct, out var property, out _))
+                    return property!.Type;
+            }
+        }
+
+        return currentVal;
+    }
+
+    private static INamedTypeSymbol? ResolveValidationReceiverBuilderType(
+        InvocationExpressionSyntax validationInvocation,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        SyntaxNode? current = validationInvocation;
+        while (current is InvocationExpressionSyntax inv &&
+               inv.Expression is MemberAccessExpressionSyntax { Expression: var recvExpr })
+        {
+            var unwrapped = UnwrapParentheses(recvExpr);
+            var recvType = model.GetTypeInfo(unwrapped, ct).Type as INamedTypeSymbol;
+            if (recvType is not null && !ContainsUnresolvedType(recvType) &&
+                recvType.OriginalDefinition.MetadataName == "BindingBuilder`2")
+                return recvType;
+
+            if (unwrapped is InvocationExpressionSyntax inner &&
+                inner.Expression is MemberAccessExpressionSyntax { Name: IdentifierNameSyntax id } &&
+                id.Identifier.ValueText == "From")
+            {
+                var innerInfo = model.GetSymbolInfo(inner, ct);
+                var innerMethod = innerInfo.Symbol as IMethodSymbol ??
+                                  innerInfo.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault(m =>
+                                      m.OriginalDefinition.ContainingNamespace?.ToDisplayString() == "Giral" &&
+                                      m.Name == "From");
+                if (innerMethod is not null)
+                {
+                    var isImplicit = innerMethod.ContainingType.OriginalDefinition.MetadataName == "TargetBinding`2";
+                    var srcVal = innerMethod.TypeArguments[isImplicit ? 0 : 1];
+                    var tgtVal = ResolveTargetBindingValueType(inner, innerMethod, model, blueprintLookup, ct);
+                    var builderDef = model.Compilation.GetTypeByMetadataName("Giral.BindingBuilder`2");
+                    if (builderDef is not null && !ContainsUnresolvedType(srcVal) && !ContainsUnresolvedType(tgtVal))
+                        return builderDef.Construct(srcVal, tgtVal);
+                }
+            }
+            current = unwrapped;
+        }
+        return null;
+    }
+
+    private static INamedTypeSymbol ComputeTargetBindingReturnType(
+        IMethodSymbol bindMethod,
+        ITypeSymbol targetValType,
+        Compilation compilation)
+    {
+        var containingMeta = bindMethod.ContainingType.OriginalDefinition.MetadataName;
+        if (containingMeta is "View`2" or "BindingScope`1")
+        {
+            var vmType = bindMethod.ContainingType.TypeArguments[containingMeta == "View`2" ? 1 : 0];
+            return compilation.GetTypeByMetadataName("Giral.TargetBinding`2")!.Construct(vmType, targetValType);
+        }
+        return compilation.GetTypeByMetadataName("Giral.TargetBinding`1")!.Construct(targetValType);
+    }
+
+    private static INamedTypeSymbol ConstructTargetBindingType(
+        IMethodSymbol method,
+        ITypeSymbol sourceType,
+        ITypeSymbol targetValType,
+        bool isImplicitSource,
+        Compilation compilation)
+    {
+        if (isImplicitSource)
+            return compilation.GetTypeByMetadataName("Giral.TargetBinding`2")!.Construct(sourceType, targetValType);
+        return compilation.GetTypeByMetadataName("Giral.TargetBinding`1")!.Construct(targetValType);
+    }
+
+    private static bool ContainsUnresolvedType(ITypeSymbol type)
+    {
+        if (type.TypeKind is TypeKind.Error or TypeKind.TypeParameter)
+            return true;
+        if (type is IArrayTypeSymbol array)
+            return ContainsUnresolvedType(array.ElementType);
+        if (type is INamedTypeSymbol named)
+        {
+            foreach (var arg in named.TypeArguments)
+            {
+                if (ContainsUnresolvedType(arg))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static PropertyDefinitionInfo? FindPropertyDefinition(IPropertySymbol property, Compilation compilation)
+    {
+        var containingType = property.ContainingType;
+        var expectedFieldName = property.Name + "PropertyDefinition";
+
+        for (var current = containingType; current is not null; current = current.BaseType)
+        {
+            var field = current.GetMembers(expectedFieldName).OfType<IFieldSymbol>().FirstOrDefault(f => f.IsStatic);
+            if (field?.Type is INamedTypeSymbol { Name: "Property", Arity: 2 } propType &&
+                propType.ContainingNamespace?.ToDisplayString() == "GObject")
+            {
+                return new PropertyDefinitionInfo(current, expectedFieldName, propType.TypeArguments[0]);
+            }
+        }
+
+        foreach (var iface in containingType.AllInterfaces)
+        {
+            var field = iface.GetMembers(expectedFieldName).OfType<IFieldSymbol>().FirstOrDefault(f => f.IsStatic);
+            if (field?.Type is INamedTypeSymbol { Name: "Property", Arity: 2 } propType &&
+                propType.ContainingNamespace?.ToDisplayString() == "GObject")
+            {
+                return new PropertyDefinitionInfo(iface, expectedFieldName, propType.TypeArguments[0]);
+            }
+        }
+
+        var componentPropAttr = compilation.GetTypeByMetadataName("Giral.ComponentPropertyAttribute");
+        if (componentPropAttr is not null &&
+            property.GetAttributes().Any(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, componentPropAttr)))
+        {
+            return new PropertyDefinitionInfo(containingType, expectedFieldName, property.Type);
+        }
+
+        return null;
+    }
+
+    private static FluentChainInfo AnalyzeFluentChain(InvocationExpressionSyntax start, SemanticModel model, CancellationToken ct)
+    {
+        var twoWay = false;
+        var oneWay = false;
+        var oneTime = false;
+        var oneWayToSource = false;
+        var hasFrom = false;
+        var endsCleanly = false;
+
+        SyntaxNode current = start;
+        while (current.Parent is MemberAccessExpressionSyntax { Parent: InvocationExpressionSyntax outer } member &&
+               ReferenceEquals(member.Expression, current))
+        {
+            var methodName = (model.GetSymbolInfo(outer, ct).Symbol as IMethodSymbol)?.Name ??
+                             (outer.Expression as MemberAccessExpressionSyntax)?.Name.Identifier.ValueText;
+            switch (methodName)
+            {
+                case "TwoWay":
+                    twoWay = true;
+                    break;
+                case "OneWay":
+                    oneWay = true;
+                    break;
+                case "OneTime":
+                    oneTime = true;
+                    break;
+                case "OneWayToSource":
+                    oneWayToSource = true;
+                    break;
+                case "From":
+                case "FromConstant":
+                case "FromAsync":
+                    hasFrom = true;
+                    break;
+            }
+            current = outer;
+        }
+
+        if (current.Parent is ExpressionStatementSyntax ||
+            (current is InvocationExpressionSyntax lastInv &&
+             (((model.GetSymbolInfo(lastInv, ct).Symbol as IMethodSymbol)?.Name ??
+               (lastInv.Expression as MemberAccessExpressionSyntax)?.Name.Identifier.ValueText) == "Connect")))
+        {
+            endsCleanly = true;
+        }
+
+        return new FluentChainInfo(twoWay, oneWay, oneTime, oneWayToSource, hasFrom, endsCleanly);
+    }
+
+    private static bool IsMethodSignatureAccessible(IMethodSymbol method, Compilation compilation)
+    {
+        if (!IsAccessible(method.ContainingType, compilation))
+            return false;
+        if (!IsAccessible(method.ReturnType, compilation))
+            return false;
+        foreach (var typeArg in method.TypeArguments)
+        {
+            if (!IsAccessible(typeArg, compilation))
+                return false;
+        }
+        foreach (var p in method.Parameters)
+        {
+            if (!IsAccessible(p.Type, compilation))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool IsAccessible(ITypeSymbol type, Compilation compilation)
+    {
+        if (type is IArrayTypeSymbol array)
+            return IsAccessible(array.ElementType, compilation);
+        if (type is IPointerTypeSymbol pointer)
+            return IsAccessible(pointer.PointedAtType, compilation);
+        if (type is ITypeParameterSymbol)
+            return true;
+
+        if (!compilation.IsSymbolAccessibleWithin(type, compilation.Assembly))
+            return false;
+
+        if (type is INamedTypeSymbol named)
+        {
+            if (named.ContainingType is not null && !IsAccessible(named.ContainingType, compilation))
+                return false;
+            foreach (var arg in named.TypeArguments)
+            {
+                if (!IsAccessible(arg, compilation))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static ExpressionSyntax UnwrapParentheses(ExpressionSyntax expr)
+    {
+        while (true)
+        {
+            if (expr is ParenthesizedExpressionSyntax paren)
+                expr = paren.Expression;
+            else if (expr is PostfixUnaryExpressionSyntax postfix &&
+                     postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression))
+                expr = postfix.Operand;
+            else
+                break;
+        }
+        return expr;
+    }
+
+    private static string Literal(string value) => SymbolDisplay.FormatLiteral(value, true);
+    private static string BoolLiteral(bool value) => value ? "true" : "false";
+    private static string Escape(string name) =>
+        SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None || SyntaxFacts.GetContextualKeywordKind(name) != SyntaxKind.None
+            ? "@" + name
+            : name;
+
+    private const string SitePlaceholder = "__INDEX__";
+
+    private static void EmitAll(SourceProductionContext context, ImmutableArray<SiteItem> items)
+    {
+        var anyCode = false;
+        foreach (var item in items)
+        {
+            if (item.DiagnosticDescriptor is not null)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(
+                    item.DiagnosticDescriptor,
+                    item.DiagnosticLocation,
+                    item.ErrorMessage));
+            }
+            else if (item.CodeText is not null)
+            {
+                anyCode = true;
+            }
+        }
+
+        if (!anyCode)
+            return;
+
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated />");
+        sb.AppendLine("#nullable enable");
+        sb.AppendLine("namespace System.Runtime.CompilerServices");
+        sb.AppendLine("{");
+        sb.AppendLine("    [global::System.AttributeUsage(global::System.AttributeTargets.Method, AllowMultiple = true)]");
+        sb.AppendLine("    file sealed class InterceptsLocationAttribute(int version, string data) : global::System.Attribute");
+        sb.AppendLine("    {");
+        sb.AppendLine("        public int Version { get; } = version;");
+        sb.AppendLine("        public string Data { get; } = data;");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("namespace Giral.Generated");
+        sb.AppendLine("{");
+        sb.AppendLine("    internal static class BindingInterceptors");
+        sb.AppendLine("    {");
+
+        var index = 0;
+        foreach (var item in items)
+        {
+            if (item.CodeText is null)
+                continue;
+            sb.Append(item.CodeText.Replace(SitePlaceholder, index.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            index++;
+        }
+
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+
+        context.AddSource("Giral.Bindings.g.cs", SourceText.From(sb.ToString(), Encoding.UTF8));
+    }
+
+    private enum InvocationKind
+    {
+        None,
+        BindTarget,
+        ValidationTo,
+        SourceSingle,
+        SourceAsync,
+        SourceMulti2,
+        SourceMulti3
+    }
+
+    private readonly struct PropertyDefinitionInfo
+    {
+        public PropertyDefinitionInfo(INamedTypeSymbol ownerType, string fieldName, ITypeSymbol valueType)
+        {
+            OwnerType = ownerType;
+            FieldName = fieldName;
+            ValueType = valueType;
+        }
+
+        public INamedTypeSymbol OwnerType { get; }
+        public string FieldName { get; }
+        public ITypeSymbol ValueType { get; }
+    }
+
+    private readonly struct FluentChainInfo
+    {
+        public FluentChainInfo(
+            bool explicitTwoWay,
+            bool explicitOneWay,
+            bool explicitOneTime,
+            bool explicitOneWayToSource,
+            bool hasFromInChain,
+            bool endsAsStatementOrConnect)
+        {
+            ExplicitTwoWay = explicitTwoWay;
+            ExplicitOneWay = explicitOneWay;
+            ExplicitOneTime = explicitOneTime;
+            ExplicitOneWayToSource = explicitOneWayToSource;
+            HasFromInChain = hasFromInChain;
+            EndsAsStatementOrConnect = endsAsStatementOrConnect;
+        }
+
+        public bool ExplicitTwoWay { get; }
+        public bool ExplicitOneWay { get; }
+        public bool ExplicitOneTime { get; }
+        public bool ExplicitOneWayToSource { get; }
+        public bool HasFromInChain { get; }
+        public bool EndsAsStatementOrConnect { get; }
+
+        public string ModeLabel => ExplicitTwoWay ? "TwoWay()" :
+            ExplicitOneWayToSource ? "OneWayToSource()" :
+            ExplicitOneTime ? "OneTime()" : "OneWay()";
+    }
+
+    private sealed class ChainStep
+    {
+        public ChainStep(IPropertySymbol property) => Property = property;
+        public IPropertySymbol Property { get; }
+    }
+
+    private sealed class PropertyChain
+    {
+        public PropertyChain(List<ChainStep> steps) => Steps = steps;
+        public List<ChainStep> Steps { get; }
+    }
+
+    private sealed class SourceAnalysis
+    {
+        public SourceAnalysis(
+            bool IsSinglePath,
+            bool IsSingleHop,
+            bool IsWritablePath,
+            string? NonWritableReason,
+            bool RequiresConcreteTypes,
+            ITypeSymbol? InaccessibleType,
+            bool ObserveWholeRoot,
+            List<PropertyChain> Chains)
+        {
+            this.IsSinglePath = IsSinglePath;
+            this.IsSingleHop = IsSingleHop;
+            this.IsWritablePath = IsWritablePath;
+            this.NonWritableReason = NonWritableReason;
+            this.RequiresConcreteTypes = RequiresConcreteTypes;
+            this.InaccessibleType = InaccessibleType;
+            this.ObserveWholeRoot = ObserveWholeRoot;
+            this.Chains = Chains;
+        }
+
+        public bool IsSinglePath { get; }
+        public bool IsSingleHop { get; }
+        public bool IsWritablePath { get; }
+        public string? NonWritableReason { get; }
+        public bool RequiresConcreteTypes { get; }
+        public ITypeSymbol? InaccessibleType { get; }
+        public bool ObserveWholeRoot { get; }
+        public List<PropertyChain> Chains { get; }
+    }
+
+    private sealed class SiteItem
+    {
+        private SiteItem(string? codeText, DiagnosticDescriptor? descriptor, Location? location, string? errorMessage)
+        {
+            CodeText = codeText;
+            DiagnosticDescriptor = descriptor;
+            DiagnosticLocation = location;
+            ErrorMessage = errorMessage;
+        }
+
+        public string? CodeText { get; }
+        public DiagnosticDescriptor? DiagnosticDescriptor { get; }
+        public Location? DiagnosticLocation { get; }
+        public string? ErrorMessage { get; }
+
+        public static SiteItem Code(string codeText) => new(codeText, null, null, null);
+        public static SiteItem Error(DiagnosticDescriptor descriptor, Location location, string message) =>
+            new(null, descriptor, location, message);
+    }
+}

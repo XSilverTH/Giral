@@ -9,22 +9,26 @@
     <GiralNativeModelsEnabled Condition="'$(GiralNativeModels)' == 'true' and '$(GiralBlueprint)' == 'true'">true</GiralNativeModelsEnabled>
     <GiralGirCompiler Condition="'$(GiralGirCompiler)' == ''">g-ir-compiler</GiralGirCompiler>
     <AllowUnsafeBlocks Condition="'$(GiralBlueprint)' == 'true'">true</AllowUnsafeBlocks>
+    <InterceptorsNamespaces>$(InterceptorsNamespaces);Giral.Generated</InterceptorsNamespaces>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(GiralBlueprint)' == 'true' and '$(DesignTimeBuild)' == 'true' and '$(TargetFramework)' != '' and '$(GeneratedMSBuildEditorConfigFile)' == '$(IntermediateOutputPath)$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig'">
     <GeneratedMSBuildEditorConfigFile>$(IntermediateOutputPath)giral/design-time/$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig</GeneratedMSBuildEditorConfigFile>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != ''">
-    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj"
-                      ReferenceOutputAssembly="false"
-                      GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun"
-                      Condition="Exists('$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj')" />
+  <ItemGroup Condition="'$(TargetFramework)' != '' and '$(MSBuildProjectName)' != 'Giral' and '$(MSBuildProjectName)' != 'Giral.Adwaita' and '$(MSBuildProjectName)' != 'Giral.Build' and '$(MSBuildProjectName)' != 'Giral.Generator' and '$(MSBuildProjectName)' != 'Giral.Templates'">
     <ProjectReference Include="$(MSBuildThisFileDirectory)../src/Giral.Generator/Giral.Generator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false"
                       GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun"
                       Condition="Exists('$(MSBuildThisFileDirectory)../src/Giral.Generator/Giral.Generator.csproj')" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != ''">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun"
+                      Condition="Exists('$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj')" />
     <GiralBlueprintFile Include="**/*.blp"
                         Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
                         Condition="'@(GiralBlueprintFile)' == ''" />
