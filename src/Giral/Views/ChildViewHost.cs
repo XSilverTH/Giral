@@ -55,7 +55,7 @@ public sealed class ChildViewHost : IAsyncDisposable
             {
                 var view = ActivatorUtilities.CreateInstance<T>(ownerContext.Services);
                 candidate.View = view;
-                view.AttachContext(ownerContext.WithLifetime(viewLifetime));
+                view.AttachContext(ownerContext.WithLifetime(viewLifetime).With(this));
                 ownerContext.Dispatcher.VerifyAccess();
                 linked.Token.ThrowIfCancellationRequested();
 

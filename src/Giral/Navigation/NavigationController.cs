@@ -257,7 +257,7 @@ public sealed class NavigationController : IAsyncDisposable
             else
             {
                 entry.Lifetime = hostLifetime.CreateChild();
-                var viewContext = context.WithLifetime(entry.Lifetime);
+                var viewContext = context.WithLifetime(entry.Lifetime).With(this);
                 entry.View = entry.CreateView(viewContext);
                 entry.View.AttachContext(viewContext);
                 entry.Root = entry.View.CreateRoot() ?? throw new InvalidOperationException("A managed view returned a null root widget.");
