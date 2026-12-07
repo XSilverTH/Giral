@@ -8,7 +8,7 @@ public interface IUiDispatcher
     Task InvokeAsync(Action action, CancellationToken cancellationToken = default);
 }
 
-internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
+internal sealed class UiDispatcher(ErrorReporter reporter) : IUiDispatcher
 {
     private const int BatchSize = 64;
     private readonly Thread uiThread = Thread.CurrentThread;
@@ -32,7 +32,7 @@ internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
         Enqueue(new Work(() =>
         {
             if (IsAccepting())
-                RunGuarded(action);
+                RunGuarded(action, "Post");
         }), applicationWork: true);
     }
 
@@ -108,14 +108,16 @@ internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
         }
 
         while (TryTake(out var work))
-            work.Drop?.Invoke();
-
+        {
+            try { work.Drop?.Invoke(); }
+            catch (Exception ex) { reporter.Report(ex, ErrorSubsystem.Dispatcher, "Seal", ErrorPhase.Shutdown); }
+        }
     }
 
-    internal void Defer(Action action)
+    internal void Defer(Action action, string operation = "Defer")
     {
         ArgumentNullException.ThrowIfNull(action);
-        Enqueue(new Work(() => RunGuarded(action)), applicationWork: false);
+        Enqueue(new Work(() => RunGuarded(action, operation)), applicationWork: false);
     }
 
     private bool IsAccepting()
@@ -143,13 +145,28 @@ internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
 
     private bool Pump()
     {
-        for (var i = 0; i < BatchSize && TryTake(out var work); i++)
-            work.Run();
-
-        lock (gate)
+        try
         {
-            scheduled = queue.Count > 0;
-            return scheduled;
+            for (var i = 0; i < BatchSize && TryTake(out var work); i++)
+            {
+                try { work.Run(); }
+                catch (Exception ex) { reporter.Report(ex, ErrorSubsystem.Dispatcher, "Pump", ErrorPhase.Execution); }
+            }
+
+            lock (gate)
+            {
+                scheduled = queue.Count > 0;
+                return scheduled;
+            }
+        }
+        catch (Exception ex)
+        {
+            reporter.Report(ex, ErrorSubsystem.Dispatcher, "Pump", ErrorPhase.Execution);
+            lock (gate)
+            {
+                scheduled = queue.Count > 0;
+                return scheduled;
+            }
         }
     }
 
@@ -159,7 +176,7 @@ internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
             return queue.TryDequeue(out work!);
     }
 
-    private void RunGuarded(Action action)
+    private void RunGuarded(Action action, string operation)
     {
         try
         {
@@ -168,8 +185,7 @@ internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
         }
         catch (Exception ex)
         {
-            try { report(ex); }
-            catch { }
+            reporter.Report(ex, ErrorSubsystem.Dispatcher, operation, ErrorPhase.Execution);
         }
     }
 
@@ -185,7 +201,7 @@ internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
         {
             try
             {
-                dispatcher.Defer(() => d(state));
+                dispatcher.Defer(() => d(state), "PostContinuation");
             }
             catch (InvalidOperationException ex)
             {
@@ -200,9 +216,6 @@ internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
         }
     }
 
-    private void ReportLateContinuation(Exception ex)
-    {
-        try { report(ex); }
-        catch { }
-    }
+    private void ReportLateContinuation(Exception ex) =>
+        reporter.Report(ex, ErrorSubsystem.Dispatcher, "LateContinuation", ErrorPhase.Shutdown);
 }

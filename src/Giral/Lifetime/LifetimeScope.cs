@@ -11,7 +11,7 @@ public sealed class LifetimeScope : IAsyncDisposable
 
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
     private readonly LifetimeScope? parent;
-    private readonly Action<Exception>? errorHandler;
+    private readonly ErrorReporter reporter;
     private readonly object gate = new();
     private readonly CancellationTokenSource cancellationSource;
     private readonly CancellationToken cancellationToken;
@@ -25,13 +25,18 @@ public sealed class LifetimeScope : IAsyncDisposable
     private DisposalState? disposal;
 
     public LifetimeScope()
-        : this((Action<Exception>?)null)
+        : this((ErrorReporter?)null)
     {
     }
 
-    public LifetimeScope(Action<Exception>? errorHandler)
+    public LifetimeScope(Action<ErrorReport>? errorHandler)
+        : this(errorHandler is null ? null : ErrorReporter.FromHandler(errorHandler))
     {
-        this.errorHandler = errorHandler;
+    }
+
+    internal LifetimeScope(ErrorReporter? reporter)
+    {
+        this.reporter = reporter ?? ErrorReporter.CurrentOrFallback;
         cancellationSource = new CancellationTokenSource();
         cancellationToken = cancellationSource.Token;
     }
@@ -39,7 +44,7 @@ public sealed class LifetimeScope : IAsyncDisposable
     private LifetimeScope(LifetimeScope parent)
     {
         this.parent = parent;
-        errorHandler = parent.errorHandler;
+        reporter = parent.reporter;
         parent.VerifyAccess();
         lock (parent.gate)
         {
@@ -119,7 +124,14 @@ public sealed class LifetimeScope : IAsyncDisposable
         }
     }
 
-    public void Run(Func<CancellationToken, Task> operation)
+    public void Run(Func<CancellationToken, Task> operation) =>
+        Run(operation, ErrorSubsystem.Lifetime, "Run");
+
+    internal void Run(
+        Func<CancellationToken, Task> operation,
+        ErrorSubsystem subsystem,
+        string operationName,
+        string? context = null)
     {
         ArgumentNullException.ThrowIfNull(operation);
         VerifyAccess();
@@ -140,7 +152,7 @@ public sealed class LifetimeScope : IAsyncDisposable
         {
             task = operation(cancellationToken) ?? throw new InvalidOperationException("A lifetime operation returned a null task.");
         }
-        catch (OperationCanceledException ex) when (IsOwnCancellation(ex))
+        catch (OperationCanceledException ex) when (IsExpectedCancellation(ex))
         {
             task = Task.CompletedTask;
         }
@@ -153,28 +165,18 @@ public sealed class LifetimeScope : IAsyncDisposable
             CurrentExecution.Value = previousExecution;
         }
 
-        _ = Track(task, trackedWork);
+        _ = Track(task, trackedWork, subsystem, operationName, context);
     }
 
-    internal void Report(Exception error)
+    internal void Report(
+        Exception error,
+        ErrorSubsystem subsystem = ErrorSubsystem.Lifetime,
+        string operation = "Operation",
+        ErrorPhase phase = ErrorPhase.Execution,
+        string? context = null)
     {
         ArgumentNullException.ThrowIfNull(error);
-        if (errorHandler is not null)
-        {
-            try
-            {
-                errorHandler(error);
-                return;
-            }
-            catch (Exception handlerError)
-            {
-                try { Console.Error.WriteLine($"{error}\nError handler failed: {handlerError}"); }
-                catch { }
-                return;
-            }
-        }
-        try { Console.Error.WriteLine(error); }
-        catch { }
+        reporter.Report(error, subsystem, operation, phase, context);
     }
 
     /// <summary>
@@ -185,9 +187,17 @@ public sealed class LifetimeScope : IAsyncDisposable
     public void Retire()
     {
         VerifyAccess();
-        var plan = PrepareRetire();
+        var plan = PrepareRetire(awaitedByCaller: false);
         if (plan is not null)
-            StartDrain(plan, observeUnhandledFailures: true);
+            StartDrain(plan);
+    }
+
+    internal void RetireSupervised()
+    {
+        VerifyAccess();
+        var plan = PrepareRetire(awaitedByCaller: true);
+        if (plan is not null)
+            StartDrain(plan);
     }
 
     public ValueTask DisposeAsync()
@@ -199,22 +209,22 @@ public sealed class LifetimeScope : IAsyncDisposable
             throw new InvalidOperationException(
                 "Cannot await disposal of a LifetimeScope from within an operation it tracks; call Retire() instead.");
 
-        var plan = PrepareRetire();
+        var plan = PrepareRetire(awaitedByCaller: true);
         var state = disposal!;
         state.AwaitedByCaller = true;
         if (plan is not null)
-            StartDrain(plan, observeUnhandledFailures: false);
+            StartDrain(plan);
         return new ValueTask(state.Completion.Task);
     }
 
     internal ValueTask WaitForCompletionAsync()
     {
         VerifyAccess();
-        var plan = PrepareRetire();
+        var plan = PrepareRetire(awaitedByCaller: true);
         var state = disposal!;
         state.AwaitedByCaller = true;
         if (plan is not null)
-            StartDrain(plan, observeUnhandledFailures: false);
+            StartDrain(plan);
         return new ValueTask(state.Completion.Task);
     }
 
@@ -238,13 +248,15 @@ public sealed class LifetimeScope : IAsyncDisposable
         return false;
     }
 
-    private List<RetireNode>? PrepareRetire()
+    private List<RetireNode>? PrepareRetire(bool awaitedByCaller)
     {
         if (disposal is not null)
             return null;
 
         var plan = new List<RetireNode>();
-        CollectActiveSubtree(this, plan);
+        var rootState = CollectActiveSubtree(this, plan, hasParentInPlan: false);
+        if (awaitedByCaller)
+            rootState.AwaitedByCaller = true;
 
         // Cancel descendants before ancestors while the entire subtree is already marked retired.
         for (var i = 0; i < plan.Count; i++)
@@ -260,14 +272,18 @@ public sealed class LifetimeScope : IAsyncDisposable
         return plan;
     }
 
-    private static DisposalState CollectActiveSubtree(LifetimeScope scope, List<RetireNode> plan)
+    private static DisposalState CollectActiveSubtree(LifetimeScope scope, List<RetireNode> plan, bool hasParentInPlan)
     {
         LifetimeScope[] snapshotChildren;
         DisposalState state;
         lock (scope.gate)
         {
             if (scope.disposal is not null)
+            {
+                if (hasParentInPlan)
+                    scope.disposal.AwaitedByParent = true;
                 return scope.disposal;
+            }
 
             scope.active = false;
             scope.retired = true;
@@ -277,6 +293,8 @@ public sealed class LifetimeScope : IAsyncDisposable
                 scope.retires.ToArray(),
                 scope.releases.ToArray(),
                 scope.work.ToArray());
+            if (hasParentInPlan)
+                state.AwaitedByParent = true;
             scope.disposal = state;
             scope.retires.Clear();
             scope.releases.Clear();
@@ -284,24 +302,22 @@ public sealed class LifetimeScope : IAsyncDisposable
 
         var childDisposals = new DisposalState[snapshotChildren.Length];
         for (var i = 0; i < snapshotChildren.Length; i++)
-            childDisposals[i] = CollectActiveSubtree(snapshotChildren[i], plan);
+            childDisposals[i] = CollectActiveSubtree(snapshotChildren[i], plan, hasParentInPlan: true);
         state.ChildDisposals = childDisposals;
 
         plan.Add(new RetireNode(scope, state));
         return state;
     }
 
-    private static void StartDrain(List<RetireNode> plan, bool observeUnhandledFailures)
+    private static void StartDrain(List<RetireNode> plan)
     {
-        // Note: start children before parent; synchronous scopes complete bottom-up immediately.
+        // Start children before parent; synchronous scopes complete bottom-up immediately.
         for (var i = 0; i < plan.Count; i++)
         {
             var node = plan[i];
             if (node.State.DrainStarted)
                 continue;
             node.State.DrainStarted = true;
-            if (observeUnhandledFailures)
-                node.State.AwaitedByCaller = false;
             _ = node.Scope.CompleteDisposalAsync(node.State);
         }
     }
@@ -314,7 +330,7 @@ public sealed class LifetimeScope : IAsyncDisposable
             var pending = new Task[pendingCount];
             for (var i = 0; i < state.ChildDisposals.Length; i++)
             {
-                state.ChildDisposals[i].AwaitedByCaller = true;
+                state.ChildDisposals[i].AwaitedByParent = true;
                 pending[i] = state.ChildDisposals[i].Completion.Task;
             }
             Array.Copy(state.Work, 0, pending, state.ChildDisposals.Length, state.Work.Length);
@@ -372,11 +388,11 @@ public sealed class LifetimeScope : IAsyncDisposable
                 : new AggregateException(state.Failures);
             state.Failures.Clear();
             state.Completion.TrySetException(error);
-            if (!state.AwaitedByCaller && !state.Reported)
+            if (!state.AwaitedByCaller && !state.AwaitedByParent && !state.Reported)
             {
                 state.Reported = true;
                 _ = state.Completion.Task.Exception;
-                Report(error);
+                Report(error, ErrorSubsystem.Lifetime, "Retire", ErrorPhase.Teardown);
             }
         }
         else
@@ -413,14 +429,19 @@ public sealed class LifetimeScope : IAsyncDisposable
         state.Retires = [];
     }
 
-    private async Task Track(Task task, TaskCompletionSource<bool> trackedWork)
+    private async Task Track(
+        Task task,
+        TaskCompletionSource<bool> trackedWork,
+        ErrorSubsystem subsystem,
+        string operationName,
+        string? context)
     {
         try
         {
             await task.ConfigureAwait(true);
         }
-        catch (OperationCanceledException ex) when (IsOwnCancellation(ex)) { }
-        catch (Exception ex) { Report(ex); }
+        catch (OperationCanceledException ex) when (IsExpectedCancellation(ex)) { }
+        catch (Exception ex) { Report(ex, subsystem, operationName, ErrorPhase.Execution, context); }
         finally
         {
             lock (gate)
@@ -429,8 +450,11 @@ public sealed class LifetimeScope : IAsyncDisposable
         }
     }
 
-    private bool IsOwnCancellation(OperationCanceledException error) =>
-        cancellationToken.IsCancellationRequested && error.CancellationToken == cancellationToken;
+    private bool IsExpectedCancellation(OperationCanceledException error) =>
+        cancellationToken.IsCancellationRequested &&
+        (error.CancellationToken == cancellationToken ||
+         !error.CancellationToken.CanBeCanceled ||
+         error.CancellationToken.IsCancellationRequested);
 
     private void RemoveRetire(CallbackEntry entry)
     {
@@ -475,6 +499,7 @@ public sealed class LifetimeScope : IAsyncDisposable
         public bool Prepared { get; set; }
         public bool DrainStarted { get; set; }
         public bool AwaitedByCaller { get; set; }
+        public bool AwaitedByParent { get; set; }
         public bool Reported { get; set; }
     }
 

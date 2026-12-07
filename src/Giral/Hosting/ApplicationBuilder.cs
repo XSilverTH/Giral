@@ -6,6 +6,7 @@ namespace Giral;
 public sealed class ApplicationBuilder
 {
     private Func<IServiceProvider, IWindowSource>? windowFactory;
+    private readonly ErrorHandlingBuilder errorHandling = new();
 
     public ApplicationBuilder(string applicationId, string[] args, Func<string, Gio.ApplicationFlags, Gtk.Application> factory)
     {
@@ -29,7 +30,7 @@ public sealed class ApplicationBuilder
     internal ApplicationMetadata Metadata { get; private set; }
     internal Func<ViewContext, CancellationToken, Task>? Startup { get; private set; }
     internal Func<ViewContext, Task>? Shutdown { get; private set; }
-    internal Action<Exception>? ErrorHandler { get; private set; }
+    internal ErrorHandlingBuilder ErrorHandling => errorHandling;
     internal Gio.ApplicationFlags Flags { get; private set; }
 
     public ApplicationBuilder UseMainWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
@@ -68,10 +69,17 @@ public sealed class ApplicationBuilder
         return this;
     }
 
-    public ApplicationBuilder UseErrorHandler(Action<Exception> handler)
+    public ApplicationBuilder UseErrorHandler(Action<ErrorReport> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        ErrorHandler = handler;
+        errorHandling.OnError(handler);
+        return this;
+    }
+
+    public ApplicationBuilder UseErrorHandling(Action<ErrorHandlingBuilder> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        configure(errorHandling);
         return this;
     }
 
