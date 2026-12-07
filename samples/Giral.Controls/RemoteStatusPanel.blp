@@ -1,0 +1,15 @@
+using Gtk 4.0;
+
+Gtk.Box remote_status_root {
+  orientation: horizontal;
+  spacing: 6;
+
+  Gtk.Label status_label {
+    label: "Remote";
+  }
+
+  Gtk.Button action_button {
+    label: "Remote Ping";
+    clicked => $OnActionClicked();
+  }
+}

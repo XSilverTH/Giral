@@ -1,0 +1,13 @@
+using Gtk 4.0;
+using GiralControls 1.0;
+
+template $GiralGiralControlsNativeHostCard : Gtk.Box {
+  orientation: vertical;
+  spacing: 4;
+
+  Gtk.Label heading {
+    label: "Native Template Card";
+  }
+
+  GiralControls.RemoteStatusPanel {}
+}
