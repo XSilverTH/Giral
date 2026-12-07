@@ -11,28 +11,64 @@ internal static class NativeModelSchema
 {
     private static readonly SymbolDisplayFormat ModelTypeFormat = SymbolDisplayFormat.FullyQualifiedFormat;
 
-    internal static IReadOnlyList<ModelContract> Read(Compilation compilation)
+    internal static IReadOnlyList<ModelContract> Read(Compilation compilation, string? defaultNamespaceOverride = null)
     {
         var models = new List<ModelContract>();
         foreach (var attribute in compilation.Assembly.GetAttributes())
         {
             if (attribute.AttributeClass?.ToDisplayString() != "Giral.ProjectModelAttribute")
                 continue;
-            if (attribute.ApplicationSyntaxReference is null || attribute.ConstructorArguments.Length != 3)
-                throw new InvalidOperationException("Giral.ProjectModelAttribute must have a source location and constructor arguments (model type, namespace, name).");
 
-            var location = attribute.ApplicationSyntaxReference.GetSyntax().GetLocation();
-            var modelType = attribute.ConstructorArguments[0].Value as INamedTypeSymbol;
-            var modelNamespace = attribute.ConstructorArguments[1].Value as string;
-            var modelName = attribute.ConstructorArguments[2].Value as string;
-            if (modelType is null || modelNamespace is null || modelName is null)
-                throw Error(location, "Giral.ProjectModelAttribute requires a model type, namespace, and name.");
-            if (modelType.TypeKind != TypeKind.Class || modelType.IsStatic)
-                throw Error(location, "Giral.ProjectModelAttribute requires a non-static class model type.");
-            if (!IsIdentifier(modelNamespace) || !IsIdentifier(modelName))
-                throw Error(location, "Giral.ProjectModelAttribute namespace and name must be ASCII identifiers beginning with an uppercase letter.");
+            var location = attribute.ApplicationSyntaxReference?.GetSyntax().GetLocation();
+            if (attribute.ConstructorArguments.Length != 3 ||
+                attribute.ConstructorArguments[0].Value is not INamedTypeSymbol modelType)
+                throw Error(location, "Assembly-level [Giral.ProjectModel] requires (modelType, namespace, name).");
 
-            models.Add(new ModelContract(modelNamespace, modelName, modelType.ToDisplayString(ModelTypeFormat), ReadProperties(modelType)));
+            var explicitNamespace = attribute.ConstructorArguments[1].Value as string
+                ?? GetNamedString(attribute, "ModelNamespace")
+                ?? GetNamedString(attribute, "NativeNamespace");
+            var explicitName = attribute.ConstructorArguments[2].Value as string
+                ?? GetNamedString(attribute, "ModelName")
+                ?? GetNamedString(attribute, "NativeName");
+            AddModel(models, modelType, explicitNamespace, explicitName, compilation, defaultNamespaceOverride, location);
+        }
+
+        foreach (var modelType in NativeComponentSchema.GetTypesRecursively(compilation.Assembly.GlobalNamespace))
+        {
+            foreach (var attribute in modelType.GetAttributes())
+            {
+                if (attribute.AttributeClass?.ToDisplayString() != "Giral.ProjectModelAttribute")
+                    continue;
+
+                var location = attribute.ApplicationSyntaxReference?.GetSyntax().GetLocation() ?? modelType.Locations.FirstOrDefault();
+                string? explicitNamespace = null;
+                string? explicitName = null;
+                switch (attribute.ConstructorArguments.Length)
+                {
+                    case 0:
+                        break;
+                    case 1:
+                        explicitName = attribute.ConstructorArguments[0].Value as string;
+                        break;
+                    case 2:
+                        explicitNamespace = attribute.ConstructorArguments[0].Value as string;
+                        explicitName = attribute.ConstructorArguments[1].Value as string;
+                        break;
+                    case 3:
+                        if (attribute.ConstructorArguments[0].Value is INamedTypeSymbol ctorType &&
+                            !SymbolEqualityComparer.Default.Equals(ctorType, modelType))
+                            throw Error(location, $"[Giral.ProjectModel] on '{modelType.Name}' cannot target a different type '{ctorType.Name}'.");
+                        explicitNamespace = attribute.ConstructorArguments[1].Value as string;
+                        explicitName = attribute.ConstructorArguments[2].Value as string;
+                        break;
+                    default:
+                        throw Error(location, "Invalid [Giral.ProjectModel] arguments.");
+                }
+
+                explicitNamespace ??= GetNamedString(attribute, "ModelNamespace") ?? GetNamedString(attribute, "NativeNamespace");
+                explicitName ??= GetNamedString(attribute, "ModelName") ?? GetNamedString(attribute, "NativeName");
+                AddModel(models, modelType, explicitNamespace, explicitName, compilation, defaultNamespaceOverride, location);
+            }
         }
 
         var duplicates = models.GroupBy(model => (model.Namespace, model.Name)).FirstOrDefault(group => group.Count() > 1);
@@ -40,6 +76,29 @@ internal static class NativeModelSchema
             throw new InvalidOperationException($"Multiple Giral.ProjectModel attributes declare native type '{duplicates.Key.Namespace}.{duplicates.Key.Name}'.");
         return models.OrderBy(model => model.Namespace, StringComparer.Ordinal).ThenBy(model => model.Name, StringComparer.Ordinal).ToArray();
     }
+
+    private static void AddModel(
+        List<ModelContract> models,
+        INamedTypeSymbol modelType,
+        string? explicitNamespace,
+        string? explicitName,
+        Compilation compilation,
+        string? defaultNamespaceOverride,
+        Location? location)
+    {
+        if (modelType.TypeKind != TypeKind.Class || modelType.IsStatic)
+            throw Error(location, "Giral.ProjectModelAttribute requires a non-static class model type.");
+
+        var modelNamespace = NativeComponentSchema.ResolveNativeNamespace(compilation, defaultNamespaceOverride, explicitNamespace);
+        var modelName = explicitName ?? modelType.Name;
+        if (!IsIdentifier(modelNamespace) || !IsIdentifier(modelName))
+            throw Error(location, $"[Giral.ProjectModel] native type '{modelNamespace}.{modelName}' must use ASCII identifiers beginning with an uppercase letter.");
+
+        models.Add(new ModelContract(modelNamespace, modelName, modelType.ToDisplayString(ModelTypeFormat), ReadProperties(modelType)));
+    }
+
+    private static string? GetNamedString(AttributeData attribute, string name) =>
+        attribute.NamedArguments.FirstOrDefault(a => a.Key == name).Value.Value as string;
 
     internal static IReadOnlyDictionary<string, string> CreateGirs(IReadOnlyList<ModelContract> models)
     {

@@ -77,7 +77,8 @@ internal sealed class BlueprintMetadataLookup
         if (viewAttr is null && compAttr is null)
             return result;
 
-        var requestedPath = (viewAttr ?? compAttr)?.ConstructorArguments.FirstOrDefault().Value as string;
+        var requestedPath = (viewAttr ?? compAttr)?.ConstructorArguments.FirstOrDefault().Value as string
+            ?? compAttr?.NamedArguments.FirstOrDefault(a => a.Key == "File").Value.Value as string;
         var selected = SelectMetadata(requestedPath, type, isView: viewAttr is not null);
         if (selected is null)
             return result;

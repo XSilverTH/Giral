@@ -6,6 +6,10 @@ namespace Giral;
 [AttributeUsage(AttributeTargets.Class, Inherited = false)]
 public sealed class ComponentAttribute : Attribute
 {
+    public ComponentAttribute()
+    {
+    }
+
     public ComponentAttribute(string file) => File = file ?? throw new ArgumentNullException(nameof(file));
 
     public ComponentAttribute(string file, string nativeNamespace, string nativeName)
@@ -15,10 +19,10 @@ public sealed class ComponentAttribute : Attribute
         NativeName = nativeName ?? throw new ArgumentNullException(nameof(nativeName));
     }
 
-    /// <summary>The Blueprint source file associated with this component.</summary>
-    public string File { get; }
+    /// <summary>The Blueprint source file associated with this component, or <c>null</c> to use <c>{ClassName}.blp</c>.</summary>
+    public string? File { get; set; }
     /// <summary>The GIR namespace for the registered native type, when explicitly specified.</summary>
-    public string? NativeNamespace { get; }
+    public string? NativeNamespace { get; set; }
     /// <summary>The GIR name for the registered native type, when explicitly specified.</summary>
-    public string? NativeName { get; }
+    public string? NativeName { get; set; }
 }

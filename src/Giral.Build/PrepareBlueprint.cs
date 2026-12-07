@@ -36,7 +36,7 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
             var typelibPaths = TypelibFiles.Select(item => ResolveItem(item, project)).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
             var managedTypes = ReadTypeMap(TypeMapFiles, project);
             var typelibFingerprint = string.Join("\n", typelibPaths.Select(path => path + ":" + (File.Exists(path) ? Hash(File.ReadAllBytes(path)) : "missing")));
-            var blueprintCompilerFingerprint = FileFingerprint(BlueprintCompiler);
+            var blueprintCompilerFingerprint = Blueprints.Length == 0 ? "" : FileFingerprint(BlueprintCompiler);
             var typeMapFingerprint = string.Join("\n", managedTypes.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Key + "=" + pair.Value));
             var typelibDirectories = typelibPaths.Select(path => Path.GetDirectoryName(path)!).Distinct(PathComparer).ToArray();
             var records = new List<BlueprintRecord>(Blueprints.Length);
@@ -101,30 +101,43 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
 
             var manifest = Path.Combine(output, "resources.xml");
             var resource = Path.Combine(output, "Giral.gresource");
-            var manifestText = BuildManifest(Prefix, records, assetRecords);
-            StableWrite(manifest, Encoding.UTF8.GetBytes(manifestText));
-            var resourceInputs = string.Join("\n", records.Select(r => r.Logical + ":" + Hash(File.ReadAllBytes(r.RuntimeXmlPath))))
-                + "\n" + string.Join("\n", assetRecords.Select(a => a.Logical + ":" + Hash(File.ReadAllBytes(a.Source))));
-            var resourceFingerprint = Hash(Encoding.UTF8.GetBytes(manifestText + "\n" + FileFingerprint(ResourceCompiler) + "\n" + typelibFingerprint + "\n" + resourceInputs));
-            var resourceStamp = resource + ".hash";
-            if (!File.Exists(resource) || !File.Exists(resourceStamp) || File.ReadAllText(resourceStamp) != resourceFingerprint)
-            {
-                Run(ResourceCompiler, ["--target", resource, manifest], project, "GLib resource compiler failed.");
-                if (!File.Exists(resource)) throw new InvalidOperationException($"Resource compiler did not produce '{resource}'.");
-                StableWrite(resourceStamp, Encoding.UTF8.GetBytes(resourceFingerprint));
-            }
-
             var inventory = Path.Combine(output, "BlueprintInventory.g.cs");
             StableWrite(inventory, Encoding.UTF8.GetBytes(Inventory(records, Prefix)));
             var expected = new HashSet<string>(records.SelectMany(r => new[] { r.MetadataPath, r.CompilerXmlPath, r.CompilerXmlPath + ".hash", r.RuntimeXmlPath })
-                .Concat([manifest, resource, resourceStamp, inventory]), PathComparer);
+                .Concat([inventory]), PathComparer);
+            if (records.Count != 0 || assetRecords.Count != 0)
+            {
+                var manifestText = BuildManifest(Prefix, records, assetRecords);
+                StableWrite(manifest, Encoding.UTF8.GetBytes(manifestText));
+                var resourceInputs = string.Join("\n", records.Select(r => r.Logical + ":" + Hash(File.ReadAllBytes(r.RuntimeXmlPath))))
+                    + "\n" + string.Join("\n", assetRecords.Select(a => a.Logical + ":" + Hash(File.ReadAllBytes(a.Source))));
+                var resourceFingerprint = Hash(Encoding.UTF8.GetBytes(manifestText + "\n" + FileFingerprint(ResourceCompiler) + "\n" + typelibFingerprint + "\n" + resourceInputs));
+                var resourceStamp = resource + ".hash";
+                if (!File.Exists(resource) || !File.Exists(resourceStamp) || File.ReadAllText(resourceStamp) != resourceFingerprint)
+                {
+                    Run(ResourceCompiler, ["--target", resource, manifest], project, "GLib resource compiler failed.");
+                    if (!File.Exists(resource)) throw new InvalidOperationException($"Resource compiler did not produce '{resource}'.");
+                    StableWrite(resourceStamp, Encoding.UTF8.GetBytes(resourceFingerprint));
+                }
+
+                expected.Add(manifest);
+                expected.Add(resource);
+                expected.Add(resourceStamp);
+                Resource = [new TaskItem(resource)];
+            }
+            else
+            {
+                Resource = [];
+            }
+
+            foreach (var path in Directory.EnumerateFiles(output, "*", SearchOption.TopDirectoryOnly).ToArray())
+                if (!expected.Contains(path)) File.Delete(path);
             foreach (var path in Directory.EnumerateFiles(metadataDirectory, "*", SearchOption.AllDirectories).ToArray())
                 if (!expected.Contains(path)) File.Delete(path);
             foreach (var path in Directory.EnumerateFiles(compiledDirectory, "*", SearchOption.AllDirectories).ToArray())
                 if (!expected.Contains(path)) File.Delete(path);
             MetadataFiles = records.Select(r => new TaskItem(r.MetadataPath)).ToArray();
             CompileFiles = [new TaskItem(inventory)];
-            Resource = [new TaskItem(resource)];
             WrittenFiles = expected.Select(p => new TaskItem(p)).ToArray();
             return true;
         }

@@ -1,5 +1,6 @@
 <Project>
   <PropertyGroup>
+    <GiralBlueprint Condition="'$(GiralBlueprint)' == '' and '$(TargetFramework)' != '' and '$(MSBuildProjectName)' != 'Giral' and '$(MSBuildProjectName)' != 'Giral.Adwaita' and '$(MSBuildProjectName)' != 'Giral.Build' and '$(MSBuildProjectName)' != 'Giral.Generator' and '$(MSBuildProjectName)' != 'Giral.Templates'">true</GiralBlueprint>
     <GiralBlueprintCompiler Condition="'$(GiralBlueprintCompiler)' == ''">blueprint-compiler</GiralBlueprintCompiler>
     <GiralResourceCompiler Condition="'$(GiralResourceCompiler)' == ''">glib-compile-resources</GiralResourceCompiler>
     <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == '' and Exists('$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj')">$(MSBuildThisFileDirectory)../src/Giral.Build/bin/$(Configuration)/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
@@ -136,7 +137,8 @@
       <EmbeddedResource Include="@(_GiralResource)"
                         LogicalName="Giral.gresource"
                         ManifestResourceName="Giral.gresource"
-                        WithCulture="false" />
+                        WithCulture="false"
+                        Condition="'@(_GiralResource)' != ''" />
     </ItemGroup>
   </Target>
 

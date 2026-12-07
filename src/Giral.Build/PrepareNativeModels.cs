@@ -54,9 +54,9 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             var assemblyName = string.IsNullOrWhiteSpace(AssemblyName) ? "Giral.NativeModels" : AssemblyName;
             var compilation = CSharpCompilation.Create(assemblyName, syntaxTrees, metadataReferences,
                 new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-            var models = NativeModelSchema.Read(compilation);
-            var components = NativeComponentSchema.Read(compilation);
-            var templateFactories = NativeComponentSchema.ReadTemplateFactories(compilation);
+            var models = NativeModelSchema.Read(compilation, NativeNamespace);
+            var components = NativeComponentSchema.Read(compilation, NativeNamespace);
+            var templateFactories = NativeComponentSchema.ReadTemplateFactories(compilation, NativeNamespace);
             var viewHosts = NativeComponentSchema.ReadViewHosts(compilation, NativeNamespace);
             var expected = new HashSet<string>(PathComparer);
             var typelibPaths = new List<string>();

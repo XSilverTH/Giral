@@ -277,9 +277,16 @@ internal static class ComputedClosures
             if (symbol.DeclaredAccessibility != Accessibility.Public || symbol.GetMethod == null || symbol.IsStatic)
                 continue;
             foreach (var attribute in symbol.GetAttributes())
-                if (attribute.AttributeClass?.ToDisplayString() == AttributeName &&
-                    string.Equals(attribute.ConstructorArguments.FirstOrDefault().Value as string, propertyName, StringComparison.Ordinal))
+            {
+                if (attribute.AttributeClass?.ToDisplayString() != AttributeName)
+                    continue;
+                var declaredName = attribute.ConstructorArguments.Length > 0
+                    ? attribute.ConstructorArguments[0].Value as string
+                    : attribute.NamedArguments.FirstOrDefault(a => a.Key == "NativeName").Value.Value as string
+                      ?? ToKebabCase(symbol.Name);
+                if (string.Equals(declaredName, propertyName, StringComparison.Ordinal))
                     members.Add(symbol.Type);
+            }
         }
         var distinct = members.Where(type => TryInferScalar(type, out _))
             .Distinct<ITypeSymbol>(SymbolEqualityComparer.Default).ToArray();
@@ -310,6 +317,25 @@ internal static class ComputedClosures
             scalar = new Scalar(scalar.NativeType, scalar.ClrType, scalar.AbiType, true,
                 type.NullableAnnotation == NullableAnnotation.Annotated);
         return true;
+    }
+
+    private static string ToKebabCase(string value)
+    {
+        var result = new StringBuilder(value.Length + 8);
+        for (var i = 0; i < value.Length; i++)
+        {
+            var character = value[i];
+            if (char.IsUpper(character))
+            {
+                if (i > 0 && (char.IsLower(value[i - 1]) || char.IsDigit(value[i - 1]) ||
+                    (i + 1 < value.Length && char.IsLower(value[i + 1]))))
+                    result.Append('-');
+                result.Append(char.ToLowerInvariant(character));
+            }
+            else
+                result.Append(character);
+        }
+        return result.ToString();
     }
 
     private static IEnumerable<ISymbol> GetAllMembers(ITypeSymbol type)

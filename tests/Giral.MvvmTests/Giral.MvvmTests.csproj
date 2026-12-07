@@ -2,8 +2,6 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <IsAotCompatible>true</IsAotCompatible>
-    <GiralBlueprint>true</GiralBlueprint>
-    <GiralNativeModels>true</GiralNativeModels>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Giral/Giral.csproj" />

@@ -39,7 +39,17 @@ internal static class NativeComponentSchema
     private static readonly SymbolDisplayFormat ManagedTypeFormat = SymbolDisplayFormat.FullyQualifiedFormat
         .WithGlobalNamespaceStyle(SymbolDisplayGlobalNamespaceStyle.Omitted);
 
-    internal static IReadOnlyList<NativeComponentContract> Read(Compilation compilation)
+    internal static string ResolveNativeNamespace(
+        Compilation compilation,
+        string? defaultNamespaceOverride,
+        string? explicitNamespace) =>
+        explicitNamespace is not null
+            ? explicitNamespace
+            : !string.IsNullOrWhiteSpace(defaultNamespaceOverride)
+                ? defaultNamespaceOverride!
+                : SanitizeIdentifier(compilation.AssemblyName ?? "App");
+
+    internal static IReadOnlyList<NativeComponentContract> Read(Compilation compilation, string? defaultNamespaceOverride = null)
     {
         var result = new List<NativeComponentContract>();
         foreach (var componentType in GetTypesRecursively(compilation.Assembly.GlobalNamespace))
@@ -58,10 +68,18 @@ internal static class NativeComponentSchema
                     !declaration.Modifiers.Any(SyntaxKind.PartialKeyword)))
                 throw Error(location, $"'{componentType.ToDisplayString()}' must be a non-generic, top-level partial class.");
 
-            if (componentAttribute.ConstructorArguments.Length != 3 ||
-                componentAttribute.ConstructorArguments[1].Value is not string componentNamespace ||
-                componentAttribute.ConstructorArguments[2].Value is not string componentName)
-                throw Error(location, "Native components require [Giral.Component(file, nativeNamespace, nativeName)].");
+            string? explicitNamespace = null;
+            string? explicitName = null;
+            if (componentAttribute.ConstructorArguments.Length == 3)
+            {
+                explicitNamespace = componentAttribute.ConstructorArguments[1].Value as string;
+                explicitName = componentAttribute.ConstructorArguments[2].Value as string;
+            }
+            explicitNamespace ??= componentAttribute.NamedArguments.FirstOrDefault(a => a.Key == "NativeNamespace").Value.Value as string;
+            explicitName ??= componentAttribute.NamedArguments.FirstOrDefault(a => a.Key == "NativeName").Value.Value as string;
+
+            var componentNamespace = ResolveNativeNamespace(compilation, defaultNamespaceOverride, explicitNamespace);
+            var componentName = explicitName ?? componentType.Name;
             if (!IsIdentifier(componentNamespace) || !IsIdentifier(componentName))
                 throw Error(location, "Component native namespace and name must be ASCII identifiers beginning with an uppercase letter.");
 
@@ -87,12 +105,42 @@ internal static class NativeComponentSchema
             var parentName = parentType.Name;
             var parentComponentAttribute = parentType.GetAttributes().FirstOrDefault(attribute =>
                 attribute.AttributeClass?.ToDisplayString() == "Giral.ComponentAttribute");
-            if (parentComponentAttribute is { ConstructorArguments.Length: 3 } &&
-                parentComponentAttribute.ConstructorArguments[1].Value is string declaredParentNamespace &&
-                parentComponentAttribute.ConstructorArguments[2].Value is string declaredParentName)
+            if (parentComponentAttribute is not null)
             {
-                parentNamespace = declaredParentNamespace;
-                parentName = declaredParentName;
+                string? declaredParentNamespace = null;
+                string? declaredParentName = null;
+                if (parentComponentAttribute.ConstructorArguments.Length == 3)
+                {
+                    declaredParentNamespace = parentComponentAttribute.ConstructorArguments[1].Value as string;
+                    declaredParentName = parentComponentAttribute.ConstructorArguments[2].Value as string;
+                }
+                declaredParentNamespace ??= parentComponentAttribute.NamedArguments.FirstOrDefault(a => a.Key == "NativeNamespace").Value.Value as string;
+                declaredParentName ??= parentComponentAttribute.NamedArguments.FirstOrDefault(a => a.Key == "NativeName").Value.Value as string;
+                parentName = declaredParentName ?? parentType.Name;
+                if (declaredParentNamespace is not null)
+                {
+                    parentNamespace = declaredParentNamespace;
+                }
+                else
+                {
+                    var parentSubclassAttr = parentType.GetAttributes().FirstOrDefault(attribute =>
+                        attribute.AttributeClass?.OriginalDefinition.Name == "SubclassAttribute" &&
+                        attribute.AttributeClass.ContainingNamespace.ToDisplayString() == "GObject");
+                    if (parentSubclassAttr?.ConstructorArguments.FirstOrDefault().Value is string parentNativeType &&
+                        parentNativeType.StartsWith("Giral", StringComparison.Ordinal) &&
+                        parentNativeType.EndsWith(parentName, StringComparison.Ordinal) &&
+                        parentNativeType.Length > 5 + parentName.Length)
+                    {
+                        parentNamespace = parentNativeType.Substring(5, parentNativeType.Length - 5 - parentName.Length);
+                    }
+                    else
+                    {
+                        var sameAssembly = SymbolEqualityComparer.Default.Equals(parentType.ContainingAssembly, compilation.Assembly);
+                        parentNamespace = sameAssembly
+                            ? ResolveNativeNamespace(compilation, defaultNamespaceOverride, null)
+                            : SanitizeIdentifier(parentType.ContainingAssembly.Name);
+                    }
+                }
             }
 
             if (parentType.ContainingType is not null || !IsQualifiedIdentifier(parentNamespace) || !IsIdentifier(parentName))
@@ -112,7 +160,7 @@ internal static class NativeComponentSchema
             .ThenBy(component => component.Name, StringComparer.Ordinal).ToArray();
     }
 
-    internal static IReadOnlyList<NativeTemplateFactoryContract> ReadTemplateFactories(Compilation compilation)
+    internal static IReadOnlyList<NativeTemplateFactoryContract> ReadTemplateFactories(Compilation compilation, string? defaultNamespaceOverride = null)
     {
         var result = new List<NativeTemplateFactoryContract>();
         foreach (var viewType in GetTypesRecursively(compilation.Assembly.GlobalNamespace))
@@ -129,10 +177,30 @@ internal static class NativeComponentSchema
                 viewType.IsAbstract || viewType.ContainingType is not null)
                 throw Error(location, $"'{viewType.ToDisplayString()}' with [TemplateFactory] must be a non-generic, non-abstract, top-level class.");
 
-            if (attr.ConstructorArguments.Length != 2 ||
-                attr.ConstructorArguments[0].Value is not string factoryNamespace ||
-                attr.ConstructorArguments[1].Value is not string factoryName)
-                throw Error(location, "[TemplateFactory] requires (nativeNamespace, nativeName).");
+            string? explicitNamespace = null;
+            string? explicitName = null;
+            switch (attr.ConstructorArguments.Length)
+            {
+                case 0:
+                    break;
+                case 1:
+                    explicitName = attr.ConstructorArguments[0].Value as string;
+                    break;
+                case 2:
+                    explicitNamespace = attr.ConstructorArguments[0].Value as string;
+                    explicitName = attr.ConstructorArguments[1].Value as string;
+                    break;
+                default:
+                    throw Error(location, "[TemplateFactory] arguments are invalid.");
+            }
+            explicitNamespace ??= attr.NamedArguments.FirstOrDefault(a => a.Key == "NativeNamespace").Value.Value as string;
+            explicitName ??= attr.NamedArguments.FirstOrDefault(a => a.Key == "NativeName").Value.Value as string;
+
+            var factoryNamespace = ResolveNativeNamespace(compilation, defaultNamespaceOverride, explicitNamespace);
+            var defaultName = viewType.Name.EndsWith("Factory", StringComparison.Ordinal)
+                ? viewType.Name
+                : viewType.Name + "Factory";
+            var factoryName = explicitName ?? defaultName;
 
             if (!IsIdentifier(factoryNamespace) || !IsIdentifier(factoryName))
                 throw Error(location, "[TemplateFactory] native namespace and name must be ASCII identifiers beginning with an uppercase letter.");
@@ -522,9 +590,12 @@ internal static class NativeComponentSchema
                 continue;
             var location = attribute.ApplicationSyntaxReference?.GetSyntax().GetLocation() ??
                 property.Locations.FirstOrDefault();
-            if (attribute.ConstructorArguments.Length != 1 ||
-                attribute.ConstructorArguments[0].Value is not string nativeName)
-                throw Error(location, "Component properties require [Giral.ComponentProperty(nativeName)].");
+            var nativeName = attribute.ConstructorArguments.Length == 1
+                ? attribute.ConstructorArguments[0].Value as string
+                : attribute.NamedArguments.FirstOrDefault(a => a.Key == "NativeName").Value.Value as string
+                  ?? ToKebabCase(property.Name);
+            if (string.IsNullOrEmpty(nativeName))
+                throw Error(location, $"Component property '{property.Name}' has an empty native name.");
             if (!IsNativeMemberName(nativeName))
                 throw Error(location, $"Component property name '{nativeName}' must be a lowercase ASCII GObject name.");
             if (!names.Add(nativeName))
@@ -603,7 +674,7 @@ internal static class NativeComponentSchema
         value.All(character => character is >= 'a' and <= 'z' or >= '0' and <= '9' or '-') &&
         !value.Contains("--", StringComparison.Ordinal) && value[^1] != '-';
 
-    private static IEnumerable<INamedTypeSymbol> GetTypesRecursively(INamespaceSymbol namespaceSymbol)
+    internal static IEnumerable<INamedTypeSymbol> GetTypesRecursively(INamespaceSymbol namespaceSymbol)
     {
         foreach (var type in namespaceSymbol.GetTypeMembers())
         {
@@ -639,17 +710,24 @@ internal static class NativeComponentSchema
 
     private static bool IsQualifiedIdentifier(string value) => value.Split('.').All(IsIdentifier);
 
-    private static string ToSnakeCase(string value)
+    private static string ToKebabCase(string value)
     {
-        var result = new StringBuilder();
+        var result = new StringBuilder(value.Length + 8);
         for (var i = 0; i < value.Length; i++)
         {
             var character = value[i];
-            if (char.IsUpper(character) && i > 0 && (char.IsLower(value[i - 1]) ||
-                (i + 1 < value.Length && char.IsLower(value[i + 1]) && char.IsUpper(value[i - 1]))))
-                result.Append('_');
-            result.Append(char.ToLowerInvariant(character));
+            if (char.IsUpper(character))
+            {
+                if (i > 0 && (char.IsLower(value[i - 1]) || char.IsDigit(value[i - 1]) ||
+                    (i + 1 < value.Length && char.IsLower(value[i + 1]))))
+                    result.Append('-');
+                result.Append(char.ToLowerInvariant(character));
+            }
+            else
+                result.Append(character);
         }
         return result.ToString();
     }
+
+    private static string ToSnakeCase(string value) => ToKebabCase(value).Replace('-', '_');
 }

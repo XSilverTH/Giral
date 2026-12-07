@@ -52,7 +52,8 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         }
 
         var attribute = component.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == AttributeName);
-        var requestedPath = attribute?.ConstructorArguments.FirstOrDefault().Value as string;
+        var requestedPath = attribute?.ConstructorArguments.FirstOrDefault().Value as string
+            ?? attribute?.NamedArguments.FirstOrDefault(a => a.Key == "File").Value.Value as string;
         var subclass = component.GetAttributes().FirstOrDefault(IsSubclassAttribute);
         var nativeName = subclass?.ConstructorArguments.FirstOrDefault().Value as string;
         if (subclass?.AttributeClass is not INamedTypeSymbol subclassType || subclassType.TypeArguments.Length != 1 ||
@@ -468,7 +469,10 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             var attribute = member.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "Giral.ComponentPropertyAttribute");
             if (attribute == null)
                 continue;
-            var nativeName = attribute.ConstructorArguments.FirstOrDefault().Value as string;
+            var nativeName = attribute.ConstructorArguments.Length > 0
+                ? attribute.ConstructorArguments[0].Value as string
+                : attribute.NamedArguments.FirstOrDefault(a => a.Key == "NativeName").Value.Value as string
+                  ?? ToKebabCase(member.Name);
             var constructArgument = attribute.NamedArguments.FirstOrDefault(a => a.Key == "Construct");
             var construct = constructArgument.Value.Value is bool value && value;
             var syntax = member.DeclaringSyntaxReferences.Select(r => r.GetSyntax()).OfType<PropertyDeclarationSyntax>().FirstOrDefault();
@@ -661,6 +665,25 @@ public sealed class ComponentGeneration : IIncrementalGenerator
 
     private static string Normalize(string path) => string.Join("/", path.Replace('\\', '/').Split('/').Where(p => p.Length > 0 && p != "."));
     private static bool EndsWithPath(string path, string suffix) => path.Equals(suffix, StringComparison.Ordinal) || path.EndsWith("/" + suffix, StringComparison.Ordinal);
+    private static string ToKebabCase(string value)
+    {
+        var result = new StringBuilder(value.Length + 8);
+        for (var i = 0; i < value.Length; i++)
+        {
+            var character = value[i];
+            if (char.IsUpper(character))
+            {
+                if (i > 0 && (char.IsLower(value[i - 1]) || char.IsDigit(value[i - 1]) ||
+                    (i + 1 < value.Length && char.IsLower(value[i + 1]))))
+                    result.Append('-');
+                result.Append(char.ToLowerInvariant(character));
+            }
+            else
+                result.Append(character);
+        }
+        return result.ToString();
+    }
+
     private static string ToPascalCase(string value)
     {
         var result = new StringBuilder(value.Length);
