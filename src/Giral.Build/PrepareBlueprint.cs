@@ -77,6 +77,7 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
                 if (!hasTemplate)
                     AssignSyntheticIds(root);
 
+                AttachTranslationLines(root, Encoding.UTF8.GetString(sourceBytes));
                 root.SetAttributeValue("giral-source", logical.Replace('\\', '/'));
                 root.SetAttributeValue("giral-resource", ResourcePath(Prefix, logical));
                 StableWrite(metadataPath, Serialize(document));
@@ -84,6 +85,8 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
                 root.SetAttributeValue("giral-resource", null);
                 foreach (var obj in root.DescendantsAndSelf("object"))
                     obj.SetAttributeValue("giral-managed", null);
+                foreach (var element in root.Descendants())
+                    element.SetAttributeValue("giral-line", null);
 
                 if (!hasTemplate)
                     foreach (var signal in root.Descendants("signal").ToArray())
@@ -169,6 +172,40 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
             }
         }
         return result;
+    }
+
+    private static void AttachTranslationLines(XElement root, string sourceText)
+    {
+        var cursor = 0;
+        foreach (var element in root.Descendants())
+        {
+            var translatable = (string?)element.Attribute("translatable");
+            if (!string.Equals(translatable, "yes", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(translatable, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var key = element.Value;
+            if (string.IsNullOrEmpty(key))
+                continue;
+
+            var quoted = "\"" + key.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+            var idx = sourceText.IndexOf(quoted, cursor, StringComparison.Ordinal);
+            if (idx < 0)
+                idx = sourceText.IndexOf(quoted, StringComparison.Ordinal);
+            if (idx < 0)
+                continue;
+
+            cursor = idx + quoted.Length;
+            var line = 1;
+            for (var i = 0; i < idx; i++)
+            {
+                if (sourceText[i] == '\n')
+                    line++;
+            }
+            element.SetAttributeValue("giral-line", line.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
     }
 
     private static void ApplyManagedTypes(XElement root, IReadOnlyDictionary<string, string> managedTypes)

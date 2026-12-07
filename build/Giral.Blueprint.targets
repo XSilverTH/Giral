@@ -3,6 +3,7 @@
     <GiralBlueprint Condition="'$(GiralBlueprint)' == '' and '$(TargetFramework)' != '' and '$(MSBuildProjectName)' != 'Giral' and '$(MSBuildProjectName)' != 'Giral.Adwaita' and '$(MSBuildProjectName)' != 'Giral.Build' and '$(MSBuildProjectName)' != 'Giral.Generator' and '$(MSBuildProjectName)' != 'Giral.Templates'">true</GiralBlueprint>
     <GiralBlueprintCompiler Condition="'$(GiralBlueprintCompiler)' == ''">blueprint-compiler</GiralBlueprintCompiler>
     <GiralResourceCompiler Condition="'$(GiralResourceCompiler)' == ''">glib-compile-resources</GiralResourceCompiler>
+    <GiralMsgfmtCompiler Condition="'$(GiralMsgfmtCompiler)' == ''">msgfmt</GiralMsgfmtCompiler>
     <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == '' and Exists('$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj')">$(MSBuildThisFileDirectory)../src/Giral.Build/bin/$(Configuration)/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
     <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == ''">$(MSBuildThisFileDirectory)../tools/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
     <DisableFastUpToDateCheck Condition="'$(GiralBlueprint)' == 'true'">true</DisableFastUpToDateCheck>
@@ -37,10 +38,14 @@
                 Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
                 Condition="'@(GiralAsset)' == ''" />
     <CompilerVisibleProperty Include="DesignTimeBuild" />
+    <CompilerVisibleProperty Include="MSBuildProjectDirectory" />
+    <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="GiralLocalizationSourcePo" />
+    <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="GiralLocalizationDomain" />
   </ItemGroup>
 
   <UsingTask TaskName="Giral.Build.PrepareNativeModels" AssemblyFile="$(GiralBuildTaskAssembly)" />
   <UsingTask TaskName="Giral.Build.PrepareBlueprint" AssemblyFile="$(GiralBuildTaskAssembly)" />
+  <UsingTask TaskName="Giral.Build.PrepareLocalization" AssemblyFile="$(GiralBuildTaskAssembly)" />
 
   <Target Name="GiralGetReferencedBlueprintMetadata"
           DependsOnTargets="ResolveProjectReferences"
@@ -139,6 +144,32 @@
                         ManifestResourceName="Giral.gresource"
                         WithCulture="false"
                         Condition="'@(_GiralResource)' != ''" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="GiralPrepareLocalization"
+          BeforeTargets="SplitResourcesByCulture;GenerateMSBuildEditorConfigFileCore;_GenerateCompileDependencyCache;CoreCompile;AssignTargetPaths"
+          DependsOnTargets="ResolveReferences"
+          Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' != 'true'">
+    <PrepareLocalization ProjectDirectory="$(MSBuildProjectDirectory)"
+                         OutputDirectory="$(IntermediateOutputPath)giral/localization"
+                         MsgfmtCompiler="$(GiralMsgfmtCompiler)"
+                         DefineConstants="$(DefineConstants)"
+                         Sources="@(Compile)"
+                         References="@(ReferencePath)">
+      <Output TaskParameter="SourcePoFiles" ItemName="AdditionalFiles" />
+      <Output TaskParameter="MoFiles" ItemName="Content" />
+      <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
+    </PrepareLocalization>
+  </Target>
+
+  <Target Name="GiralLocalizationDesignTime"
+          BeforeTargets="GenerateMSBuildEditorConfigFileShouldRun;CoreCompile"
+          Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' == 'true'">
+    <ItemGroup>
+      <AdditionalFiles Include="$(IntermediateOutputPath)giral/localization/Catalog.giral.po"
+                       GiralLocalizationSourcePo="true"
+                       Condition="Exists('$(IntermediateOutputPath)giral/localization/Catalog.giral.po')" />
     </ItemGroup>
   </Target>
 
