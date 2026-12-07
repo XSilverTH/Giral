@@ -34,6 +34,8 @@ public sealed class BindingEndpoint<T>(Func<T> Read, Action<T>? Write = null, Fu
         ArgumentNullException.ThrowIfNull(combine);
         if (sources.Count == 0) throw new ArgumentException("At least one source is required.", nameof(sources));
         var inputs = sources.ToArray();
+        foreach (var source in inputs)
+            ArgumentNullException.ThrowIfNull(source);
         return new BindingEndpoint<TResult>(() => combine(inputs.Select(static source => source.Read()).ToArray()),
             Subscribe: changed =>
             {

@@ -1,6 +1,57 @@
 namespace Giral;
 
-/// <summary>Creates and manages typed endpoint bindings.</summary>
+/// <summary>
+/// Creates and manages typed endpoint bindings with deterministic conflict resolution
+/// and canonical source reconciliation.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Consistency model:
+/// </para>
+/// <list type="bullet">
+/// <item>
+/// <description>
+/// Every source notification, target edit, and explicit synchronization call receives a
+/// monotonic sequence number, and target edits capture their target value synchronously on
+/// the UI thread when the notification is raised.
+/// </description>
+/// </item>
+/// <item>
+/// <description>
+/// Conflicting source and target updates are resolved by latest-intent ordering: a queued
+/// source-to-target update is skipped if any newer event has been recorded, while a queued
+/// target-to-source edit is skipped if a newer source update or explicit synchronization
+/// occurred after the edit. Adjacent target edits are preserved in order so individual
+/// valid/invalid transitions are not lost.
+/// </description>
+/// </item>
+/// <item>
+/// <description>
+/// In two-way bindings, after a target edit is converted, validated, and written to the
+/// source without error, the binding reads back the canonical source value and reconciles
+/// the target if normalization, clamping, or silent rejection produced a different target
+/// representation. Synchronous source notifications raised during the source write are
+/// folded into this canonical reconciliation rather than dropped or looped.
+/// </description>
+/// </item>
+/// <item>
+/// <description>
+/// Conversion failures, validation failures, and exceptions thrown by a source setter leave
+/// the source unchanged and preserve the target input while reporting the error via
+/// <see cref="BindingOptions{TSource, TTarget}.ValidationChanged"/> (or the owning
+/// <see cref="LifetimeScope"/> when unhandled).
+/// </description>
+/// </item>
+/// <item>
+/// <description>
+/// Notifications from background threads are marshaled onto <see cref="IUiDispatcher"/>
+/// before reading or writing UI-affine endpoints. The binding engine sequences its own
+/// notifications and callbacks, but cannot make arbitrary user-owned mutable objects
+/// thread-safe.
+/// </description>
+/// </item>
+/// </list>
+/// </remarks>
 public static class Binding
 {
     public static BindingHandle Connect<TSource, TTarget>(LifetimeScope lifetime, IUiDispatcher dispatcher,
@@ -14,6 +65,8 @@ public static class Binding
         ArgumentNullException.ThrowIfNull(options);
         dispatcher.VerifyAccess();
         if (!lifetime.IsActive) throw new ObjectDisposedException(nameof(LifetimeScope));
+        if (options.Convert is null)
+            throw new ArgumentException("A converter is required.", nameof(options));
         if (options.Mode is BindingMode.TwoWay or BindingMode.OneWayToSource &&
             (source.Write is null || (options.ConvertBack is null && typeof(TSource) != typeof(TTarget))))
             throw new ArgumentException("Two-way and one-way-to-source bindings require a writable source and a reverse converter unless the endpoint types are identical.", nameof(options));
@@ -36,20 +89,48 @@ public abstract class BindingHandle : IDisposable
 
 internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
 {
+    private const int MaxReentrantDepth = 8;
+
+    private enum OperationKind
+    {
+        ToTarget,
+        ToSource
+    }
+
+    private readonly record struct PendingOperation(
+        OperationKind Kind,
+        long Sequence,
+        bool HasCapturedTarget,
+        TTarget? CapturedTarget,
+        Exception? ReadError);
+
     private LifetimeScope? lifetime;
     private readonly IUiDispatcher dispatcher;
     private BindingEndpoint<TSource>? source;
     private BindingEndpoint<TTarget>? target;
-    private readonly BindingOptions<TSource, TTarget> options;
+    private BindingOptions<TSource, TTarget>? options;
     private readonly object gate = new();
+    private readonly List<PendingOperation> pending = new();
+    private int pendingHead;
     private IDisposable? sourceSubscription;
     private IDisposable? targetSubscription;
     private IDisposable? lifetimeRegistration;
     private long generation = 1;
-    private int updating;
-    private bool sourceQueued;
-    private bool targetQueued;
+    private long nextSequence;
+    private long latestEventSeq;
+    private long latestSourceEventSeq;
+    private long latestForcedSyncSeq;
+    private bool pumpScheduled;
     private bool disposed;
+
+    // UI-thread-only reentrancy & echo tracking.
+    private int activeSourceWriteThreadId;
+    private bool inToTargetWrite;
+    private bool hasLastWrittenTarget;
+    private TTarget? lastWrittenTarget;
+    private bool suppressTargetNotify;
+    private int executionDepth;
+
     internal BindingHandle(LifetimeScope lifetime, IUiDispatcher dispatcher, BindingEndpoint<TSource> source,
         BindingEndpoint<TTarget> target, BindingOptions<TSource, TTarget> options)
     {
@@ -65,25 +146,25 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
         try
         {
             lifetimeRegistration = lifetime!.OnRetire(Dispose);
-            switch (options.Mode)
+            switch (options!.Mode)
             {
                 case BindingMode.OneWay:
-                    sourceSubscription = source!.Subscribe?.Invoke(() => Queue(targetUpdate: true));
-                    UpdateTarget();
+                    sourceSubscription = source!.Subscribe?.Invoke(NotifySourceChanged);
+                    UpdateTargetCore(throwOnError: true);
                     break;
                 case BindingMode.TwoWay:
-                    sourceSubscription = source!.Subscribe?.Invoke(() => Queue(targetUpdate: true));
+                    sourceSubscription = source!.Subscribe?.Invoke(NotifySourceChanged);
                     if (options.UpdateSourceTrigger == BindingUpdateSourceTrigger.Changed)
-                        targetSubscription = target!.Subscribe?.Invoke(() => Queue(targetUpdate: false));
-                    UpdateTarget();
+                        targetSubscription = target!.Subscribe?.Invoke(NotifyTargetChanged);
+                    UpdateTargetCore(throwOnError: true);
                     break;
                 case BindingMode.OneTime:
-                    UpdateTarget();
+                    UpdateTargetCore(throwOnError: true);
                     break;
                 case BindingMode.OneWayToSource:
                     if (options.UpdateSourceTrigger == BindingUpdateSourceTrigger.Changed)
-                        targetSubscription = target!.Subscribe?.Invoke(() => Queue(targetUpdate: false));
-                    UpdateSource();
+                        targetSubscription = target!.Subscribe?.Invoke(NotifyTargetChanged);
+                    UpdateSourceCore(throwOnErrorWhenUnhandled: true);
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(options.Mode));
@@ -99,86 +180,625 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
     public override void UpdateSource()
     {
         dispatcher.VerifyAccess();
-        if (!IsActive || options.Mode is not (BindingMode.TwoWay or BindingMode.OneWayToSource)) return;
-        if (Interlocked.Exchange(ref updating, 1) != 0) return;
-        try
-        {
-            var currentTarget = target;
-            var currentSource = source;
-            if (currentTarget is null || currentSource is null) return;
-            var read = currentTarget.Read();
-            var value = (options.ConvertBack ?? BindingConversion<TSource, TTarget>.ConvertBack)(read);
-            var error = options.Validate?.Invoke(value);
-            options.ValidationChanged?.Invoke(error);
-            if (error is null) currentSource.Write!(value);
-        }
-        finally { Volatile.Write(ref updating, 0); }
+        UpdateSourceCore(throwOnErrorWhenUnhandled: false);
     }
 
     public override void UpdateTarget()
     {
         dispatcher.VerifyAccess();
-        if (!IsActive || options.Mode == BindingMode.OneWayToSource) return;
-        if (Interlocked.Exchange(ref updating, 1) != 0) return;
-        try
-        {
-            var currentSource = source;
-            var currentTarget = target;
-            if (currentSource is null || currentTarget is null) return;
-            var input = currentSource.Read();
-            var value = options.HasFallbackValue && input is null
-                ? options.FallbackValue!
-                : options.Convert(input);
-            currentTarget.Write!(value);
-            if (options.Validate is not null)
-                options.ValidationChanged?.Invoke(options.Validate(input));
-        }
-        finally { Volatile.Write(ref updating, 0); }
+        UpdateTargetCore(throwOnError: false);
     }
 
-    private void Queue(bool targetUpdate)
+    private void UpdateSourceCore(bool throwOnErrorWhenUnhandled)
     {
-        if (dispatcher.CheckAccess() && Volatile.Read(ref updating) != 0) return;
+        long seq;
         long token;
         lock (gate)
         {
-            if (disposed) return;
-            if (targetUpdate ? targetQueued : sourceQueued) return;
-            if (targetUpdate) targetQueued = true;
-            else sourceQueued = true;
+            if (disposed || lifetime?.IsActive != true || options is null) return;
+            if (options.Mode is not (BindingMode.TwoWay or BindingMode.OneWayToSource)) return;
+            seq = ++nextSequence;
+            latestEventSeq = seq;
+            latestForcedSyncSeq = seq;
             token = generation;
         }
+
+        ExecuteToSource(
+            new PendingOperation(OperationKind.ToSource, seq, HasCapturedTarget: false, default, null),
+            token,
+            fromQueue: false,
+            throwOnErrorWhenUnhandled);
+    }
+
+    private void UpdateTargetCore(bool throwOnError)
+    {
+        long seq;
+        long token;
+        lock (gate)
+        {
+            if (disposed || lifetime?.IsActive != true || options is null) return;
+            if (options.Mode == BindingMode.OneWayToSource) return;
+            seq = ++nextSequence;
+            latestEventSeq = seq;
+            latestSourceEventSeq = seq;
+            latestForcedSyncSeq = seq;
+            token = generation;
+        }
+
+        ExecuteToTarget(seq, token, fromQueue: false, throwOnError);
+    }
+
+    private void NotifySourceChanged()
+    {
+        if (dispatcher.CheckAccess() && activeSourceWriteThreadId == Environment.CurrentManagedThreadId)
+        {
+            // Synchronous source notifications raised inside source.Write (such as normalizing
+            // setters) are handled by canonical post-write reconciliation in ExecuteToSource.
+            return;
+        }
+
+        long token;
+        var schedulePump = false;
+        LifetimeScope? currentLifetime;
+        lock (gate)
+        {
+            if (disposed || lifetime?.IsActive != true || options is null) return;
+            if (options.Mode is not (BindingMode.OneWay or BindingMode.TwoWay)) return;
+
+            var seq = ++nextSequence;
+            latestEventSeq = seq;
+            latestSourceEventSeq = seq;
+
+            // Replace an immediately preceding un-interleaved ToTarget entry so bursty
+            // background updates stay O(1) while preserving order relative to target edits.
+            if (!TryReplaceTrailingToTarget(seq))
+                pending.Add(new PendingOperation(OperationKind.ToTarget, seq, false, default, null));
+
+            if (!pumpScheduled)
+            {
+                pumpScheduled = true;
+                schedulePump = true;
+            }
+            token = generation;
+            currentLifetime = lifetime;
+        }
+
+        if (schedulePump)
+            PostPump(token, currentLifetime);
+    }
+
+    private bool TryReplaceTrailingToTarget(long seq)
+    {
+        if (pending.Count > pendingHead && pending[^1].Kind == OperationKind.ToTarget)
+        {
+            pending[^1] = new PendingOperation(OperationKind.ToTarget, seq, false, default, null);
+            return true;
+        }
+        return false;
+    }
+
+    private void NotifyTargetChanged()
+    {
+        var hasCaptured = false;
+        TTarget? captured = default;
+        Exception? readError = null;
+
+        if (dispatcher.CheckAccess())
+        {
+            if (suppressTargetNotify)
+                return;
+
+            var currentTarget = target;
+            if (currentTarget is null)
+                return;
+
+            try
+            {
+                captured = currentTarget.Read();
+                hasCaptured = true;
+            }
+            catch (Exception ex)
+            {
+                readError = ex;
+            }
+
+            if (inToTargetWrite && hasLastWrittenTarget && hasCaptured &&
+                EqualityComparer<TTarget>.Default.Equals(captured, lastWrittenTarget))
+            {
+                // Ignore pure echoes emitted synchronously while writing the target value.
+                return;
+            }
+        }
+
+        long token;
+        var schedulePump = false;
+        LifetimeScope? currentLifetime;
+        lock (gate)
+        {
+            if (disposed || lifetime?.IsActive != true || options is null) return;
+            if (options.Mode is not (BindingMode.TwoWay or BindingMode.OneWayToSource) ||
+                options.UpdateSourceTrigger != BindingUpdateSourceTrigger.Changed)
+                return;
+
+            var seq = ++nextSequence;
+            latestEventSeq = seq;
+            pending.Add(new PendingOperation(OperationKind.ToSource, seq, hasCaptured, captured, readError));
+
+            if (!pumpScheduled)
+            {
+                pumpScheduled = true;
+                schedulePump = true;
+            }
+            token = generation;
+            currentLifetime = lifetime;
+        }
+
+        if (schedulePump)
+            PostPump(token, currentLifetime);
+    }
+
+    private void PostPump(long token, LifetimeScope? currentLifetime)
+    {
         try
         {
-            dispatcher.Post(() =>
-            {
-                lock (gate)
-                {
-                    if (targetUpdate) targetQueued = false;
-                    else sourceQueued = false;
-                    if (disposed || token != generation) return;
-                }
-                if (lifetime?.IsActive == true)
-                {
-                    if (targetUpdate) UpdateTarget();
-                    else UpdateSource();
-                }
-            });
+            dispatcher.Post(() => Pump(token));
         }
-        catch
+        catch (Exception ex)
         {
+            var report = false;
             lock (gate)
             {
-                if (targetUpdate) targetQueued = false;
-                else sourceQueued = false;
+                if (generation == token)
+                {
+                    pumpScheduled = false;
+                    report = !disposed && lifetime?.IsActive == true;
+                }
             }
-            throw;
+            if (report)
+                currentLifetime?.Report(ex);
         }
     }
 
-    private bool IsActive
+    private void Pump(long token)
     {
-        get { lock (gate) return !disposed && lifetime?.IsActive == true; }
+        dispatcher.VerifyAccess();
+        while (true)
+        {
+            PendingOperation op;
+            lock (gate)
+            {
+                if (disposed || token != generation || lifetime?.IsActive != true)
+                {
+                    pending.Clear();
+                    pendingHead = 0;
+                    pumpScheduled = false;
+                    return;
+                }
+                if (pendingHead >= pending.Count)
+                {
+                    pending.Clear();
+                    pendingHead = 0;
+                    pumpScheduled = false;
+                    return;
+                }
+                op = pending[pendingHead++];
+                if (pendingHead >= pending.Count)
+                {
+                    pending.Clear();
+                    pendingHead = 0;
+                }
+                else if (pendingHead > 16)
+                {
+                    pending.RemoveRange(0, pendingHead);
+                    pendingHead = 0;
+                }
+            }
+
+            if (op.Kind == OperationKind.ToTarget)
+                ExecuteToTarget(op.Sequence, token, fromQueue: true, throwOnError: false);
+            else
+                ExecuteToSource(op, token, fromQueue: true, throwOnErrorWhenUnhandled: false);
+        }
+    }
+
+    private void ExecuteToTarget(long seq, long token, bool fromQueue, bool throwOnError)
+    {
+        BindingEndpoint<TSource>? currentSource;
+        BindingEndpoint<TTarget>? currentTarget;
+        BindingOptions<TSource, TTarget>? currentOptions;
+        LifetimeScope? currentLifetime;
+        lock (gate)
+        {
+            if (disposed || token != generation || lifetime?.IsActive != true || options is null) return;
+            if (options.Mode == BindingMode.OneWayToSource) return;
+            if (fromQueue && latestEventSeq > seq) return;
+            currentSource = source;
+            currentTarget = target;
+            currentOptions = options;
+            currentLifetime = lifetime;
+        }
+        if (currentSource is null || currentTarget is null) return;
+
+        if (executionDepth >= MaxReentrantDepth)
+        {
+            ReportOrThrow(currentLifetime, new InvalidOperationException("Binding update exceeded maximum reentrancy depth."), throwOnError);
+            return;
+        }
+
+        executionDepth++;
+        try
+        {
+            TSource input;
+            try
+            {
+                input = currentSource.Read();
+            }
+            catch (Exception ex)
+            {
+                HandleTargetFailure(currentOptions, currentLifetime, ex, throwOnError);
+                return;
+            }
+
+            if (!IsCurrent(token)) return;
+
+            if (!TryConvertToTarget(currentOptions, input, out var value, out var conversionError))
+            {
+                if (throwOnError)
+                    throw conversionError!;
+                HandleTargetFailure(currentOptions, currentLifetime, conversionError!, throwOnError: false);
+                return;
+            }
+
+            if (!IsCurrent(token)) return;
+
+            var previousInWrite = inToTargetWrite;
+            var previousHasWritten = hasLastWrittenTarget;
+            var previousWritten = lastWrittenTarget;
+            inToTargetWrite = true;
+            hasLastWrittenTarget = true;
+            lastWrittenTarget = value;
+            try
+            {
+                currentTarget.Write!(value);
+            }
+            catch (Exception ex)
+            {
+                if (throwOnError) throw;
+                ReportUnhandled(currentLifetime, ex);
+                return;
+            }
+            finally
+            {
+                inToTargetWrite = previousInWrite;
+                hasLastWrittenTarget = previousHasWritten;
+                lastWrittenTarget = previousWritten;
+            }
+
+            if (!IsCurrent(token) || IsSuperseded(seq)) return;
+
+            if (conversionError is not null)
+            {
+                InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(conversionError));
+            }
+            else if (currentOptions.Validate is not null)
+            {
+                string? validationError;
+                try
+                {
+                    validationError = currentOptions.Validate(input);
+                }
+                catch (Exception ex)
+                {
+                    if (throwOnError) throw;
+                    InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(ex));
+                    return;
+                }
+                InvokeValidationChanged(currentOptions, currentLifetime, validationError);
+            }
+            else
+            {
+                InvokeValidationChanged(currentOptions, currentLifetime, null);
+            }
+        }
+        finally
+        {
+            executionDepth--;
+        }
+    }
+
+    private void ExecuteToSource(PendingOperation op, long token, bool fromQueue, bool throwOnErrorWhenUnhandled)
+    {
+        BindingEndpoint<TSource>? currentSource;
+        BindingEndpoint<TTarget>? currentTarget;
+        BindingOptions<TSource, TTarget>? currentOptions;
+        LifetimeScope? currentLifetime;
+        lock (gate)
+        {
+            if (disposed || token != generation || lifetime?.IsActive != true || options is null) return;
+            if (options.Mode is not (BindingMode.TwoWay or BindingMode.OneWayToSource)) return;
+            if (fromQueue && (latestSourceEventSeq > op.Sequence || latestForcedSyncSeq > op.Sequence)) return;
+            currentSource = source;
+            currentTarget = target;
+            currentOptions = options;
+            currentLifetime = lifetime;
+        }
+        if (currentSource is null || currentTarget is null) return;
+
+        if (executionDepth >= MaxReentrantDepth)
+        {
+            ReportOrThrow(currentLifetime, new InvalidOperationException("Binding update exceeded maximum reentrancy depth."), throwOnErrorWhenUnhandled);
+            return;
+        }
+
+        executionDepth++;
+        try
+        {
+            TTarget read;
+            if (op.ReadError is not null)
+            {
+                ReportOrThrow(currentLifetime, op.ReadError, throwOnErrorWhenUnhandled);
+                return;
+            }
+            if (op.HasCapturedTarget)
+            {
+                read = op.CapturedTarget!;
+            }
+            else
+            {
+                try
+                {
+                    read = currentTarget.Read();
+                }
+                catch (Exception ex)
+                {
+                    ReportOrThrow(currentLifetime, ex, throwOnErrorWhenUnhandled);
+                    return;
+                }
+            }
+
+            if (!IsCurrent(token)) return;
+
+            TSource converted;
+            try
+            {
+                var convertBack = currentOptions.ConvertBack ?? BindingConversion<TSource, TTarget>.ConvertBack;
+                converted = convertBack(read);
+            }
+            catch (Exception ex)
+            {
+                HandleSourceRejection(currentOptions, currentLifetime, ex, throwOnErrorWhenUnhandled);
+                return;
+            }
+
+            if (!IsCurrent(token)) return;
+
+            if (currentOptions.Validate is not null)
+            {
+                string? validationError;
+                try
+                {
+                    validationError = currentOptions.Validate(converted);
+                }
+                catch (Exception ex)
+                {
+                    HandleSourceRejection(currentOptions, currentLifetime, ex, throwOnErrorWhenUnhandled);
+                    return;
+                }
+
+                InvokeValidationChanged(currentOptions, currentLifetime, validationError);
+                if (validationError is not null || !IsCurrent(token) || IsSourceSuperseded(op.Sequence))
+                    return;
+            }
+
+            var previousWriteThread = activeSourceWriteThreadId;
+            activeSourceWriteThreadId = Environment.CurrentManagedThreadId;
+            try
+            {
+                currentSource.Write!(converted);
+            }
+            catch (Exception ex)
+            {
+                HandleSourceRejection(currentOptions, currentLifetime, ex, throwOnErrorWhenUnhandled);
+                return;
+            }
+            finally
+            {
+                activeSourceWriteThreadId = previousWriteThread;
+            }
+
+            if (!IsCurrent(token)) return;
+
+            if (currentOptions.Validate is null)
+                InvokeValidationChanged(currentOptions, currentLifetime, null);
+
+            if (currentOptions.Mode != BindingMode.TwoWay || IsSuperseded(op.Sequence))
+                return;
+
+            TSource canonical;
+            try
+            {
+                canonical = currentSource.Read();
+            }
+            catch (Exception ex)
+            {
+                ReportUnhandled(currentLifetime, ex);
+                return;
+            }
+
+            if (!IsCurrent(token) || IsSuperseded(op.Sequence)) return;
+
+            if (!EqualityComparer<TSource>.Default.Equals(canonical, converted) && currentOptions.Validate is not null)
+            {
+                try
+                {
+                    InvokeValidationChanged(currentOptions, currentLifetime, currentOptions.Validate(canonical));
+                }
+                catch (Exception ex)
+                {
+                    InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(ex));
+                }
+                if (!IsCurrent(token) || IsSuperseded(op.Sequence)) return;
+            }
+
+            if (!TryConvertToTarget(currentOptions, canonical, out var canonicalTarget, out var reconcileError))
+            {
+                HandleTargetFailure(currentOptions, currentLifetime, reconcileError!, throwOnError: false);
+                return;
+            }
+
+            if (reconcileError is not null)
+                InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(reconcileError));
+
+            TTarget currentTargetValue;
+            try
+            {
+                currentTargetValue = currentTarget.Read();
+            }
+            catch (Exception ex)
+            {
+                ReportUnhandled(currentLifetime, ex);
+                return;
+            }
+
+            if (!IsCurrent(token) || IsSuperseded(op.Sequence)) return;
+
+            if (!EqualityComparer<TTarget>.Default.Equals(canonicalTarget, currentTargetValue))
+            {
+                var previousSuppress = suppressTargetNotify;
+                suppressTargetNotify = true;
+                try
+                {
+                    currentTarget.Write!(canonicalTarget);
+                }
+                catch (Exception ex)
+                {
+                    ReportUnhandled(currentLifetime, ex);
+                }
+                finally
+                {
+                    suppressTargetNotify = previousSuppress;
+                }
+            }
+        }
+        finally
+        {
+            executionDepth--;
+        }
+    }
+
+    private static bool TryConvertToTarget(
+        BindingOptions<TSource, TTarget> options,
+        TSource input,
+        out TTarget value,
+        out Exception? error)
+    {
+        error = null;
+        if (options.HasFallbackValue && input is null)
+        {
+            value = options.FallbackValue!;
+            return true;
+        }
+
+        try
+        {
+            value = options.Convert(input);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            if (options.HasFallbackValue)
+            {
+                value = options.FallbackValue!;
+                return true;
+            }
+            value = default!;
+            return false;
+        }
+    }
+
+    private static void HandleTargetFailure(
+        BindingOptions<TSource, TTarget> options,
+        LifetimeScope? lifetime,
+        Exception error,
+        bool throwOnError)
+    {
+        if (throwOnError)
+            throw error;
+
+        if (options.ValidationChanged is not null)
+            InvokeValidationChanged(options, lifetime, GetErrorMessage(error));
+        else
+            ReportUnhandled(lifetime, error);
+    }
+
+    private static void HandleSourceRejection(
+        BindingOptions<TSource, TTarget> options,
+        LifetimeScope? lifetime,
+        Exception error,
+        bool throwOnErrorWhenUnhandled)
+    {
+        if (options.ValidationChanged is not null)
+        {
+            InvokeValidationChanged(options, lifetime, GetErrorMessage(error));
+            return;
+        }
+
+        if (throwOnErrorWhenUnhandled)
+            throw error;
+
+        ReportUnhandled(lifetime, error);
+    }
+
+    private static void InvokeValidationChanged(
+        BindingOptions<TSource, TTarget> options,
+        LifetimeScope? lifetime,
+        string? message)
+    {
+        if (options.ValidationChanged is null) return;
+        try
+        {
+            options.ValidationChanged(message);
+        }
+        catch (Exception ex)
+        {
+            ReportUnhandled(lifetime, ex);
+        }
+    }
+
+    private static void ReportOrThrow(LifetimeScope? lifetime, Exception ex, bool throwOnError)
+    {
+        if (throwOnError) throw ex;
+        ReportUnhandled(lifetime, ex);
+    }
+
+    private static void ReportUnhandled(LifetimeScope? lifetime, Exception ex)
+    {
+        if (lifetime is not null)
+        {
+            lifetime.Report(ex);
+            return;
+        }
+        try { Console.Error.WriteLine(ex); }
+        catch { }
+    }
+
+    private static string GetErrorMessage(Exception ex) =>
+        string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
+
+    private bool IsCurrent(long token)
+    {
+        lock (gate) return !disposed && token == generation && lifetime?.IsActive == true;
+    }
+
+    private bool IsSuperseded(long seq)
+    {
+        lock (gate) return latestEventSeq > seq;
+    }
+
+    private bool IsSourceSuperseded(long seq)
+    {
+        lock (gate) return latestSourceEventSeq > seq || latestForcedSyncSeq > seq;
     }
 
     public override void Dispose()
@@ -192,15 +812,20 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
             if (disposed) return;
             disposed = true;
             generation++;
+            pending.Clear();
+            pendingHead = 0;
+            pumpScheduled = false;
             lifetime = null;
             source = null;
             target = null;
+            options = null;
             sourceToken = sourceSubscription;
             targetToken = targetSubscription;
             ownerToken = lifetimeRegistration;
             sourceSubscription = targetSubscription = lifetimeRegistration = null;
-            sourceQueued = targetQueued = false;
         }
+        hasLastWrittenTarget = false;
+        lastWrittenTarget = default;
         List<Exception>? errors = null;
         DisposeOne(sourceToken, ref errors);
         DisposeOne(targetToken, ref errors);

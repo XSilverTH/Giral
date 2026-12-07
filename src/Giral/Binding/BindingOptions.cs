@@ -22,8 +22,14 @@ public sealed class BindingOptions<TSource, TTarget>
     public Func<TTarget, TSource>? ConvertBack { get; set; }
     /// <summary>Returns null when valid, otherwise the validation message.</summary>
     public Func<TSource, string?>? Validate { get; set; }
+    /// <summary>
+    /// Receives validation errors, conversion failures, and source write rejections (or <c>null</c> when cleared).
+    /// </summary>
     public Action<string?>? ValidationChanged { get; set; }
     public BindingUpdateSourceTrigger UpdateSourceTrigger { get; set; } = BindingUpdateSourceTrigger.Changed;
+    /// <summary>
+    /// Enables <see cref="FallbackValue"/> when the source input is <c>null</c> or forward conversion throws.
+    /// </summary>
     public bool HasFallbackValue { get; set; }
     public TTarget? FallbackValue { get; set; }
 }
