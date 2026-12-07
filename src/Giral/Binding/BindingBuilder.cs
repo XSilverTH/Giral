@@ -895,7 +895,7 @@ internal static class BindingFormatting
     }
 }
 
-public readonly struct MenuBindingTarget
+public sealed class MenuBindingTarget
 {
     private readonly BindingScope scope;
     private readonly Gio.Menu menu;
@@ -929,7 +929,7 @@ public readonly struct MenuBindingTarget
         From(source);
 }
 
-public readonly struct MenuBindingTarget<TSource>
+public sealed class MenuBindingTarget<TSource>
 {
     private readonly BindingScope scope;
     private readonly TSource source;
@@ -968,7 +968,7 @@ public readonly struct MenuBindingTarget<TSource>
         From(source);
 }
 
-public readonly struct MenuBindingBuilder<TValue>
+public sealed class MenuBindingBuilder<TValue>
 {
     private readonly BindingScope scope;
     private readonly Gio.Menu menu;

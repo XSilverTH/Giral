@@ -39,9 +39,9 @@ internal sealed partial class ColumnTableHost(ColumnTableViewModel viewModel) : 
             .ItemsSource(vm => vm.Items)
             .Key(item => item.Id)
             .Filter(vm => vm.MinScore, static (item, min) => item.Score >= min)
-            .Column(NameColumn, static () => Gtk.Label.New(null), static (lbl, ctx) => ctx.Bind(lbl, l => l.Label_).From(i => i.Name),
+            .TextColumn(NameColumn, static i => i.Name,
                 sortBy: static (a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal))
-            .Column(GroupColumn, static () => Gtk.Label.New(null), static (lbl, ctx) => ctx.Bind(lbl, l => l.Label_).From(i => i.Group))
+            .TextColumn(GroupColumn, static i => i.Group)
             .Column<ProbeCardView>(ScoreColumn, sortBy: static (a, b) => a.Score.CompareTo(b.Score))
             .Connect();
     }

@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using Giral;
 using Giral.Adwaita;
+using Microsoft.Extensions.DependencyInjection;
 
 internal static class NavigationChecks
 {
@@ -11,6 +12,7 @@ internal static class NavigationChecks
         await CheckAdwaitaNativePopAsync(dispatcher);
         await CheckAdwaitaPrimaryHostsAsync(dispatcher);
         await CheckSelfInitiatedNavigationFromButtonHandlerAsync(dispatcher);
+        await CheckDeclarativeDiRoutesAndSelectorsAsync(dispatcher);
     }
 
     private static async Task CheckGtkNavigationAsync(IUiDispatcher dispatcher)
@@ -350,6 +352,94 @@ internal static class NavigationChecks
                 await owner.DisposeAsync().AsTask().WaitAsync(timeout);
             stack.Dispose();
         }
+    }
+
+    private static async Task CheckDeclarativeDiRoutesAndSelectorsAsync(IUiDispatcher dispatcher)
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        await using var owner = new LifetimeScope();
+        var tracker = new DiNavTracker();
+        await using var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+            .AddSingleton(tracker)
+            .BuildServiceProvider();
+        var context = new ViewContext(services, owner, dispatcher);
+        var stack = Gtk.Stack.New();
+        var controller = stack.CreateNavigation(context);
+        try
+        {
+            _ = await controller.PushAsync<DiRootView>("Home").AsTask().WaitAsync(timeout);
+            var ticket = await controller.PushAsync<DiRouteView, string, int>("DI Page", "param-42").AsTask().WaitAsync(timeout);
+            Require(ticket is not null && tracker.ReceivedParam == "param-42" && tracker.HasController && tracker.HasTicket,
+                "NavigationController.PushAsync<TView, TParameter, TResult> did not inject parameter, controller, and ticket via DI.");
+            var completed = await tracker.CompleteWithAsync!(99).AsTask().WaitAsync(timeout);
+            var result = await ticket!.Result.WaitAsync(timeout);
+            Require(completed && result is { HasResult: true, Value: 99 },
+                "Injected NavigationTicket<TResult> did not complete navigation result.");
+
+            var viewStack = Adw.ViewStack.New();
+            var selector = viewStack.CreateSelector(context);
+            selector.Register<DiDestView, string>("dest", "Destination", "dest-hello");
+            Require(await selector.SelectAsync("dest").AsTask().WaitAsync(timeout) && tracker.ReceivedDest == "dest-hello",
+                "DestinationSelector.Register<TView, TParameter> did not inject contextual parameter.");
+            await selector.DisposeAsync().AsTask().WaitAsync(timeout);
+            viewStack.Dispose();
+        }
+        finally
+        {
+            await controller.DisposeAsync().AsTask().WaitAsync(timeout);
+            stack.Dispose();
+        }
+    }
+
+    private sealed class DiNavTracker
+    {
+        public string? ReceivedParam;
+        public string? ReceivedDest;
+        public bool HasController;
+        public bool HasTicket;
+        public Func<int, ValueTask<bool>>? CompleteWithAsync;
+    }
+
+    private sealed class DiRootView : IManagedView
+    {
+        public Gtk.Widget CreateRoot() => Gtk.Label.New("Home");
+        public void AttachContext(ViewContext context) { }
+        public void Activate() { }
+        public ValueTask DeactivateAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class DiRouteView(
+        DiNavTracker tracker,
+        string parameter,
+        NavigationController navigation,
+        NavigationTicket<int> ticket) : IManagedView
+    {
+        public Gtk.Widget CreateRoot()
+        {
+            tracker.ReceivedParam = parameter;
+            tracker.HasController = navigation is not null;
+            tracker.HasTicket = ticket is not null;
+            tracker.CompleteWithAsync = value => ticket!.CompleteAsync(value);
+            return Gtk.Label.New(parameter);
+        }
+        public void AttachContext(ViewContext context) { }
+        public void Activate() { }
+        public ValueTask DeactivateAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class DiDestView(DiNavTracker tracker, string parameter) : IManagedView
+    {
+        public Gtk.Widget CreateRoot()
+        {
+            tracker.ReceivedDest = parameter;
+            return Gtk.Label.New(parameter);
+        }
+        public void AttachContext(ViewContext context) { }
+        public void Activate() { }
+        public ValueTask DeactivateAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class SelfNavigatingPage : View<Gtk.Box>

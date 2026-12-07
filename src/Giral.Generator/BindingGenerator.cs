@@ -199,7 +199,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
         };
 
         if (methodName is not ("Bind" or "From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo"
-            or "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort"))
+            or "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort" or "TextColumn"))
             return null;
 
         if (methodName != "Bind" && member is null)
@@ -273,9 +273,57 @@ public sealed class BindingGenerator : IIncrementalGenerator
             return BuildTargetSite(invocation, bindDef.Construct(targetWidgetType, propType), model, blueprintLookup, attrSyntax, diagLocation, TargetFeedbackKind.None, ct);
         }
 
-        if (methodName is "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort")
+        if (methodName is "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort" or "TextColumn")
         {
             return TryTransformUnresolvedCollectionCall(invocation, member!, methodName, model, blueprintLookup, attrSyntax, diagLocation, ct);
+        }
+
+        if (methodName == "From" &&
+            TryResolveBindMenuHost(member!.Expression, model, blueprintLookup, ct, out var isBindMenuCall, out var menuImplicitSource))
+        {
+            if (!isBindMenuCall)
+                return null;
+
+            if (args.Count == 1 && menuImplicitSource is not null)
+            {
+                if (ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct) is INamedTypeSymbol argNamed &&
+                    argNamed.OriginalDefinition.MetadataName == "BindingEndpoint`1")
+                    return null;
+
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, menuImplicitSource, model, ct, out _, out _, out _, out var srcValType) &&
+                    !TryGetChainResultType(invocation, args[0].Expression, menuImplicitSource, model, ct, out srcValType))
+                {
+                    return SiteItem.Error(InvalidSourceSelector, diagLocation,
+                        "Menu source selector must be an inline lambda expression (for example vm => vm.Items) so dependencies can be tracked without reflection; use BindingEndpoint<T> for dynamic delegates.");
+                }
+                var mt = compilation.GetTypeByMetadataName("Giral.MenuBindingTarget`1")!.Construct(menuImplicitSource);
+                var fromDef = mt.GetMembers("From").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 1 && IsFunc2(m.Parameters[0].Type));
+                return fromDef is null || srcValType is null
+                    ? null
+                    : BuildMenuSourceSite(invocation, fromDef.Construct(srcValType), model, attrSyntax, diagLocation, ct);
+            }
+
+            if (args.Count == 2)
+            {
+                var expSrc = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (expSrc is null || ContainsUnresolvedType(expSrc))
+                    return null;
+                if (!TryBindLambdaSpeculatively(invocation, args[1].Expression, expSrc, model, ct, out _, out _, out _, out var srcValType) &&
+                    !TryGetChainResultType(invocation, args[1].Expression, expSrc, model, ct, out srcValType))
+                {
+                    return SiteItem.Error(InvalidSourceSelector, diagLocation,
+                        "Menu source selector must be an inline lambda expression (for example model => model.Items) so dependencies can be tracked without reflection; use BindingEndpoint<T> for dynamic delegates.");
+                }
+                var mt = compilation.GetTypeByMetadataName("Giral.MenuBindingTarget")!;
+                var fromDef = mt.GetMembers("From").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 2 && IsFunc2(m.Parameters[1].Type));
+                return fromDef is null || srcValType is null
+                    ? null
+                    : BuildMenuSourceSite(invocation, fromDef.Construct(expSrc, srcValType), model, attrSyntax, diagLocation, ct);
+            }
+
+            return null;
         }
 
         // From or FromAsync
@@ -398,7 +446,19 @@ public sealed class BindingGenerator : IIncrementalGenerator
         {
             var argType = ResolveExpressionType(args[0].Expression, bindInv, model, blueprintLookup, ct) as INamedTypeSymbol;
             if (argType?.OriginalDefinition.MetadataName == "BindingEndpoint`1")
+            {
                 targetValType = argType.TypeArguments[0];
+            }
+            else if (argType is not null)
+            {
+                var vmHostIface = argType.AllInterfaces.FirstOrDefault(i =>
+                    i.OriginalDefinition.MetadataName == "IViewModelHost`1" &&
+                    i.ContainingNamespace?.ToDisplayString() == "Giral");
+                if (vmHostIface is not null)
+                    targetValType = vmHostIface.TypeArguments[0];
+                else if (argType.OriginalDefinition.MetadataName == "ItemSelection`1")
+                    targetValType = argType.TypeArguments[0];
+            }
         }
 
         if (targetValType is null)
@@ -576,7 +636,59 @@ public sealed class BindingGenerator : IIncrementalGenerator
             return null;
         }
 
+        if (methodName == "TextColumn" && chainInfo.Value.IsColumnView && args.Count >= 2)
+        {
+            var firstArgType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+            var isExistingCol = firstArgType?.Name == "ColumnViewColumn" &&
+                                firstArgType.ContainingNamespace?.ToDisplayString() == "Gtk";
+            var isStringTitle = firstArgType?.SpecialType == SpecialType.System_String;
+            if (!isExistingCol && !isStringTitle)
+                return null;
+
+            var paramCount = isExistingCol ? 5 : 9;
+            var def = concreteConstructed.GetMembers("TextColumn").OfType<IMethodSymbol>()
+                .FirstOrDefault(m => m.Parameters.Length == paramCount && IsFunc2(m.Parameters[1].Type));
+            return def is null ? null : BuildColumnTextSite(invocation, def, model, attrSyntax, diagLocation, ct);
+        }
+
         return null;
+    }
+
+    private static bool TryResolveBindMenuHost(
+        ExpressionSyntax expr,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct,
+        out bool isBindMenu,
+        out ITypeSymbol? implicitSource)
+    {
+        isBindMenu = false;
+        implicitSource = null;
+        if (UnwrapParentheses(expr) is not InvocationExpressionSyntax bindMenuInv ||
+            bindMenuInv.ArgumentList.Arguments.Count != 1)
+            return false;
+
+        var name = bindMenuInv.Expression switch
+        {
+            IdentifierNameSyntax id => id.Identifier.ValueText,
+            MemberAccessExpressionSyntax { Name: IdentifierNameSyntax mid } => mid.Identifier.ValueText,
+            _ => null
+        };
+        if (name != "BindMenu")
+            return false;
+
+        isBindMenu = true;
+        if (bindMenuInv.Expression is MemberAccessExpressionSyntax recvMember)
+        {
+            var hostType = ResolveExpressionType(recvMember.Expression, bindMenuInv, model, blueprintLookup, ct) as INamedTypeSymbol;
+            implicitSource = ExtractImplicitSourceFromHost(hostType);
+        }
+        else
+        {
+            var enclosing = model.GetEnclosingSymbol(bindMenuInv.SpanStart, ct)?.ContainingType;
+            implicitSource = ExtractImplicitSourceFromHost(enclosing);
+        }
+        return true;
     }
 
     private readonly struct CollectionChainInfo
@@ -1778,7 +1890,21 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 "Menu source selector must be an inline lambda expression (for example vm => vm.Items) so dependencies can be tracked without reflection; use BindingEndpoint<T> for dynamic delegates.");
         }
 
-        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, resultType, model, ct);
+        var activeModel = model;
+        if ((ContainsUnresolvedType(paramSymbol!.Type) || ContainsUnresolvedType(resultType)) &&
+            !ContainsUnresolvedType(sourceType) &&
+            IsAccessible(sourceType, compilation) &&
+            TryBindLambdaSpeculatively(invocation, selectorExpr, sourceType, model, ct,
+                out var specModel, out var specParam, out var specBody, out var specResultType))
+        {
+            activeModel = specModel!;
+            paramSymbol = specParam!;
+            lambdaBody = specBody!;
+            if (specResultType is not null && !ContainsUnresolvedType(specResultType))
+                resultType = specResultType;
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, resultType, activeModel, ct);
         if (analysis.RequiresConcreteTypes && !IsAccessible(sourceType, compilation))
         {
             return SiteItem.Error(
@@ -1945,7 +2071,19 @@ public sealed class BindingGenerator : IIncrementalGenerator
         if (!TryGetSingleParamLambda(textArgExpr, model, ct, out var paramSymbol, out var lambdaBody))
             return null!;
 
-        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, stringNullableType, model, ct);
+        var activeModel = model;
+        if (ContainsUnresolvedType(paramSymbol!.Type) &&
+            !ContainsUnresolvedType(itemType) &&
+            IsAccessible(itemType, compilation) &&
+            TryBindLambdaSpeculatively(invocation, textArgExpr, itemType, model, ct,
+                out var specModel, out var specParam, out var specBody, out _))
+        {
+            activeModel = specModel!;
+            paramSymbol = specParam!;
+            lambdaBody = specBody!;
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, stringNullableType, activeModel, ct);
         if (analysis.RequiresConcreteTypes && !IsAccessible(itemType, compilation))
             return null!;
         if (analysis.InaccessibleType is not null && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
@@ -1968,7 +2106,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 stringNullableType,
                 analysis,
                 isOneTime: false,
-                compilation);
+                compilation,
+                readOnly: true);
 
             if (isExistingColumn)
             {
@@ -2526,7 +2665,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
         ITypeSymbol resultType,
         SourceAnalysis analysis,
         bool isOneTime,
-        Compilation compilation)
+        Compilation compilation,
+        bool readOnly = false)
     {
         var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
         var resultFull = resultType.ToDisplayString(FullTypeFormat);
@@ -2554,14 +2694,14 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 var rootGuard = sourceType.IsReferenceType
                     ? "if (s is null) throw new global::System.InvalidOperationException(\"Cannot update a null binding source.\"); "
                     : string.Empty;
-                var writeExpr = analysis.IsWritablePath
+                var writeExpr = !readOnly && analysis.IsWritablePath
                     ? $"static ({sourceFull} s, {resultFull} v) => {{ {rootGuard}s.{Escape(step.Property.Name)} = v; }}"
                     : "null";
                 return $"global::Giral.Internal.BindingRuntime.CreatePropertyEndpoint<{sourceFull}, {resultFull}>({sourceExpr}, {propLiteral}, {selectorExpr}, {writeExpr})";
             }
 
             var tryReadExpr = BuildTryReadLambda(sourceType, resultType, chain);
-            var pathWriteExpr = analysis.IsWritablePath
+            var pathWriteExpr = !readOnly && analysis.IsWritablePath
                 ? BuildPathWriteLambda(sourceType, resultType, chain)
                 : "null";
             var stepsExpr = BuildPathStepsArray(sourceType, chain, compilation);

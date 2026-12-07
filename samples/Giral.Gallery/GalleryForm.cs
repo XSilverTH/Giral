@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 
+[Giral.ProjectModel("GalleryModels", "Form")]
 public sealed class GalleryForm : INotifyPropertyChanged
 {
     private string query = string.Empty;

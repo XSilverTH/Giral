@@ -112,7 +112,11 @@ public sealed class ActionScope : IDisposable
         {
             shortcuts ??= new Shortcuts(widget, lifetime);
             shortcuts.Set(actionName, trigger, $"{prefix}.{actionName}");
-            return () => shortcuts.Remove(actionName);
+            return () =>
+            {
+                if (!shortcuts.IsDisposed)
+                    shortcuts.Remove(actionName);
+            };
         };
     }
 

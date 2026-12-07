@@ -145,7 +145,7 @@ internal sealed partial class PreferencesView(PreferencesModel model) : View<Gtk
             .From(vm => vm.Account.DisplayName)
             .TwoWay()
             .Validate(name => !string.IsNullOrWhiteSpace(name), "Display name is required")
-            .ValidationStyle(DisplayNameRow)
+            .ValidationStyle()
             .ValidationTo(ValidationLabel, l => l.Label_, error => error ?? "Preferences valid");
 
         Bind(WorkspacePathRow, r => r.Text_)
@@ -154,7 +154,7 @@ internal sealed partial class PreferencesView(PreferencesModel model) : View<Gtk
             .Validate(path => !string.IsNullOrWhiteSpace(path), "Path is required")
             .ValidateAsync(ValidateWorkspacePathAsync, TimeSpan.FromMilliseconds(120))
             .ValidatingTo(PathCheckSpinner, s => s.Spinning)
-            .ValidationStyle(WorkspacePathRow)
+            .ValidationStyle()
             .ValidationTo(PathValidationLabel, l => l.Label_, error => error ?? "Path verified");
 
         Bind(NotificationsRow, r => r.Active)
@@ -357,6 +357,10 @@ internal sealed partial class ShowcaseWindow(
     private PlayerPresentationState playerState = initialPlayerState;
     private int trackStep;
 
+    internal ShowcaseViewModel ShowcaseModel => showcaseModel;
+    internal Giral.Generated.GiralGallery.InspectorCardViewHost InspectorHostControl => InspectorCardHost;
+    internal Giral.Generated.GiralGallery.PlayerViewHost PlayerHostControl => PlayerViewHost;
+
     public static void ConfigureServices(IServiceCollection services)
     {
         services.AddScoped<PreferencesModel>();
@@ -372,16 +376,11 @@ internal sealed partial class ShowcaseWindow(
     protected override void OnInitialized()
     {
         showcaseModel.SelectedItem = items[0];
-        _ = InspectorCardHost.View?.ReplaceViewModelAsync(items[0]);
         Bind(ItemPicker.AsSelection(items, item => item.Name))
             .From(showcaseModel, m => m.SelectedItem)
             .TwoWay();
 
-        showcaseModel.PropertyChanged += (_, args) =>
-        {
-            if (args.PropertyName == nameof(ShowcaseViewModel.SelectedItem) && InspectorCardHost.View is { } inspector)
-                _ = inspector.ReplaceViewModelAsync(showcaseModel.SelectedItem);
-        };
+        Bind(InspectorCardHost).From(showcaseModel, m => m.SelectedItem);
     }
 
     private void OnNextTrack()
@@ -398,18 +397,18 @@ internal sealed partial class ShowcaseWindow(
                 TimeSpan.FromSeconds(42),
                 IsPlaying: true,
                 Volume: 0.75);
-        _ = PlayerViewHost.View?.ReplaceViewModelAsync(playerState);
+        PlayerViewHost.ViewModel = playerState;
     }
 
     private void OnTogglePlay()
     {
         playerState = playerState with { IsPlaying = !playerState.IsPlaying };
-        _ = PlayerViewHost.View?.ReplaceViewModelAsync(playerState);
+        PlayerViewHost.ViewModel = playerState;
     }
 
     private void OnClearTrack()
     {
         playerState = playerState with { CurrentTrack = null, IsPlaying = false, Position = TimeSpan.Zero };
-        _ = PlayerViewHost.View?.ReplaceViewModelAsync(playerState);
+        PlayerViewHost.ViewModel = playerState;
     }
 }

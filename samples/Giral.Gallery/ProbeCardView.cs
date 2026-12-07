@@ -77,17 +77,17 @@ internal sealed partial class ProbeCardView(ProbeTracker tracker) : View<Gtk.Box
         Interlocked.Increment(ref tracker.CreatedCount);
         tracker.Views.Add(new WeakReference<ProbeCardView>(this));
         Lifetime.OnRetire(() => Interlocked.Increment(ref tracker.RetiredCount));
+    }
 
-        if (ItemContext is { } ctx)
+    protected override void OnItemInitialized(ItemContext ctx)
+    {
+        ViewBindings.Bind(PosLabel, l => l.Label_)
+            .From(ctx, c => $"{c.DisplayIndex}/{c.Count}:{(c.IsSelected ? "S" : "-")}");
+        ctx.PropertyChanged += (_, e) =>
         {
-            ViewBindings.Bind(PosLabel, l => l.Label_)
-                .From(ctx, c => $"{c.DisplayIndex}/{c.Count}:{(c.IsSelected ? "S" : "-")}");
-            ctx.PropertyChanged += (_, e) =>
-            {
-                if (e.PropertyName == nameof(ItemContext.Position))
-                    Interlocked.Increment(ref tracker.PermanentContextUpdates);
-            };
-        }
+            if (e.PropertyName == nameof(ItemContext.Position))
+                Interlocked.Increment(ref tracker.PermanentContextUpdates);
+        };
     }
 
     protected override void OnViewModelBound()

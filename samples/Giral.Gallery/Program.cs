@@ -3,8 +3,6 @@ using Giral;
 using Giral.Adwaita;
 using Microsoft.Extensions.DependencyInjection;
 
-[assembly: Giral.ProjectModel(typeof(GalleryForm), "GalleryModels", "Form")]
-
 var builder = AdwaitaApplication.CreateBuilder("org.giral.Gallery", args);
 builder.Services.AddScoped<GalleryScope>();
 builder.Services.AddScoped<GalleryForm>();
@@ -13,9 +11,10 @@ builder.Services.AddScoped<WorkspaceWindowCounter>();
 builder.Services.AddSingleton<WorkspaceAppRegistry>();
 builder.Services.AddSingleton<RecordDetailLoader>();
 builder.Services.AddSingleton<MediaPreviewService>();
-builder.Services.AddSingleton(static _ => new NativeLocalization("giral-gallery"));
 builder.UseMainWindow<MainWindow>()
-    .UseMetadata(new ApplicationMetadata("Giral Gallery"))
+    .UseMetadata("Giral Gallery")
+    .UseLocalization("giral-gallery")
+    .UseCss("Assets/gallery.css")
     .UseErrorHandling(static errors => errors
         .OnError(static report => Console.Error.WriteLine($"gallery: {report}"))
         .WithPolicy(static report => report.Phase == ErrorPhase.Startup
@@ -26,8 +25,6 @@ builder.UseMainWindow<MainWindow>()
         await Task.Yield();
         cancellationToken.ThrowIfCancellationRequested();
         context.Dispatcher.VerifyAccess();
-        var resources = new ApplicationResources(typeof(MainWindow).Assembly, "/giral/Giral.Gallery", context.Lifetime);
-        resources.AddCss("Assets/gallery.css", Gdk.Display.GetDefault()!);
         Console.WriteLine("gallery: startup ready");
     })
     .UseShutdown(static async context =>
@@ -38,11 +35,7 @@ builder.UseMainWindow<MainWindow>()
     })
     .ConfigureActions(static actions =>
     {
-        actions.Add("app-ping", static () => Console.WriteLine("app: ping"));
-    })
-    .ConfigureAccelerators(static app =>
-    {
-        app.SetAccelerator("app.app-ping", "<Control><Shift>p");
+        actions.Add("app-ping", static () => Console.WriteLine("app: ping"), shortcut: "<Control><Shift>p");
     })
     .UseCommandLine(RouteCommand);
 return builder.Build().Run();
@@ -97,23 +90,15 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
             .Action("toggle-pin", collection.TogglePinCommand)
             .PreserveScroll()
             .Template<RecordCard>();
-        collection.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName == nameof(GalleryCollectionModel.EngineeringOnly))
-            {
-                var filtered = collection.EngineeringOnly;
-                CollectionFilterButton.SetLabel(filtered ? "Show all records" : "Filter engineering");
-                GalleryList.SetTooltipText(filtered ? "Showing Engineering records" : "Showing all records");
-            }
-        };
-        Actions.AddToggle(
-            "engineering-only",
-            BindingEndpoint<bool>.ForProperty(collection, static c => c.EngineeringOnly, static (c, v) => c.EngineeringOnly = v, nameof(GalleryCollectionModel.EngineeringOnly)),
-            routeLifetime: Lifetime);
+        ViewBindings.Bind(CollectionFilterButton, b => b.Label)
+            .From(collection, c => c.EngineeringOnly ? "Show all records" : "Filter engineering");
+        ViewBindings.Bind(GalleryList, l => l.TooltipText)
+            .From(collection, c => c.EngineeringOnly ? "Showing Engineering records" : "Showing all records");
+        Actions.AddToggle("engineering-only", collection, c => c.EngineeringOnly);
         ViewBindings.BindMenuItems(
             DynamicPresetsSection,
             quickPresets,
-            static (menu, preset) => menu.Item($"Quick: {preset}", "view.apply-preset", ActionParameter.String, preset));
+            static (menu, preset) => menu.TargetItem($"Quick: {preset}", "view.apply-preset", preset));
         var child = new ChildViewHost(ComposedPanelSlot, Context.With(new CompositionMarker("Context-owned child")));
         Lifetime.Run(async token => { await child.ShowAsync<ChildPanel>(token); });
         navigation = GalleryNavigation.Attach(NavigationStack, Context);
@@ -155,7 +140,7 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
                 static limit => limit.ToString(CultureInfo.InvariantCulture),
                 static text => int.Parse(text ?? string.Empty, CultureInfo.InvariantCulture))
             .Validate(static limit => limit > 0, "Limit must be positive")
-            .ValidationStyle(LimitEntry)
+            .ValidationStyle()
             .ValidationTo(LimitValidation, l => l.Label_, error => error ?? $"Limit: {ViewModel.Limit}");
 
         Bind(AsyncPreview, l => l.Label_)
@@ -167,21 +152,7 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
             .LoadingStyle(AsyncPreview);
     }
 
-    private void OnOpenShowcase()
-    {
-        var showcaseContext = Context.CreateFeature(ShowcaseWindow.ConfigureServices);
-        var showcase = ActivatorUtilities.CreateInstance<ShowcaseWindow>(showcaseContext.Services);
-        showcase.AttachContext(showcaseContext);
-        var window = showcase.CreateWindow();
-        window.SetTransientFor(Root);
-        showcase.Activate();
-        window.OnCloseRequest += (_, _) =>
-        {
-            showcase.Retire();
-            return false;
-        };
-        window.Present();
-    }
+    private void OnOpenShowcase() => OpenWindow<ShowcaseWindow>();
 
     private ValueTask OnReplaceForm() =>
         ReplaceViewModelAsync(new GalleryForm { Query = "Replacement", Limit = 50 });

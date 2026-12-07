@@ -12,7 +12,7 @@ internal sealed class RecordDetailLoader
 }
 
 [View]
-[TemplateFactory("GalleryModels", "RecordCardFactory")]
+[TemplateFactory(NativeNamespace = "GalleryModels")]
 internal sealed partial class RecordCard(RecordDetailLoader loader) : View<Gtk.Box, GalleryRecord>
 {
     internal Gtk.Label IndexBadgeControl => IndexBadge;
@@ -21,13 +21,10 @@ internal sealed partial class RecordCard(RecordDetailLoader loader) : View<Gtk.B
     internal Gtk.Label DetailControl => DetailLabel;
     internal Gtk.Button PinButtonControl => PinButton;
 
-    protected override void OnInitialized()
+    protected override void OnItemInitialized(ItemContext itemContext)
     {
-        if (ItemContext is { } itemContext)
-        {
-            ViewBindings.Bind(IndexBadge, l => l.Label_)
-                .From(itemContext, ctx => $"#{ctx.DisplayIndex}");
-        }
+        ViewBindings.Bind(IndexBadge, l => l.Label_)
+            .From(itemContext, ctx => $"#{ctx.DisplayIndex}");
     }
 
     protected override void OnViewModelBound()

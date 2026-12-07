@@ -38,7 +38,7 @@ internal sealed class CommandCheckViewModel : INotifyPropertyChanged
         }
     }
 
-    [Action("view.show-grid", IsToggle = true)]
+    [Action("view.show-grid")]
     public bool ShowGrid
     {
         get => showGrid;

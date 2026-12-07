@@ -16,9 +16,9 @@ internal sealed class GalleryDesktop
 
         var scopedContext = context.CreateChild();
         lifetime = scopedContext.Lifetime;
-        dialogs = new AdwaitaDialogs(parent, scopedContext);
+        dialogs = parent.CreateDialogs(scopedContext);
         filePicker = new FilePicker(parent, scopedContext);
-        toasts = new Toasts(overlay, scopedContext);
+        toasts = overlay.CreateToasts(scopedContext);
     }
 
     public void ShowToast() => toasts.Show("Desktop toast from Giral Gallery");

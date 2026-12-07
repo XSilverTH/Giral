@@ -16,6 +16,7 @@ internal static class ActionChecks
         await CheckDeclarativeViewAndModelReplacementAsync(window, dispatcher);
         await CheckRecycledCollectionCommandsAsync(window, dispatcher);
         await CheckMainWindowDeclarativeMenusAndActionsAsync(window, dispatcher);
+        await CheckErgonomicActionAndAsyncCommandsAsync(window, dispatcher);
     }
 
     private static async Task CheckCoreActionScopeAsync(Gtk.Window window, IUiDispatcher dispatcher)
@@ -495,7 +496,7 @@ internal static class ActionChecks
         }
     }
 
-    private static Task CheckMainWindowDeclarativeMenusAndActionsAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    private static async Task CheckMainWindowDeclarativeMenusAndActionsAsync(Gtk.Window window, IUiDispatcher dispatcher)
     {
         // Verify app-scoped action and accelerator exist on Gtk.Application
         if (window.GetApplication() is { } gtkApp)
@@ -538,14 +539,68 @@ internal static class ActionChecks
             Require(filterButton is not null, "MainWindow collection filter button not found.");
             var wasFiltered = filterButton!.GetLabel() == "Show all records";
             window.ActivateAction("win.engineering-only", null);
+            await dispatcher.InvokeAsync(static () => { });
             Require((filterButton.GetLabel() == "Show all records") == !wasFiltered,
                 "MainWindow 'win.engineering-only' stateful toggle did not toggle collection filter.");
             window.ActivateAction("win.engineering-only", null);
+            await dispatcher.InvokeAsync(static () => { });
             Require((filterButton.GetLabel() == "Show all records") == wasFiltered,
                 "MainWindow 'win.engineering-only' stateful toggle did not restore collection filter.");
         }
 
-        return dispatcher.InvokeAsync(static () => { });
+        await dispatcher.InvokeAsync(static () => { });
+    }
+
+    private static async Task CheckErgonomicActionAndAsyncCommandsAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var lifetime = new LifetimeScope();
+        var context = new ViewContext(EmptyServices.Instance, lifetime, dispatcher);
+        var actions = ActionScope.ForWidget(window, "ergo-checks", lifetime, dispatcher);
+
+        string? receivedText = null;
+        int receivedNumber = 0;
+        CheckMode? receivedMode = null;
+
+        var shortcutTriggered = 0;
+        actions.Add("with-shortcut", () => shortcutTriggered++, shortcut: "<Control><Alt>k");
+        actions.Add("str", (string v) => receivedText = v);
+        actions.Add("num", (int v) => receivedNumber = v);
+        actions.Add<CheckMode>("enum", v => receivedMode = v);
+
+        var shortcuts = new Shortcuts(window, lifetime);
+        shortcuts.Set("ergo-enum", "<Alt>m", "ergo-checks.enum", CheckMode.Beta);
+        Require(shortcuts.TryGetTrigger("ergo-enum", out var t) && t == "<Alt>m",
+            "Typed Shortcuts.Set enum overload did not record trigger.");
+
+        using (var sv = GLib.Variant.NewString("hello"))
+            window.ActivateAction("ergo-checks.str", sv);
+        using (var iv = GLib.Variant.NewInt32(42))
+            window.ActivateAction("ergo-checks.num", iv);
+        using (var ev = GLib.Variant.NewString("Beta"))
+            window.ActivateAction("ergo-checks.enum", ev);
+        actions.Activate("with-shortcut");
+
+        Require(receivedText == "hello" && receivedNumber == 42 && receivedMode == CheckMode.Beta && shortcutTriggered == 1,
+            "Typed ActionScope.Add convenience overloads or shortcut parameter did not execute cleanly.");
+
+        var asyncValue = 0;
+        var asyncCmd = context.Async.Command<int>(async (arg, ct) =>
+        {
+            await Task.Delay(5, ct);
+            asyncValue = arg;
+        });
+        await asyncCmd.ExecuteAsync(77);
+        Require(asyncValue == 77, "AsyncScope.Command<T> did not execute.");
+
+        var ctorCmd = new AsyncActionCommand<string>(context, async (arg, ct) =>
+        {
+            await Task.Yield();
+            receivedText = arg;
+        });
+        await ctorCmd.ExecuteAsync("from-context");
+        Require(receivedText == "from-context", "AsyncActionCommand<T>(ViewContext, ...) did not execute.");
+
+        await lifetime.DisposeAsync();
     }
 
     private static T? FindDescendant<T>(Gtk.Widget root, Func<T, bool> predicate) where T : Gtk.Widget

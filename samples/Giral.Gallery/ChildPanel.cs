@@ -1,12 +1,13 @@
 using Giral;
 
 [View]
-internal sealed partial class ChildPanel(CompositionProbe probe) : View<Gtk.Box>
+internal sealed partial class ChildPanel(
+    CompositionProbe probe,
+    CompositionMarker marker,
+    CompositionWindowMarker? windowMarker = null) : View<Gtk.Box>
 {
     protected override void OnInitialized()
     {
-        var marker = Context.Get<CompositionMarker>();
-        Context.TryGet<CompositionWindowMarker>(out var windowMarker);
         var label = Root.GetFirstChild() as Gtk.Label
             ?? throw new InvalidOperationException("The child panel Blueprint label is missing.");
 

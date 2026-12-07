@@ -64,7 +64,7 @@ internal sealed class MediaBrowserViewModel : INotifyPropertyChanged
         }
     }
 
-    [Action("view.favorites-only", IsToggle = true, Shortcut = "<Alt>f", ActiveOnly = true)]
+    [Action("view.favorites-only", Shortcut = "<Alt>f", ActiveOnly = true)]
     public bool FavoritesOnly
     {
         get => favoritesOnly;
@@ -222,7 +222,6 @@ internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
 {
     private static readonly string[] Categories = MediaBrowserViewModel.AvailableCategories;
     private ItemsBinding<MediaItem>? mediaBinding;
-    private Gio.Menu? dynamicMediaMenu;
 
     internal MediaBrowserViewModel Model => ViewModel;
     internal Gtk.GridView GridControl => MediaGrid;
@@ -231,14 +230,8 @@ internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
     internal Gtk.Label StatusControl => StatusLabel;
     internal Adw.WrapBox TagsWrapControl => SelectedTagsWrap;
     internal Gtk.ToggleButton FavoritesToggleControl => FavoritesOnlyButton;
-    internal Gio.Menu? DynamicMenuModel => dynamicMediaMenu;
+    internal Gio.Menu? DynamicMenuModel => MediaActionsButton.GetMenuModel() as Gio.Menu;
     internal ItemsBinding<MediaItem>? MediaBinding => mediaBinding;
-
-    protected override void OnInitialized()
-    {
-        dynamicMediaMenu = Gio.Menu.New();
-        MediaActionsButton.SetMenuModel(dynamicMediaMenu);
-    }
 
     protected override void BindActivationShortcuts()
     {
@@ -279,9 +272,9 @@ internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
             .Template<MediaCardView>()
             .Connect();
 
-        if (dynamicMediaMenu is not null)
-        {
-            BindMenu<IReadOnlyList<MediaItem>>(dynamicMediaMenu, (menu, selected) =>
+        BindMenu(MediaActionsButton)
+            .From(vm => vm.SelectedItems)
+            .Populate((menu, selected) =>
             {
                 menu.Section("Selection", s => s
                     .Item($"Select All ({selected.Count} selected)", "view.select-all")
@@ -290,10 +283,9 @@ internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
                     .Section("Filter Category", s =>
                     {
                         foreach (var category in Categories)
-                            s.Item(category, "view.select-category", ActionParameter.String, category);
+                            s.TargetItem(category, "view.select-category", category);
                     });
-            }).From(vm => vm.SelectedItems);
-        }
+            });
 
         if (mediaBinding.Incremental is { } inc)
         {

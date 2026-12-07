@@ -39,6 +39,8 @@ public sealed class Shortcuts : IDisposable
     private readonly IDisposable release;
     private bool disposed;
 
+    internal bool IsDisposed => disposed;
+
     public Shortcuts(Gtk.Widget widget, LifetimeScope lifetime)
         : this(widget, lifetime, Gtk.ShortcutScope.Local)
     {

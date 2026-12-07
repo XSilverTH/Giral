@@ -30,13 +30,10 @@ internal sealed partial class MediaCardView(MediaPreviewService previews) : View
     internal Gtk.Picture PreviewControl => PreviewPicture;
     internal Gtk.Button FavoriteButtonControl => FavoriteButton;
 
-    protected override void OnInitialized()
+    protected override void OnItemInitialized(ItemContext ctx)
     {
-        if (ItemContext is { } ctx)
-        {
-            ViewBindings.Bind(PositionBadge, l => l.Label_)
-                .From(ctx, c => c.IsSelected ? $"★ #{c.DisplayIndex}" : $"#{c.DisplayIndex}");
-        }
+        ViewBindings.Bind(PositionBadge, l => l.Label_)
+            .From(ctx, c => c.IsSelected ? $"★ #{c.DisplayIndex}" : $"#{c.DisplayIndex}");
     }
 
     protected override void OnViewModelBound()

@@ -1126,6 +1126,7 @@ internal static class BindingChecks
         // ShowcaseWindow smoke check (declarative Blueprint composition + IFeatureScope)
         await using var showcaseServices = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
             .AddSingleton<WorkspaceAppRegistry>()
+            .AddSingleton<MediaPreviewService>()
             .AddScoped<WorkspaceWindowCounter>()
             .BuildServiceProvider();
         await using var showcaseScope = showcaseServices.CreateAsyncScope();
@@ -1137,6 +1138,97 @@ internal static class BindingChecks
         var showcaseWidget = showcase.CreateWidget();
         showcase.Activate();
         Require(showcaseWidget.GetTitle() == "Managed Binding Showcase", "ShowcaseWindow did not initialize.");
+
+        await DrainAsync(dispatcher);
+        Require(showcase.InspectorHostControl.View?.TitleControl.GetLabel() == "Signal Pipeline",
+            $"Bind(InspectorCardHost) did not initialize ViewModel: '{showcase.InspectorHostControl.View?.TitleControl.GetLabel()}'.");
+        showcase.ShowcaseModel.SelectedItem = new InspectorItem("Switched Host", "Runtime", 77);
+        await DrainAsync(dispatcher);
+        Require(showcase.InspectorHostControl.View?.TitleControl.GetLabel() == "Switched Host",
+            "Bind(InspectorCardHost) did not propagate ViewModel change.");
+
+        showcase.PlayerHostControl.ViewModel = new PlayerPresentationState(
+            new TrackSnapshot("Typed Host", "Giral", TimeSpan.FromSeconds(60)),
+            TimeSpan.Zero,
+            IsPlaying: false,
+            Volume: 0.5);
+        await DrainAsync(dispatcher);
+        Require(showcase.PlayerHostControl.View?.TitleControl.GetLabel() == "Typed Host",
+            "ViewHost.ViewModel setter did not update mounted view.");
+
+        // Verify View.OpenWindow<T> automatically wires IFeatureScope, parent transience, and teardown disposal
+        var tracker = new FeatureWindowTracker();
+        var hostServiceCollection = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+            .AddSingleton(tracker)
+            .AddSingleton<WorkspaceAppRegistry>()
+            .AddSingleton<MediaPreviewService>()
+            .AddScoped<WorkspaceWindowCounter>();
+        ShowcaseWindow.ConfigureServices(hostServiceCollection);
+        await using var hostServices = hostServiceCollection.BuildServiceProvider();
+        await using var hostOwner = new LifetimeScope();
+        var openerContext = new ViewContext(hostServices, hostOwner, dispatcher);
+        await using var opener = new OpenerWindow();
+        opener.AttachContext(openerContext);
+        var openerWidget = opener.CreateWindow();
+        opener.Activate();
+        var childWindow = opener.OpenFeatureChild();
+        Require(tracker.InitializedCount == 1 && !tracker.Disposed,
+            "OpenWindow<TWindow> did not initialize IFeatureScope child window.");
+        childWindow.Root.Close();
+        for (var i = 0; i < 40 && !tracker.Disposed; i++)
+        {
+            await DrainAsync(dispatcher);
+            if (!tracker.Disposed)
+                await Task.Delay(25);
+        }
+        Require(tracker.Disposed, "Closing OpenWindow<TWindow> did not dispose its IFeatureScope services.");
+        openerWidget.Close();
+        showcaseWidget.Close();
+    }
+
+    internal sealed class FeatureWindowTracker
+    {
+        public int InitializedCount;
+        public bool Disposed;
+    }
+
+    internal sealed class FeatureDisposable(FeatureWindowTracker tracker) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            tracker.Disposed = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class OpenerWindow : Window<Adw.Window>
+    {
+        protected override ViewBlueprint Blueprint =>
+            new(typeof(ChildPanel).Assembly, "/giral/Giral.Gallery/ShowcaseWindow.ui", "showcase_window");
+        protected override void BindBlueprint(Gtk.Builder builder) { }
+        protected override void ClearBlueprint() { }
+        internal FeatureChildWindow OpenFeatureChild() => OpenWindow<FeatureChildWindow>();
+    }
+
+    internal sealed class FeatureChildWindow(
+        FeatureWindowTracker tracker,
+        FeatureDisposable featureDisposable) : Window<Adw.Window>, IFeatureScope
+    {
+        [System.Runtime.CompilerServices.ModuleInitializer]
+        internal static void RegisterFeature() =>
+            FeatureScopeRegistry.Register<FeatureChildWindow>(ConfigureServices);
+
+        public static void ConfigureServices(IServiceCollection services) =>
+            services.AddScoped<FeatureDisposable>();
+
+        protected override ViewBlueprint Blueprint =>
+            new(typeof(ChildPanel).Assembly, "/giral/Giral.Gallery/ShowcaseWindow.ui", "showcase_window");
+        protected override void BindBlueprint(Gtk.Builder builder)
+        {
+            _ = featureDisposable;
+            tracker.InitializedCount++;
+        }
+        protected override void ClearBlueprint() { }
     }
 
     private static BindingEndpoint<string> EntryTextEndpoint(Gtk.Entry entry) => new(

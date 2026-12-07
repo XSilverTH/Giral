@@ -1,16 +1,12 @@
 using Giral;
-using Microsoft.Extensions.DependencyInjection;
 
 internal static class GalleryNavigation
 {
     private static readonly NavigationRoute<string, string?> HomeRoute = new(
         "Gallery overview", static (_, text) => new Overview(text));
 
-    private static readonly NavigationRoute<string, string?> DetailsRoute = new(
-        "Gallery details",
-        static (context, parameter) => new DetailPanel(
-            context.Services.GetRequiredService<GalleryScope>(), parameter),
-        NavigationCachePolicy.PerDestination);
+    private static readonly NavigationRoute<string, string?> DetailsRoute =
+        NavigationRoute.For<DetailPanel, string, string?>("Gallery details", NavigationCachePolicy.PerDestination);
 
     internal static Session Attach(Gtk.Stack stack, ViewContext context) => new(stack, context);
 
@@ -21,7 +17,7 @@ internal static class GalleryNavigation
 
         internal Session(Gtk.Stack stack, ViewContext context)
         {
-            controller = new NavigationController(context, new GtkStackNavigationHost(stack));
+            controller = stack.CreateNavigation(context);
             ready = controller.PushAsync(HomeRoute, "Open a detail page to edit its retained state.").AsTask();
         }
 
@@ -52,7 +48,10 @@ internal static class GalleryNavigation
 }
 
 [View]
-internal sealed partial class DetailPanel(GalleryScope scope, string parameter) : View<Gtk.Box>, INavigationParticipant
+internal sealed partial class DetailPanel(
+    GalleryScope scope,
+    string parameter,
+    NavigationController navigation) : View<Gtk.Box>, INavigationParticipant
 {
     protected override void OnInitialized()
     {
@@ -72,6 +71,6 @@ internal sealed partial class DetailPanel(GalleryScope scope, string parameter) 
 
     private async Task OnDoneAsync(CancellationToken cancellationToken)
     {
-        await Context.Get<NavigationController>().BackAsync(cancellationToken);
+        await navigation.BackAsync(cancellationToken);
     }
 }
