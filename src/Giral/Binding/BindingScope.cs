@@ -108,6 +108,19 @@ public sealed class BindingScope
         return new TargetBinding<TItem?>(this, selection.Endpoint);
     }
 
+    public TargetBinding<TViewModel> Bind<TViewModel>(IViewModelHost<TViewModel> host)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return new TargetBinding<TViewModel>(
+            this,
+            new BindingEndpoint<TViewModel>(
+                () => host.ViewModel,
+                value => _ = host.SetViewModelAsync(value))
+            {
+                TargetObject = host
+            });
+    }
+
     public TargetBinding<TTargetValue> BindProperty<TTargetValue>(
         GObject.Object target,
         string nativePropertyName,
@@ -309,6 +322,20 @@ public sealed class BindingScope<TSource>
     {
         ArgumentNullException.ThrowIfNull(selection);
         return new TargetBinding<TSource, TItem?>(Scope, Source, selection.Endpoint);
+    }
+
+    public TargetBinding<TSource, TTargetViewModel> Bind<TTargetViewModel>(IViewModelHost<TTargetViewModel> host)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return new TargetBinding<TSource, TTargetViewModel>(
+            Scope,
+            Source,
+            new BindingEndpoint<TTargetViewModel>(
+                () => host.ViewModel,
+                value => _ = host.SetViewModelAsync(value))
+            {
+                TargetObject = host
+            });
     }
 
     public TargetBinding<TSource, TTargetValue> BindProperty<TTargetValue>(

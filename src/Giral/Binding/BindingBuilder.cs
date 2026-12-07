@@ -522,6 +522,9 @@ public sealed class BindingBuilder<TSource, TTarget> : IPendingBinding
             "Pass a GObject.Property<string?, TOwner> definition or use OnValidationChanged.");
     }
 
+    public BindingBuilder<TSource, TTarget> ValidationStyle(string cssClass = "error") =>
+        ValidationStyle(RequireTargetWidget(nameof(ValidationStyle)), cssClass);
+
     public BindingBuilder<TSource, TTarget> ValidationStyle(Gtk.Widget widget, string cssClass = "error")
     {
         ArgumentNullException.ThrowIfNull(widget);
@@ -565,6 +568,10 @@ public sealed class BindingBuilder<TSource, TTarget> : IPendingBinding
         if (cancelled)
             throw new ObjectDisposedException(nameof(LifetimeScope));
     }
+
+    private Gtk.Widget RequireTargetWidget(string methodName) =>
+        target.TargetObject as Gtk.Widget
+        ?? throw new InvalidOperationException($"{methodName}() without an explicit widget requires a binding target backed by a Gtk.Widget.");
 }
 
 /// <summary>Configures and activates an asynchronous binding.</summary>
@@ -688,6 +695,22 @@ public sealed class AsyncBindingBuilder<TInput, TResult, TTarget> : IPendingBind
         return this;
     }
 
+    public AsyncBindingBuilder<TInput, TResult, TTarget> LoadingStyle(string cssClass = "loading") =>
+        LoadingStyle(RequireTargetWidget(nameof(LoadingStyle)), cssClass);
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> LoadingStyle(Gtk.Widget widget, string cssClass = "loading")
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentException.ThrowIfNullOrWhiteSpace(cssClass);
+        return OnLoadingChanged(loading =>
+        {
+            if (loading)
+                widget.AddCssClass(cssClass);
+            else
+                widget.RemoveCssClass(cssClass);
+        });
+    }
+
     public AsyncBindingBuilder<TInput, TResult, TTarget> LoadingTo(Gtk.Widget widget)
     {
         ArgumentNullException.ThrowIfNull(widget);
@@ -717,19 +740,6 @@ public sealed class AsyncBindingBuilder<TInput, TResult, TTarget> : IPendingBind
             "Pass a GObject.Property<bool, TOwner> definition or use OnLoadingChanged.");
     }
 
-    public AsyncBindingBuilder<TInput, TResult, TTarget> LoadingStyle(Gtk.Widget widget, string cssClass = "loading")
-    {
-        ArgumentNullException.ThrowIfNull(widget);
-        ArgumentException.ThrowIfNullOrWhiteSpace(cssClass);
-        return OnLoadingChanged(loading =>
-        {
-            if (loading)
-                widget.AddCssClass(cssClass);
-            else
-                widget.RemoveCssClass(cssClass);
-        });
-    }
-
     public AsyncBindingBuilder<TInput, TResult, TTarget> OnSuccess(Action<TResult> handler)
     {
         EnsureConfigurable();
@@ -744,6 +754,22 @@ public sealed class AsyncBindingBuilder<TInput, TResult, TTarget> : IPendingBind
         ArgumentNullException.ThrowIfNull(handler);
         options.ErrorChanged += handler;
         return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorStyle(string cssClass = "error") =>
+        ErrorStyle(RequireTargetWidget(nameof(ErrorStyle)), cssClass);
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorStyle(Gtk.Widget widget, string cssClass = "error")
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentException.ThrowIfNullOrWhiteSpace(cssClass);
+        return OnError(error =>
+        {
+            if (error is null)
+                widget.RemoveCssClass(cssClass);
+            else
+                widget.AddCssClass(cssClass);
+        });
     }
 
     public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorTo(Gtk.Label label, Func<Exception?, string>? format = null)
@@ -775,19 +801,6 @@ public sealed class AsyncBindingBuilder<TInput, TResult, TTarget> : IPendingBind
         throw new NotSupportedException(
             $"Error target property selector for '{typeof(TTargetWidget).Name}' was not intercepted at compile time. " +
             "Pass a GObject.Property<string?, TOwner> definition or use OnError.");
-    }
-
-    public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorStyle(Gtk.Widget widget, string cssClass = "error")
-    {
-        ArgumentNullException.ThrowIfNull(widget);
-        ArgumentException.ThrowIfNullOrWhiteSpace(cssClass);
-        return OnError(error =>
-        {
-            if (error is null)
-                widget.RemoveCssClass(cssClass);
-            else
-                widget.AddCssClass(cssClass);
-        });
     }
 
     public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorVisible(Gtk.Widget widget)
@@ -835,6 +848,10 @@ public sealed class AsyncBindingBuilder<TInput, TResult, TTarget> : IPendingBind
         if (cancelled)
             throw new ObjectDisposedException(nameof(LifetimeScope));
     }
+
+    private Gtk.Widget RequireTargetWidget(string methodName) =>
+        target.TargetObject as Gtk.Widget
+        ?? throw new InvalidOperationException($"{methodName}() without an explicit widget requires a binding target backed by a Gtk.Widget.");
 }
 
 public static class BindingBuilderExtensions

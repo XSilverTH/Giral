@@ -27,6 +27,7 @@ public sealed class BindingEndpoint<T>
     public Action<T>? Write { get; }
     public Func<Action, IDisposable>? Subscribe { get; }
     internal TryReadFunc<T>? TryRead { get; }
+    internal object? TargetObject { get; init; }
 
     public static BindingEndpoint<T> ReadOnly(Func<T> read, Func<Action, IDisposable>? subscribe = null) =>
         new(read, null, subscribe);
@@ -114,7 +115,7 @@ public sealed class BindingEndpoint<T>
                 });
             };
 
-        return new BindingEndpoint<T>(read, write, subscribe);
+        return new BindingEndpoint<T>(read, write, subscribe) { TargetObject = instance };
     }
 
     /// <summary>Creates an endpoint for a custom native GObject property identified by its native name.</summary>

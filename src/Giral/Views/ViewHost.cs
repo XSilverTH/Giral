@@ -32,6 +32,9 @@ public partial class ViewHost : Gtk.Widget, IAsyncDisposable
 
     private ViewContext? attachedContext;
     private ManagedViewSlot? slot;
+    private Func<IManagedView, ValueTask>? applyPendingViewModel;
+    private object? pendingViewModel;
+    private bool hasPendingViewModel;
     private bool disposedNative;
 
     public bool Lazy
@@ -91,11 +94,13 @@ public partial class ViewHost : Gtk.Widget, IAsyncDisposable
 
         if (!Lazy && DefaultViewType is { } viewType)
         {
-            slot.MountSync(
+            var mounted = slot.MountSync(
                 services => CreateDefaultView(services)
                     ?? throw new InvalidOperationException("A managed view factory returned null."),
                 viewType,
                 DefaultFeatureConfigurator);
+            if (hasPendingViewModel && applyPendingViewModel is { } apply)
+                _ = apply(mounted);
         }
     }
 
@@ -164,11 +169,39 @@ public partial class ViewHost : Gtk.Widget, IAsyncDisposable
         if (activeSlot.MountedView is TView existing)
             return existing;
 
-        return await activeSlot.ShowAsync(
+        var view = await activeSlot.ShowAsync(
             services => (TView)(CreateDefaultView(services)
                 ?? throw new InvalidOperationException("A managed view factory returned null.")),
             DefaultFeatureConfigurator,
             cancellationToken);
+        if (hasPendingViewModel && applyPendingViewModel is { } apply)
+            await apply(view);
+        return view;
+    }
+
+    protected TViewModel GetHostedViewModel<TViewModel>()
+    {
+        if (MountedView is View<Gtk.Widget, TViewModel> || MountedView is IManagedItemView<TViewModel>)
+        {
+            if (hasPendingViewModel && pendingViewModel is TViewModel typed)
+                return typed;
+        }
+        return hasPendingViewModel && pendingViewModel is TViewModel value ? value : default!;
+    }
+
+    protected ValueTask SetHostedViewModelAsync<TViewModel>(TViewModel viewModel)
+    {
+        pendingViewModel = viewModel;
+        hasPendingViewModel = true;
+        applyPendingViewModel = view =>
+        {
+            if (view is IManagedItemView<TViewModel> itemView)
+                return itemView.ReplaceViewModelAsync(viewModel);
+            return ValueTask.CompletedTask;
+        };
+        if (MountedView is IManagedItemView<TViewModel> current)
+            return current.ReplaceViewModelAsync(viewModel);
+        return ValueTask.CompletedTask;
     }
 
     internal static void AttachDescendants(Gtk.Widget root, ViewContext context)

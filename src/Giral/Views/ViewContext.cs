@@ -54,7 +54,8 @@ public sealed class ViewContext
     public ViewContext With<T>(T value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        return new ViewContext(Services, Lifetime, Dispatcher, this, typeof(T), value, activationCoordinator);
+        var services = new ContextualOverlayServiceProvider(Services, typeof(T), value);
+        return new ViewContext(services, Lifetime, Dispatcher, this, typeof(T), value, activationCoordinator);
     }
 
     internal ViewContext WithRuntimeFeature(object value)
@@ -148,6 +149,13 @@ public interface IManagedItemView<in TItem> : IManagedView
 {
     void BindItem(TItem item);
     void UnbindItem();
+    ValueTask ReplaceViewModelAsync(TItem next);
+}
+
+public interface IViewModelHost<TViewModel>
+{
+    TViewModel ViewModel { get; set; }
+    ValueTask SetViewModelAsync(TViewModel viewModel);
 }
 
 internal interface IInternalViewLifetime
@@ -248,5 +256,46 @@ internal sealed class ViewActivationCoordinator
             OnDeactivateAsync = null;
             owner.entries.Remove(this);
         }
+    }
+}
+
+internal sealed class ContextualOverlayServiceProvider(
+    IServiceProvider inner,
+    Type featureType,
+    object featureValue) : IServiceProvider, ISupportRequiredService, IKeyedServiceProvider
+{
+    public object? GetService(Type serviceType)
+    {
+        ArgumentNullException.ThrowIfNull(serviceType);
+        if (serviceType == featureType)
+            return featureValue;
+        return inner.GetService(serviceType);
+    }
+
+    public object GetRequiredService(Type serviceType)
+    {
+        ArgumentNullException.ThrowIfNull(serviceType);
+        if (serviceType == featureType)
+            return featureValue;
+        return inner is ISupportRequiredService required
+            ? required.GetRequiredService(serviceType)
+            : inner.GetService(serviceType)
+              ?? throw new InvalidOperationException($"No service for type '{serviceType}' has been registered.");
+    }
+
+    public object? GetKeyedService(Type serviceType, object? serviceKey)
+    {
+        ArgumentNullException.ThrowIfNull(serviceType);
+        return inner is IKeyedServiceProvider keyed
+            ? keyed.GetKeyedService(serviceType, serviceKey)
+            : null;
+    }
+
+    public object GetRequiredKeyedService(Type serviceType, object? serviceKey)
+    {
+        ArgumentNullException.ThrowIfNull(serviceType);
+        return inner is IKeyedServiceProvider keyed
+            ? keyed.GetRequiredKeyedService(serviceType, serviceKey)
+            : throw new InvalidOperationException($"No keyed service for type '{serviceType}' has been registered.");
     }
 }

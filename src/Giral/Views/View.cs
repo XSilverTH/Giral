@@ -159,6 +159,8 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
 
     protected virtual void OnInitialized() { }
 
+    protected virtual void OnItemInitialized(ItemContext itemContext) { }
+
     protected virtual void OnActivated() { }
 
     protected virtual void OnDeactivated() { }
@@ -191,6 +193,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
 
     protected TargetBinding<TItem?> Bind<TItem>(ItemSelection<TItem> selection) where TItem : class =>
         Bindings.Bind(selection);
+
+    protected TargetBinding<TViewModel> Bind<TViewModel>(IViewModelHost<TViewModel> host) =>
+        Bindings.Bind(host);
 
     protected TargetBinding<TTargetValue> BindProperty<TTargetValue>(
         GObject.Object target,
@@ -392,7 +397,12 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
                 });
             }
             initialized = true;
-            RunWithBindingBatch(OnInitialized);
+            RunWithBindingBatch(() =>
+            {
+                OnInitialized();
+                if (ItemContext is { } itemContext)
+                    OnItemInitialized(itemContext);
+            });
         }
         catch
         {
@@ -641,6 +651,9 @@ public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewM
 
     protected new TargetBinding<TViewModel, TItem?> Bind<TItem>(ItemSelection<TItem> selection) where TItem : class =>
         Bindings.For(ViewModel).Bind(selection);
+
+    protected new TargetBinding<TViewModel, TTargetViewModel> Bind<TTargetViewModel>(IViewModelHost<TTargetViewModel> host) =>
+        Bindings.For(ViewModel).Bind(host);
 
     protected new TargetBinding<TViewModel, TTargetValue> BindProperty<TTargetValue>(
         GObject.Object target,

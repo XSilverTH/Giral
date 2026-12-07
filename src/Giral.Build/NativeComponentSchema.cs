@@ -30,6 +30,7 @@ internal sealed record NativeViewHostContract(
     string NativeType,
     string ManagedType,
     string ViewType,
+    string? ViewModelType,
     bool IsPublic,
     bool IsLazy,
     bool ImplementsFeatureScope);
@@ -38,6 +39,8 @@ internal static class NativeComponentSchema
 {
     private static readonly SymbolDisplayFormat ManagedTypeFormat = SymbolDisplayFormat.FullyQualifiedFormat
         .WithGlobalNamespaceStyle(SymbolDisplayGlobalNamespaceStyle.Omitted);
+    private static readonly SymbolDisplayFormat TypeWithNullabilityFormat = SymbolDisplayFormat.FullyQualifiedFormat
+        .AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
 
     internal static string ResolveNativeNamespace(
         Compilation compilation,
@@ -298,6 +301,7 @@ internal static class NativeComponentSchema
 
             var derivesFromView = false;
             var derivesFromWindow = false;
+            ITypeSymbol? viewModelType = null;
             for (var current = viewType.BaseType; current is not null; current = current.BaseType)
             {
                 var def = current.OriginalDefinition;
@@ -311,6 +315,8 @@ internal static class NativeComponentSchema
                     if (def.Name == "View")
                     {
                         derivesFromView = true;
+                        if (current.TypeArguments.Length == 2)
+                            viewModelType = current.TypeArguments[1];
                         break;
                     }
                 }
@@ -338,6 +344,7 @@ internal static class NativeComponentSchema
                 nativeType,
                 managedType,
                 viewType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                viewModelType?.ToDisplayString(TypeWithNullabilityFormat),
                 viewType.DeclaredAccessibility == Accessibility.Public,
                 lazy,
                 implementsFeatureScope));
@@ -407,9 +414,21 @@ internal static class NativeComponentSchema
             sb.AppendLine($"namespace Giral.Generated.{h.Namespace}");
             sb.AppendLine("{");
             sb.AppendLine($"[global::GObject.Subclass<global::Giral.ViewHost>(\"{h.NativeType}\")]");
-            sb.AppendLine($"{vis} sealed partial class {className} : global::Giral.ViewHost");
+            var ifaceClause = h.ViewModelType is { } vmType
+                ? $", global::Giral.IViewModelHost<{vmType}>"
+                : string.Empty;
+            sb.AppendLine($"{vis} sealed partial class {className} : global::Giral.ViewHost{ifaceClause}");
             sb.AppendLine("{");
             sb.AppendLine($"    public {h.ViewType}? View => MountedView as {h.ViewType};");
+            if (h.ViewModelType is { } modelType)
+            {
+                sb.AppendLine($"    public {modelType} ViewModel");
+                sb.AppendLine("    {");
+                sb.AppendLine($"        get => GetHostedViewModel<{modelType}>();");
+                sb.AppendLine("        set => _ = SetHostedViewModelAsync(value);");
+                sb.AppendLine("    }");
+                sb.AppendLine($"    public global::System.Threading.Tasks.ValueTask SetViewModelAsync({modelType} viewModel) => SetHostedViewModelAsync(viewModel);");
+            }
             sb.AppendLine($"    public static new {className} Create(params global::GObject.ConstructArgument[] arguments) =>");
             sb.AppendLine("        global::Giral.NativeComponentMembers.NormalizeFloating(NewWithProperties(arguments));");
             sb.AppendLine($"    protected override global::System.Type DefaultViewType => typeof({h.ViewType});");
