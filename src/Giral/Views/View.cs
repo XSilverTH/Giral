@@ -130,6 +130,12 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
 
     protected virtual void RegisterBlueprintTypes() { }
 
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    protected virtual void RegisterGeneratedActions() { }
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    protected virtual void RegisterGeneratedActivationShortcuts() { }
+
     protected virtual void BindActions() { }
 
     protected virtual void BindActivationShortcuts() { }
@@ -270,6 +276,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             OnDeactivated();
         });
         ActivationLifetime = activation;
+        RegisterGeneratedActivationShortcuts();
         BindActivationShortcuts();
         RunWithBindingBatch(OnActivated);
         activationCoordinator?.Activate();
@@ -363,6 +370,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             BindBlueprint(builder);
             if (context is not null)
                 ViewHost.AttachDescendants(root, context);
+            RegisterGeneratedActions();
             BindActions();
             if (ShouldBindViewModelOnInitialize)
             {

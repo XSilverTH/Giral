@@ -1116,14 +1116,19 @@ internal static class ActionGeneration
                 success = false;
                 return null;
             }
-            notifyPropertyName = prop.Name;
-            return $"() => {ownerExpr}.{Escape(prop.Name)}";
+            if (!prop.IsStatic)
+                notifyPropertyName = prop.Name;
+            var targetExpr = prop.IsStatic ? owner.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) : ownerExpr;
+            return $"() => {targetExpr}.{Escape(prop.Name)}";
         }
 
         var method = GetAllHierarchyMembers(owner).OfType<IMethodSymbol>()
-            .FirstOrDefault(m => m.Name == memberName && m.Parameters.Length == 0 && !m.IsStatic);
+            .FirstOrDefault(m => m.Name == memberName && m.Parameters.Length == 0);
         if (method is not null && method.ReturnType.SpecialType == SpecialType.System_Boolean && IsAccessibleFromView(method, owner, view, null))
-            return $"() => {ownerExpr}.{Escape(method.Name)}()";
+        {
+            var targetExpr = method.IsStatic ? owner.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) : ownerExpr;
+            return $"() => {targetExpr}.{Escape(method.Name)}()";
+        }
 
         context.ReportDiagnostic(Diagnostic.Create(InvalidAction, location,
             $"CanExecute member '{memberName}' on '{owner.Name}' was not found or is not an accessible bool property/method."));
@@ -1145,19 +1150,28 @@ internal static class ActionGeneration
             return null;
 
         var method = GetAllHierarchyMembers(owner).OfType<IMethodSymbol>()
-            .FirstOrDefault(m => m.Name == memberName && !m.IsStatic && m.Parameters.Length == 1 &&
+            .FirstOrDefault(m => m.Name == memberName && m.Parameters.Length == 1 &&
                                  SymbolEqualityComparer.Default.Equals(m.Parameters[0].Type, paramType));
         if (method is not null && method.ReturnType.SpecialType == SpecialType.System_Boolean && IsAccessibleFromView(method, owner, view, null))
-            return $"arg => {ownerExpr}.{Escape(method.Name)}(arg)";
+        {
+            var targetExpr = method.IsStatic ? owner.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) : ownerExpr;
+            return $"arg => {targetExpr}.{Escape(method.Name)}(arg)";
+        }
 
         var zeroMethod = GetAllHierarchyMembers(owner).OfType<IMethodSymbol>()
-            .FirstOrDefault(m => m.Name == memberName && !m.IsStatic && m.Parameters.Length == 0);
+            .FirstOrDefault(m => m.Name == memberName && m.Parameters.Length == 0);
         if (zeroMethod is not null && zeroMethod.ReturnType.SpecialType == SpecialType.System_Boolean && IsAccessibleFromView(zeroMethod, owner, view, null))
-            return $"_ => {ownerExpr}.{Escape(zeroMethod.Name)}()";
+        {
+            var targetExpr = zeroMethod.IsStatic ? owner.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) : ownerExpr;
+            return $"_ => {targetExpr}.{Escape(zeroMethod.Name)}()";
+        }
 
         var prop = FindProperty(owner, memberName!);
         if (prop is not null && prop.Type.SpecialType == SpecialType.System_Boolean && IsAccessibleFromView(prop, owner, view, null))
-            return $"_ => {ownerExpr}.{Escape(prop.Name)}";
+        {
+            var targetExpr = prop.IsStatic ? owner.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) : ownerExpr;
+            return $"_ => {targetExpr}.{Escape(prop.Name)}";
+        }
 
         context.ReportDiagnostic(Diagnostic.Create(InvalidAction, location,
             $"CanExecute member '{memberName}' on '{owner.Name}' was not found or has an incompatible signature for '{paramType.ToDisplayString()}'."));
@@ -1179,7 +1193,7 @@ internal static class ActionGeneration
     }
 
     private static IPropertySymbol? FindProperty(INamedTypeSymbol owner, string name) =>
-        GetAllHierarchyMembers(owner).OfType<IPropertySymbol>().FirstOrDefault(p => p.Name == name && !p.IsStatic);
+        GetAllHierarchyMembers(owner).OfType<IPropertySymbol>().FirstOrDefault(p => p.Name == name);
 
     private static bool ImplementsInterface(ITypeSymbol type, INamedTypeSymbol iface) =>
         SymbolEqualityComparer.Default.Equals(type, iface) ||

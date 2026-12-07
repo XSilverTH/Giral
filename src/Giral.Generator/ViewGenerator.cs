@@ -141,7 +141,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var member in view.GetMembers())
             names[member.Name.TrimStart('@')] = member.Name;
-        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "BindActions", "BindActivationShortcuts", "BindViewModel", "OnViewModelBound", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "Bindings", "ViewBindings", "Async", "ViewAsync", "ActivationAsync", "Actions", "ActionsFor", "DefaultActionPrefix", "ViewShortcuts", "ActivationShortcuts", "BindMenu", "BindMenuItems", "BindSensitivity", "BindActionableSensitivity", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "HasViewModel", "TryGetViewModel", "BindItem", "UnbindItem", "ItemContext", "ItemActions", "CreateWidget", "CreateWindow", "OnInitialized", "OnActivated", "OnDeactivated", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState", "_giral_RegisterFeatureScope" })
+        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "RegisterGeneratedActions", "RegisterGeneratedActivationShortcuts", "BindActions", "BindActivationShortcuts", "BindViewModel", "OnViewModelBound", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "Bindings", "ViewBindings", "Async", "ViewAsync", "ActivationAsync", "Actions", "ActionsFor", "DefaultActionPrefix", "ViewShortcuts", "ActivationShortcuts", "BindMenu", "BindMenuItems", "BindSensitivity", "BindActionableSensitivity", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "HasViewModel", "TryGetViewModel", "BindItem", "UnbindItem", "ItemContext", "ItemActions", "CreateWidget", "CreateWindow", "OnInitialized", "OnActivated", "OnDeactivated", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState", "_giral_RegisterFeatureScope" })
             names[reserved] = reserved;
         names["Context"] = "Context";
         names["AttachContext"] = "AttachContext";
@@ -430,7 +430,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         builder.AppendLine("    }");
         if (actionPlan.ViewBindings.Count > 0 || actionPlan.ViewShortcuts.Count > 0 || actionPlan.ItemViewBindings.Count > 0)
         {
-            builder.AppendLine("    protected override void BindActions()");
+            builder.AppendLine("    protected override void RegisterGeneratedActions()");
             builder.AppendLine("    {");
             foreach (var binding in actionPlan.ViewBindings)
                 builder.Append("        ").AppendLine(binding);
@@ -448,7 +448,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         }
         if (actionPlan.ActivationShortcuts.Count > 0)
         {
-            builder.AppendLine("    protected override void BindActivationShortcuts()");
+            builder.AppendLine("    protected override void RegisterGeneratedActivationShortcuts()");
             builder.AppendLine("    {");
             foreach (var shortcut in actionPlan.ActivationShortcuts)
                 builder.Append("        ").AppendLine(shortcut);

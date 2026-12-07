@@ -787,11 +787,50 @@ public sealed class ActionScope : IDisposable
         dispatcher.VerifyAccess();
         if (disposed || !lifetime.IsActive || !routes.TryGetValue(name, out var route))
             return false;
-        if (!route.CanExecuteTarget(target) || route.Action is not { } native)
+        if (!route.IsParameterTypeCompatible(parameter.VariantType) || !route.CanExecuteTarget(target) || route.Action is not { } native)
             return false;
         using var variant = parameter.Encode(target);
         native.Activate(variant);
         return true;
+    }
+
+    /// <summary>
+    /// Safely validates <paramref name="parameter"/> against the action's declared GVariant type before activating,
+    /// returning <see langword="false"/> if the action is unavailable or invalid.
+    /// </summary>
+    public bool TryActivate(string name, Variant? parameter = null)
+    {
+        dispatcher.VerifyAccess();
+        if (disposed || !lifetime.IsActive || !routes.TryGetValue(name, out var route))
+            return false;
+        if (!route.IsParameterCompatible(parameter) || !route.IsGloballyExecutable() || route.Action is not { } native)
+            return false;
+        if (!route.TryDecodeVariant(parameter, out var decoded) || !route.CanExecuteTarget(decoded))
+            return false;
+        native.Activate(parameter);
+        return true;
+    }
+
+    /// <summary>
+    /// Validates <paramref name="parameter"/> and activates the named action, reporting malformed or mismatched
+    /// native parameters to <see cref="ErrorSubsystem.Action"/> without triggering GLib assertion criticals.
+    /// </summary>
+    public void Activate(string name, Variant? parameter = null)
+    {
+        dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(disposed || !lifetime.IsActive, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (!routes.TryGetValue(name, out var route) || !route.IsActive)
+            return;
+        if (!route.IsParameterCompatible(parameter))
+        {
+            var msg = route.ExpectedSignature is { } sig
+                ? $"Action '{name}' requires GVariant type '{sig}', but received '{parameter?.GetTypeString() ?? "null"}'."
+                : $"Action '{name}' does not accept parameters.";
+            lifetime.Report(new ArgumentException(msg, nameof(parameter)), ErrorSubsystem.Action, "Activate", ErrorPhase.Execution, name);
+            return;
+        }
+        route.Action?.Activate(parameter);
     }
 
     /// <summary>Manually refreshes enabled states and target sensitivity bindings for the named action.</summary>
@@ -1103,11 +1142,23 @@ public sealed class ActionScope : IDisposable
             this.globalCanExecuteFromCommand = globalCanExecuteFromCommand;
             this.targetValidator = targetValidator;
             this.parameterDecoder = parameterDecoder;
+            expectedVariantType = action.GetParameterType();
+            expectedSignature = expectedVariantType?.PeekString();
         }
+
+        private readonly VariantType? expectedVariantType;
+        private readonly string? expectedSignature;
 
         public SimpleAction? Action => action;
         public ICommand? CurrentCommand => command;
+        public string? ExpectedSignature => expectedSignature;
         public bool IsActive => active && owner is { lifetime.IsActive: true } && routeLifetime is { IsActive: true };
+
+        public bool IsParameterTypeCompatible(VariantType? actualType) =>
+            expectedVariantType is null ? actualType is null : actualType is not null && actualType.Equal(expectedVariantType);
+
+        public bool IsParameterCompatible(Variant? value) =>
+            expectedVariantType is null ? value is null : value is not null && value.IsOfType(expectedVariantType);
 
         public bool IsGloballyExecutable()
         {
@@ -1198,55 +1249,82 @@ public sealed class ActionScope : IDisposable
 
         public IDisposable BindTargetSensitivity(Widget widget, Func<(bool HasValue, object? Value)> getTarget, LifetimeScope bindingLifetime)
         {
+            var updating = false;
+            var disposedHandle = false;
             void Refresh()
             {
-                if (!active || !bindingLifetime.IsActive)
+                if (disposedHandle || updating || !active || !bindingLifetime.IsActive)
                     return;
                 var (hasValue, target) = getTarget();
                 var sensitive = hasValue && IsGloballyExecutable() && CanExecuteTarget(target);
-                widget.SetSensitive(sensitive);
+                if (widget.GetSensitive() == sensitive)
+                    return;
+                updating = true;
+                try { widget.SetSensitive(sensitive); }
+                finally { updating = false; }
             }
 
+            GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> notifySensitive = (_, _) => Refresh();
+            GObject.Object.NotifySignal.Connect(widget, notifySensitive, detail: "sensitive");
             enabledObservers.Add(Refresh);
-            var retireReg = bindingLifetime.OnRetire(() => enabledObservers.Remove(Refresh));
+            void Cleanup()
+            {
+                if (disposedHandle)
+                    return;
+                disposedHandle = true;
+                enabledObservers.Remove(Refresh);
+                try { GObject.Object.NotifySignal.Disconnect(widget, notifySensitive); }
+                catch { }
+            }
+            var retireReg = bindingLifetime.OnRetire(Cleanup);
             Refresh();
             return new SensitivityHandle(() =>
             {
-                enabledObservers.Remove(Refresh);
+                Cleanup();
                 retireReg.Dispose();
             });
         }
 
         public IDisposable BindActionableSensitivity(Widget widget, Actionable actionable, LifetimeScope bindingLifetime)
         {
+            var updating = false;
+            var disposedHandle = false;
             void Refresh()
             {
-                if (!active || !bindingLifetime.IsActive)
+                if (disposedHandle || updating || !active || !bindingLifetime.IsActive)
                     return;
                 using var targetVariant = actionable.GetActionTargetValue();
-                if (!TryDecodeVariant(targetVariant, out var decoded))
-                {
-                    widget.SetSensitive(false);
+                var sensitive = TryDecodeVariant(targetVariant, out var decoded) &&
+                                IsGloballyExecutable() &&
+                                CanExecuteTarget(decoded);
+                if (widget.GetSensitive() == sensitive)
                     return;
-                }
-                widget.SetSensitive(IsGloballyExecutable() && CanExecuteTarget(decoded));
+                updating = true;
+                try { widget.SetSensitive(sensitive); }
+                finally { updating = false; }
             }
 
-            GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> notify = (_, _) => Refresh();
-            GObject.Object.NotifySignal.Connect(widget, notify, detail: "action-target");
+            GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> notifyTarget = (_, _) => Refresh();
+            GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> notifySensitive = (_, _) => Refresh();
+            GObject.Object.NotifySignal.Connect(widget, notifyTarget, detail: "action-target");
+            GObject.Object.NotifySignal.Connect(widget, notifySensitive, detail: "sensitive");
             enabledObservers.Add(Refresh);
-            var retireReg = bindingLifetime.OnRetire(() =>
+            void Cleanup()
             {
+                if (disposedHandle)
+                    return;
+                disposedHandle = true;
                 enabledObservers.Remove(Refresh);
-                try { GObject.Object.NotifySignal.Disconnect(widget, notify); }
+                try { GObject.Object.NotifySignal.Disconnect(widget, notifyTarget); }
                 catch { }
-            });
+                try { GObject.Object.NotifySignal.Disconnect(widget, notifySensitive); }
+                catch { }
+            }
+            var retireReg = bindingLifetime.OnRetire(Cleanup);
             Refresh();
             return new SensitivityHandle(() =>
             {
-                enabledObservers.Remove(Refresh);
-                try { GObject.Object.NotifySignal.Disconnect(widget, notify); }
-                catch { }
+                Cleanup();
                 retireReg.Dispose();
             });
         }
