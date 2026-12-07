@@ -1,8 +1,21 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Giral;
 
 /// <summary>Builds GTK list-item factories from typed item templates.</summary>
 public static class ItemFactories
 {
+    public static Gtk.SignalListItemFactory Create<T, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
+        ViewContext context)
+        where T : class
+        where TView : class, IManagedItemView<T>
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        context.Dispatcher.VerifyAccess();
+        var controller = new ItemFactoryController<T>(context, ItemTemplateSpec<T>.FromView<TView>());
+        return controller.AttachNewFactory();
+    }
+
     public static Gtk.SignalListItemFactory Create<T, TWidget>(
         ViewContext context,
         ItemTemplate<T, TWidget> template)

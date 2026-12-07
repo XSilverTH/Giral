@@ -3,8 +3,27 @@ using System.Collections.Specialized;
 
 namespace Giral;
 
+internal interface ICollectionModel<T> : IDisposable where T : class
+{
+    Gio.ListStore Store { get; }
+    int Count { get; }
+    T this[int index] { get; }
+    bool IsObservingSource { get; }
+    void SetItems(IEnumerable<T> items);
+    void AppendItems(IReadOnlyList<T> items);
+    void Observe(IEnumerable<T> items, INotifyCollectionChanged changes);
+    void Move(int oldIndex, int newIndex);
+    int IndexOf(T item);
+    int IndexOfRow(CollectionRow row);
+    object GetKeyObject(T item);
+    int IndexOfKeyObject(object key);
+    event Action? RowsUpdatedInPlace;
+    event Action? BeforeSplice;
+    event Action? AfterSplice;
+}
+
 /// <summary>A GTK-thread-owned keyed occurrence sequence exposed as a native list store.</summary>
-public sealed class CollectionModel<T, TKey> : IDisposable
+public sealed class CollectionModel<T, TKey> : ICollectionModel<T>
     where T : class
     where TKey : notnull
 {
@@ -13,7 +32,7 @@ public sealed class CollectionModel<T, TKey> : IDisposable
     private readonly IEqualityComparer<TKey> comparer;
     private readonly List<CollectionRow> rows = new();
     private readonly List<TKey> keys = new();
-    private IReadOnlyList<T>? observedItems;
+    private IEnumerable<T>? observedItems;
     private INotifyCollectionChanged? observedChanges;
     private IDisposable? retireRelease;
     private IDisposable? release;
@@ -34,6 +53,32 @@ public sealed class CollectionModel<T, TKey> : IDisposable
     }
 
     public Gio.ListStore Store { get; }
+
+    internal bool IsObservingSource => observedChanges is not null;
+
+    bool ICollectionModel<T>.IsObservingSource => IsObservingSource;
+
+    internal event Action? RowsUpdatedInPlace;
+    internal event Action? BeforeSplice;
+    internal event Action? AfterSplice;
+
+    event Action? ICollectionModel<T>.RowsUpdatedInPlace
+    {
+        add => RowsUpdatedInPlace += value;
+        remove => RowsUpdatedInPlace -= value;
+    }
+
+    event Action? ICollectionModel<T>.BeforeSplice
+    {
+        add => BeforeSplice += value;
+        remove => BeforeSplice -= value;
+    }
+
+    event Action? ICollectionModel<T>.AfterSplice
+    {
+        add => AfterSplice += value;
+        remove => AfterSplice -= value;
+    }
 
     public int Count
     {
@@ -84,12 +129,19 @@ public sealed class CollectionModel<T, TKey> : IDisposable
 
     public void Observe(IReadOnlyList<T> items, INotifyCollectionChanged changes)
     {
+        Observe((IEnumerable<T>)items, changes);
+    }
+
+    public void Observe(IEnumerable<T> items, INotifyCollectionChanged changes)
+    {
         ArgumentNullException.ThrowIfNull(items);
         ArgumentNullException.ThrowIfNull(changes);
         VerifyCanMutate();
+        if (ReferenceEquals(observedChanges, changes) && ReferenceEquals(observedItems, items))
+            return;
+        DetachSource();
         Reconcile(items);
         SubscribeSource(changes);
-        DetachSource();
         observedItems = items;
         observedChanges = changes;
     }
@@ -97,8 +149,71 @@ public sealed class CollectionModel<T, TKey> : IDisposable
     public void Observe(ObservableCollection<T> items)
     {
         ArgumentNullException.ThrowIfNull(items);
-        Observe((IReadOnlyList<T>)items, items);
+        Observe((IEnumerable<T>)items, items);
     }
+
+    public void Move(int oldIndex, int newIndex)
+    {
+        VerifyCanMutate();
+        if ((uint)oldIndex >= (uint)rows.Count)
+            throw new ArgumentOutOfRangeException(nameof(oldIndex));
+        if ((uint)newIndex >= (uint)rows.Count)
+            throw new ArgumentOutOfRangeException(nameof(newIndex));
+        if (oldIndex == newIndex)
+            return;
+
+        if (observedItems is ObservableCollection<T> observable)
+        {
+            observable.Move(oldIndex, newIndex);
+            return;
+        }
+
+        Move(oldIndex, newIndex, 1);
+    }
+
+    public int IndexOf(T item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        VerifyAccess();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (ReferenceEquals(rows[i].Item, item))
+                return i;
+        }
+        var equality = EqualityComparer<T>.Default;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (rows[i].Item is T candidate && equality.Equals(candidate, item))
+                return i;
+        }
+        return -1;
+    }
+
+    public int IndexOfKey(TKey key)
+    {
+        VerifyAccess();
+        for (var i = 0; i < keys.Count; i++)
+        {
+            if (comparer.Equals(keys[i], key))
+                return i;
+        }
+        return -1;
+    }
+
+    int ICollectionModel<T>.IndexOfRow(CollectionRow row)
+    {
+        VerifyAccess();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (ReferenceEquals(rows[i], row))
+                return i;
+        }
+        return -1;
+    }
+
+    object ICollectionModel<T>.GetKeyObject(T item) => keySelector(item);
+
+    int ICollectionModel<T>.IndexOfKeyObject(object key) => key is TKey typed ? IndexOfKey(typed) : -1;
 
     private void SubscribeSource(INotifyCollectionChanged changes) =>
         changes.CollectionChanged += OnCollectionChanged;
@@ -112,16 +227,29 @@ public sealed class CollectionModel<T, TKey> : IDisposable
         switch (args.Action)
         {
             case NotifyCollectionChangedAction.Add:
-                Insert(args.NewStartingIndex, args.NewItems!);
+                if (args.NewStartingIndex >= 0 && args.NewItems is { Count: > 0 } added)
+                    Insert(args.NewStartingIndex, added);
+                else
+                    Reconcile(observedItems!);
                 break;
             case NotifyCollectionChangedAction.Remove:
-                Remove(args.OldStartingIndex, args.OldItems!.Count);
+                if (args.OldStartingIndex >= 0 && args.OldItems is { Count: > 0 } removed)
+                    Remove(args.OldStartingIndex, removed.Count);
+                else
+                    Reconcile(observedItems!);
                 break;
             case NotifyCollectionChangedAction.Replace:
-                Replace(args.NewStartingIndex, args.NewItems!);
+                if (args.NewStartingIndex >= 0 && args.NewItems is { Count: > 0 } newItems &&
+                    args.OldItems is { Count: > 0 } oldItems && newItems.Count == oldItems.Count)
+                    Replace(args.NewStartingIndex, newItems);
+                else
+                    Reconcile(observedItems!);
                 break;
             case NotifyCollectionChangedAction.Move:
-                Move(args.OldStartingIndex, args.NewStartingIndex, args.OldItems!.Count);
+                if (args.OldStartingIndex >= 0 && args.NewStartingIndex >= 0 && args.OldItems is { Count: > 0 } moved)
+                    Move(args.OldStartingIndex, args.NewStartingIndex, moved.Count);
+                else
+                    Reconcile(observedItems!);
                 break;
             case NotifyCollectionChangedAction.Reset:
                 Reconcile(observedItems!);
@@ -191,6 +319,8 @@ public sealed class CollectionModel<T, TKey> : IDisposable
             row.Clear();
         foreach (var row in changed)
             row.NotifyChanged();
+        if (changed.Count > 0)
+            RowsUpdatedInPlace?.Invoke();
     }
 
     private void Move(int oldIndex, int newIndex, int count)
@@ -277,6 +407,8 @@ public sealed class CollectionModel<T, TKey> : IDisposable
             row.Clear();
         foreach (var (row, _) in changed)
             row.NotifyChanged();
+        if (changed.Count > 0)
+            RowsUpdatedInPlace?.Invoke();
     }
 
     private void Splice(uint position, uint removals, GObject.Object[] additions, uint additionCount)
@@ -286,7 +418,9 @@ public sealed class CollectionModel<T, TKey> : IDisposable
         splicing = true;
         try
         {
+            BeforeSplice?.Invoke();
             Store.Splice(position, removals, additions, additionCount);
+            AfterSplice?.Invoke();
         }
         finally
         {

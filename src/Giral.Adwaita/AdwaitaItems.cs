@@ -44,3 +44,67 @@ public static class AdwaitaItems
         return EagerItems.Attach(model, template, owner, target.Add, target.Remove);
     }
 }
+
+/// <summary>Extension methods for binding collections to Libadwaita container surfaces.</summary>
+public static class AdwaitaItemsExtensions
+{
+    public static ContainerItemsSurface AsItemsSurface(this Adw.PreferencesGroup target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return new ContainerItemsSurface(target, target.Add, target.Remove);
+    }
+
+    public static ContainerItemsSurface AsItemsSurface(this Adw.WrapBox target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return new ContainerItemsSurface(target, target.Append, target.Remove, target.ReorderChildAfter);
+    }
+
+    public static ItemsBindingTarget BindItems(this BindingScope scope, Adw.PreferencesGroup target)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return scope.BindItems(target.AsItemsSurface());
+    }
+
+    public static ItemsBindingTarget<TSource> BindItems<TSource>(this BindingScope<TSource> scope, Adw.PreferencesGroup target)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return scope.BindItems(target.AsItemsSurface());
+    }
+
+    public static ItemsBindingTarget BindItems(this IBindingHost host, Adw.PreferencesGroup target)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return host.BindingScope.BindItems(target.AsItemsSurface());
+    }
+
+    public static ItemsBindingTarget<TViewModel> BindItems<TViewModel>(this IBindingHost<TViewModel> host, Adw.PreferencesGroup target)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return host.ViewModelBindingScope.BindItems(target.AsItemsSurface());
+    }
+
+    public static ItemsBindingTarget BindItems(this BindingScope scope, Adw.WrapBox target)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return scope.BindItems(target.AsItemsSurface());
+    }
+
+    public static ItemsBindingTarget<TSource> BindItems<TSource>(this BindingScope<TSource> scope, Adw.WrapBox target)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        return scope.BindItems(target.AsItemsSurface());
+    }
+
+    public static ItemsBindingTarget BindItems(this IBindingHost host, Adw.WrapBox target)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return host.BindingScope.BindItems(target.AsItemsSurface());
+    }
+
+    public static ItemsBindingTarget<TViewModel> BindItems<TViewModel>(this IBindingHost<TViewModel> host, Adw.WrapBox target)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return host.ViewModelBindingScope.BindItems(target.AsItemsSurface());
+    }
+}

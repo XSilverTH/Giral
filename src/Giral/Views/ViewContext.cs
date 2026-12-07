@@ -116,3 +116,15 @@ public interface IManagedView : IAsyncDisposable
         }
     }
 }
+
+/// <summary>A managed view that supports recycled item binding and unbinding.</summary>
+public interface IManagedItemView<in TItem> : IManagedView
+{
+    void BindItem(TItem item);
+    void UnbindItem();
+}
+
+internal interface IInternalViewLifetime
+{
+    LifetimeScope ActiveBindingLifetime { get; }
+}

@@ -7,6 +7,8 @@ namespace Giral;
 public interface IBindingHost
 {
     BindingScope BindingScope { get; }
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    ViewContext BindingViewContext => BindingScope.EffectiveViewContext;
 }
 
 /// <summary>Implemented by model-backed views and binding hosts.</summary>
@@ -30,14 +32,22 @@ public sealed class BindingScope
 {
     private readonly List<IPendingBinding> pending = new();
     private readonly IDisposable? retireRegistration;
+    private readonly ViewContext? viewContext;
+    private ViewContext? fallbackContext;
     private int batchDepth;
     private bool commitPosted;
     private bool retired;
 
     public BindingScope(LifetimeScope lifetime, IUiDispatcher dispatcher)
+        : this(lifetime, dispatcher, null)
+    {
+    }
+
+    internal BindingScope(LifetimeScope lifetime, IUiDispatcher dispatcher, ViewContext? viewContext)
     {
         Lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
         Dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
+        this.viewContext = viewContext;
         dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!lifetime.IsActive, lifetime);
         retireRegistration = lifetime.OnRetire(OnRetired);
@@ -46,12 +56,19 @@ public sealed class BindingScope
     public BindingScope(ViewContext context)
         : this(
             (context ?? throw new ArgumentNullException(nameof(context))).Lifetime,
-            context.Dispatcher)
+            context.Dispatcher,
+            context)
     {
     }
 
     public LifetimeScope Lifetime { get; }
     public IUiDispatcher Dispatcher { get; }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public ViewContext EffectiveViewContext =>
+        viewContext is not null
+            ? (ReferenceEquals(viewContext.Lifetime, Lifetime) ? viewContext : viewContext.WithLifetime(Lifetime))
+            : (fallbackContext ??= new ViewContext(EmptyServiceProvider.Instance, Lifetime, Dispatcher));
 
     public BindingScope<TSource> For<TSource>(TSource source) => new(this, source);
 
@@ -124,6 +141,27 @@ public sealed class BindingScope
         ArgumentNullException.ThrowIfNull(items);
         return Bind(dropDown.AsSelection(items, format, comparer));
     }
+
+    public ItemsBindingTarget BindItems(Gtk.ListView target) =>
+        new(this, EffectiveViewContext, new ListViewSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ItemsBindingTarget BindItems(Gtk.GridView target) =>
+        new(this, EffectiveViewContext, new GridViewSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ColumnItemsBindingTarget BindItems(Gtk.ColumnView target) =>
+        new(this, EffectiveViewContext, target ?? throw new ArgumentNullException(nameof(target)));
+
+    public ItemsBindingTarget BindItems(Gtk.Box target) =>
+        new(this, EffectiveViewContext, new BoxSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ItemsBindingTarget BindItems(Gtk.ListBox target) =>
+        new(this, EffectiveViewContext, new ListBoxSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ItemsBindingTarget BindItems(Gtk.FlowBox target) =>
+        new(this, EffectiveViewContext, new FlowBoxSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ItemsBindingTarget BindItems(IItemsSurface target) =>
+        new(this, EffectiveViewContext, new CustomSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
 
     /// <summary>Commits any pending fluent bindings registered in this scope immediately.</summary>
     public void Commit()
@@ -199,6 +237,12 @@ public sealed class BindingScope
         pending.Clear();
         foreach (var item in remaining)
             item.Cancel();
+    }
+
+    private sealed class EmptyServiceProvider : IServiceProvider
+    {
+        public static readonly EmptyServiceProvider Instance = new();
+        public object? GetService(Type serviceType) => null;
     }
 }
 
@@ -289,6 +333,27 @@ public sealed class BindingScope<TSource>
         ArgumentNullException.ThrowIfNull(items);
         return Bind(dropDown.AsSelection(items, format, comparer));
     }
+
+    public ItemsBindingTarget<TSource> BindItems(Gtk.ListView target) =>
+        new(this, Scope.EffectiveViewContext, new ListViewSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ItemsBindingTarget<TSource> BindItems(Gtk.GridView target) =>
+        new(this, Scope.EffectiveViewContext, new GridViewSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ColumnItemsBindingTarget<TSource> BindItems(Gtk.ColumnView target) =>
+        new(this, Scope.EffectiveViewContext, target ?? throw new ArgumentNullException(nameof(target)));
+
+    public ItemsBindingTarget<TSource> BindItems(Gtk.Box target) =>
+        new(this, Scope.EffectiveViewContext, new BoxSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ItemsBindingTarget<TSource> BindItems(Gtk.ListBox target) =>
+        new(this, Scope.EffectiveViewContext, new ListBoxSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ItemsBindingTarget<TSource> BindItems(Gtk.FlowBox target) =>
+        new(this, Scope.EffectiveViewContext, new FlowBoxSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    public ItemsBindingTarget<TSource> BindItems(IItemsSurface target) =>
+        new(this, Scope.EffectiveViewContext, new CustomSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
 
     public void Commit() => Scope.Commit();
 }

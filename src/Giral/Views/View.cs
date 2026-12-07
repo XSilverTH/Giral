@@ -4,7 +4,7 @@ namespace Giral;
 
 public readonly record struct ViewBlueprint(Assembly Assembly, string ResourcePath, string RootId);
 
-public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRoot : Gtk.Widget
+public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInternalViewLifetime where TRoot : Gtk.Widget
 {
     private readonly int creationThreadId = Environment.CurrentManagedThreadId;
     private LifetimeScope? lifetime;
@@ -29,9 +29,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
 
     protected LifetimeScope BindingLifetime => EnsureBindingLifetime();
 
-    protected BindingScope Bindings => bindingScope ??= new BindingScope(BindingLifetime, Context.Dispatcher);
+    protected BindingScope Bindings => bindingScope ??= new BindingScope(BindingLifetime, Context.Dispatcher, context);
 
-    protected BindingScope ViewBindings => viewBindingScope ??= new BindingScope(Lifetime, Context.Dispatcher);
+    protected BindingScope ViewBindings => viewBindingScope ??= new BindingScope(Lifetime, Context.Dispatcher, context);
 
     protected AsyncScope Async => asyncScope ??= new AsyncScope(BindingLifetime, Context.Dispatcher, ErrorSubsystem.View);
 
@@ -47,7 +47,16 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
     protected ViewContext Context => context
         ?? throw new InvalidOperationException("A view context has not been attached.");
 
+    protected ItemContext? ItemContext =>
+        context is not null && context.TryGet<ItemContext>(out var itemContext) ? itemContext : null;
+
     protected LifetimeScope? ActivationLifetime { get; private set; }
+
+    internal LifetimeScope InternalBindingLifetime => EnsureBindingLifetime();
+
+    LifetimeScope IInternalViewLifetime.ActiveBindingLifetime => EnsureBindingLifetime();
+
+    private protected virtual bool ShouldBindViewModelOnInitialize => true;
 
     protected abstract ViewBlueprint Blueprint { get; }
     protected bool IsInitialized => initialized;
@@ -145,6 +154,21 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
         IEqualityComparer<TItem>? comparer = null) =>
         Bindings.BindSelection(dropDown, items, format, comparer);
 
+    protected ItemsBindingTarget BindItems(Gtk.ListView target) => Bindings.BindItems(target);
+    protected ItemsBindingTarget BindItems(Gtk.GridView target) => Bindings.BindItems(target);
+    protected ColumnItemsBindingTarget BindItems(Gtk.ColumnView target) => Bindings.BindItems(target);
+    protected ItemsBindingTarget BindItems(Gtk.Box target) => Bindings.BindItems(target);
+    protected ItemsBindingTarget BindItems(Gtk.ListBox target) => Bindings.BindItems(target);
+    protected ItemsBindingTarget BindItems(Gtk.FlowBox target) => Bindings.BindItems(target);
+    protected ItemsBindingTarget BindItems(IItemsSurface target) => Bindings.BindItems(target);
+
+    protected ActionScope ItemActions(string prefix = "item")
+    {
+        if (ItemContext is { } itemContext)
+            return itemContext.Actions(prefix);
+        return ActionScope.ForWidget(Root, prefix, BindingLifetime, Context.Dispatcher);
+    }
+
     protected ValueTask ReplaceBindingLifetimeAsync()
     {
         EnsureUsable();
@@ -237,11 +261,14 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
                 ?? throw new InvalidOperationException($"Root object '{blueprint.RootId}' is not a {typeof(TRoot).FullName}.");
 
             BindBlueprint(builder);
-            RunWithBindingBatch(() =>
+            if (ShouldBindViewModelOnInitialize)
             {
-                BindViewModel();
-                OnViewModelBound();
-            });
+                RunWithBindingBatch(() =>
+                {
+                    BindViewModel();
+                    OnViewModelBound();
+                });
+            }
             initialized = true;
             RunWithBindingBatch(OnInitialized);
         }
@@ -422,13 +449,48 @@ public abstract class Window<TRoot> : View<TRoot>, IWindowSource where TRoot : G
     public Gtk.Window CreateWindow() => CreateWidget();
 }
 
-public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewModel> where TRoot : Gtk.Widget
+public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewModel>, IManagedItemView<TViewModel> where TRoot : Gtk.Widget
 {
     private uint modelRevision;
+    private TViewModel viewModel;
+    private bool hasViewModel;
 
-    protected View(TViewModel viewModel) => ViewModel = viewModel;
+    protected View()
+    {
+        viewModel = default!;
+        hasViewModel = false;
+    }
 
-    protected TViewModel ViewModel { get; private set; }
+    protected View(TViewModel viewModel)
+    {
+        this.viewModel = viewModel;
+        hasViewModel = true;
+    }
+
+    protected TViewModel ViewModel
+    {
+        get
+        {
+            if (!hasViewModel)
+                throw new InvalidOperationException("No view model is currently bound to this view.");
+            return viewModel;
+        }
+        private set
+        {
+            viewModel = value;
+            hasViewModel = true;
+        }
+    }
+
+    protected bool HasViewModel => hasViewModel;
+
+    private protected override bool ShouldBindViewModelOnInitialize => hasViewModel;
+
+    protected bool TryGetViewModel(out TViewModel value)
+    {
+        value = hasViewModel ? viewModel : default!;
+        return hasViewModel;
+    }
 
     BindingScope<TViewModel> IBindingHost<TViewModel>.ViewModelBindingScope => Bindings.For(ViewModel);
 
@@ -471,7 +533,62 @@ public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewM
         IEqualityComparer<TItem>? comparer = null) =>
         Bindings.For(ViewModel).BindSelection(dropDown, items, format, comparer);
 
-    private protected override void ReleaseViewState() => ViewModel = default!;
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.ListView target) => Bindings.For(ViewModel).BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.GridView target) => Bindings.For(ViewModel).BindItems(target);
+    protected new ColumnItemsBindingTarget<TViewModel> BindItems(Gtk.ColumnView target) => Bindings.For(ViewModel).BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.Box target) => Bindings.For(ViewModel).BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.ListBox target) => Bindings.For(ViewModel).BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.FlowBox target) => Bindings.For(ViewModel).BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(IItemsSurface target) => Bindings.For(ViewModel).BindItems(target);
+
+    private protected override void ReleaseViewState()
+    {
+        viewModel = default!;
+        hasViewModel = false;
+    }
+
+    public void BindItem(TViewModel item)
+    {
+        EnsureUsable();
+        if (hasViewModel || ActivationLifetime is not null)
+            UnbindItem();
+        ++modelRevision;
+        viewModel = item;
+        hasViewModel = true;
+        if (IsInitialized)
+        {
+            try
+            {
+                RunWithBindingBatch(() =>
+                {
+                    BindViewModel();
+                    OnViewModelBound();
+                });
+                Activate();
+            }
+            catch
+            {
+                UnbindItem();
+                throw;
+            }
+        }
+    }
+
+    public void UnbindItem()
+    {
+        if (IsRetired)
+        {
+            viewModel = default!;
+            hasViewModel = false;
+            return;
+        }
+        EnsureUsable();
+        ++modelRevision;
+        Deactivate();
+        RetireBindingLifetime();
+        viewModel = default!;
+        hasViewModel = false;
+    }
 
     public ValueTask ReplaceViewModelAsync(TViewModel next)
     {

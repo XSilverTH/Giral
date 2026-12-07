@@ -29,6 +29,27 @@ public static class CollectionTransforms
         return model;
     }
 
+    /// <summary>Filters collection rows using a native GTK filter.</summary>
+    public static Gtk.FilterListModel Filter(Gio.ListModel source, Gtk.Filter filter, LifetimeScope lifetime)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentNullException.ThrowIfNull(lifetime);
+        if (!lifetime.IsActive) throw new ObjectDisposedException(nameof(LifetimeScope));
+        lifetime.VerifyAccess();
+
+        var model = Gtk.FilterListModel.New(source, filter);
+        lifetime.OnRetire(() =>
+        {
+            List<Exception>? errors = null;
+            try { model.SetFilter(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { model.SetModel(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            if (errors is { Count: 1 }) throw errors[0];
+            if (errors is { Count: > 1 }) throw new AggregateException(errors);
+        });
+        return model;
+    }
+
     /// <summary>Sorts collection rows. Reused rows whose sort keys change require explicit sorter invalidation.</summary>
     /// <remarks>Call <c>GetSorter().Changed(Gtk.SorterChange.Different)</c> after changing a sort key on a reused row.</remarks>
     public static Gtk.SortListModel Sort<T>(Gio.ListModel source, Comparison<T> compare, LifetimeScope lifetime)
@@ -53,6 +74,43 @@ public static class CollectionTransforms
             if (errors is { Count: > 1 }) throw new AggregateException(errors);
         });
         return model;
+    }
+
+    /// <summary>Sorts collection rows using a native GTK sorter.</summary>
+    public static Gtk.SortListModel Sort(Gio.ListModel source, Gtk.Sorter sorter, LifetimeScope lifetime)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(sorter);
+        ArgumentNullException.ThrowIfNull(lifetime);
+        if (!lifetime.IsActive) throw new ObjectDisposedException(nameof(LifetimeScope));
+        lifetime.VerifyAccess();
+
+        var model = Gtk.SortListModel.New(source, sorter);
+        lifetime.OnRetire(() =>
+        {
+            List<Exception>? errors = null;
+            try { model.SetSorter(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { model.SetModel(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            if (errors is { Count: 1 }) throw errors[0];
+            if (errors is { Count: > 1 }) throw new AggregateException(errors);
+        });
+        return model;
+    }
+
+    internal static Gtk.CustomSorter CreateSorter<T>(Comparison<T> compare, LifetimeScope lifetime, out Action detach)
+        where T : class
+    {
+        var relay = new SortRelay<T>(lifetime, compare);
+        detach = relay.Detach;
+        return Gtk.CustomSorter.New<CollectionRow>(relay.Invoke);
+    }
+
+    internal static Gtk.CustomFilter CreateFilter<T>(Func<T, bool> accept, LifetimeScope lifetime, out Action detach)
+        where T : class
+    {
+        var relay = new FilterRelay<T>(lifetime, accept);
+        detach = relay.Detach;
+        return Gtk.CustomFilter.New(relay.Invoke);
     }
 
     private sealed class FilterRelay<T>(LifetimeScope owner, Func<T, bool> predicate)

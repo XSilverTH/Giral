@@ -1,5 +1,13 @@
 namespace Giral;
 
+/// <summary>Specifies how items can be selected in a collection view.</summary>
+public enum ItemSelectionMode
+{
+    None,
+    Single,
+    Multiple
+}
+
 /// <summary>A typed selection over a native list model.</summary>
 public sealed class ItemSelection<T> : IDisposable where T : class
 {
@@ -56,6 +64,15 @@ public sealed class ItemSelection<T> : IDisposable where T : class
             for (uint i = 0; i < count; i++)
             {
                 if (model.GetObject(i) is CollectionRow row && ReferenceEquals(row.Item, value))
+                {
+                    Native.SetSelected(i);
+                    return;
+                }
+            }
+            var equality = EqualityComparer<T>.Default;
+            for (uint i = 0; i < count; i++)
+            {
+                if (model.GetObject(i) is CollectionRow row && row.Item is T candidate && equality.Equals(candidate, value))
                 {
                     Native.SetSelected(i);
                     return;

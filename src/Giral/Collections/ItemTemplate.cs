@@ -11,6 +11,7 @@ public sealed record ItemTemplate<T, TWidget>(
 public sealed class ItemContext<T> : IBindingHost<T> where T : class
 {
     private readonly IUiDispatcher? dispatcher;
+    private readonly ItemContext? sharedContext;
     private Func<uint>? position;
     private T? item;
     private BindingScope? rawBindings;
@@ -18,17 +19,34 @@ public sealed class ItemContext<T> : IBindingHost<T> where T : class
     private AsyncScope? asyncScope;
     private bool inBindBatch;
 
-    internal ItemContext(T item, Func<uint> position, LifetimeScope lifetime, IUiDispatcher? dispatcher = null)
+    internal ItemContext(T item, Func<uint> position, LifetimeScope lifetime, IUiDispatcher? dispatcher = null, ItemContext? sharedContext = null)
     {
         this.item = item;
         this.position = position;
         Lifetime = lifetime;
         this.dispatcher = dispatcher;
+        this.sharedContext = sharedContext;
     }
 
     public T Item => item ?? throw new ObjectDisposedException(nameof(ItemContext<T>));
 
-    public uint Position => position?.Invoke() ?? throw new ObjectDisposedException(nameof(ItemContext<T>));
+    public uint Position => sharedContext?.Position ?? position?.Invoke() ?? throw new ObjectDisposedException(nameof(ItemContext<T>));
+
+    public int Index => sharedContext?.Index ?? (Position == Gtk.Constants.INVALID_LIST_POSITION ? -1 : checked((int)Position));
+
+    public int DisplayIndex => sharedContext?.DisplayIndex ?? (Index >= 0 ? Index + 1 : 0);
+
+    public int Count => sharedContext?.Count ?? 0;
+
+    public bool IsSelected => sharedContext?.IsSelected ?? false;
+
+    public bool IsFirst => sharedContext?.IsFirst ?? (Position == 0);
+
+    public bool IsLast => sharedContext?.IsLast ?? false;
+
+    public ItemContext Context => sharedContext ?? throw new InvalidOperationException("No live item collection context is attached.");
+
+    public ActionScope Actions(string prefix = "item") => Context.Actions(prefix);
 
     public LifetimeScope Lifetime { get; }
 
@@ -84,6 +102,14 @@ public sealed class ItemContext<T> : IBindingHost<T> where T : class
         Func<TItem, string>? format = null,
         IEqualityComparer<TItem>? comparer = null) =>
         Bindings.BindSelection(dropDown, items, format, comparer);
+
+    public ItemsBindingTarget<T> BindItems(Gtk.ListView target) => Bindings.BindItems(target);
+    public ItemsBindingTarget<T> BindItems(Gtk.GridView target) => Bindings.BindItems(target);
+    public ColumnItemsBindingTarget<T> BindItems(Gtk.ColumnView target) => Bindings.BindItems(target);
+    public ItemsBindingTarget<T> BindItems(Gtk.Box target) => Bindings.BindItems(target);
+    public ItemsBindingTarget<T> BindItems(Gtk.ListBox target) => Bindings.BindItems(target);
+    public ItemsBindingTarget<T> BindItems(Gtk.FlowBox target) => Bindings.BindItems(target);
+    public ItemsBindingTarget<T> BindItems(IItemsSurface target) => Bindings.BindItems(target);
 
     internal void BeginBindBatch() => inBindBatch = true;
 
