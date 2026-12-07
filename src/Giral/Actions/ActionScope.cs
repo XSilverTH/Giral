@@ -118,10 +118,10 @@ public sealed class ActionScope : IDisposable
     {
         ArgumentNullException.ThrowIfNull(execute);
         var child = lifetime.CreateChild();
-        var operation = CreateOperation<bool>(child, (_, token) => execute(token), policy);
+        var operation = new ScopedOperation(child, dispatcher, execute, policy, default, default, null, ErrorSubsystem.Action);
         try
         {
-            var action = Register(name, null, (_, _) => Observe(operation.RunAsync(true), child, name), () => true, null);
+            var action = Register(name, null, (_, _) => Observe(operation.RunAsync(), child, name), () => true, null);
             routes[name].AddCleanup(() => { operation.Cancel(); child.Retire(); });
             return action;
         }

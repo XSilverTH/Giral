@@ -5,6 +5,7 @@ public sealed class ViewContext
 {
     private readonly object? feature;
     private readonly Type? featureType;
+    private AsyncScope? asyncScope;
 
     public ViewContext(IServiceProvider services, LifetimeScope lifetime, IUiDispatcher dispatcher)
         : this(services, lifetime, dispatcher, null, null, null)
@@ -41,6 +42,7 @@ public sealed class ViewContext
     public LifetimeScope Lifetime { get; }
     public IUiDispatcher Dispatcher { get; }
     public ViewContext? Parent { get; }
+    public AsyncScope Async => asyncScope ??= new AsyncScope(Lifetime, Dispatcher, ErrorSubsystem.View);
 
     /// <summary>Returns a context that exposes <paramref name="value"/> as an inherited typed feature.</summary>
     public ViewContext With<T>(T value)

@@ -7,13 +7,68 @@ public static class EagerItems
         Gtk.Box target,
         CollectionModel<T, TKey> model,
         ItemTemplate<T, TWidget> template,
+        ViewContext context)
+        where T : class
+        where TKey : notnull
+        where TWidget : Gtk.Widget
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Attach(target, model, template, context.Lifetime, context.Dispatcher);
+    }
+
+    public static IDisposable Attach<T, TKey, TWidget>(
+        Gtk.Box target,
+        CollectionModel<T, TKey> model,
+        ItemTemplate<T, TWidget> template,
+        LifetimeScope owner,
+        IUiDispatcher dispatcher)
+        where T : class
+        where TKey : notnull
+        where TWidget : Gtk.Widget
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        return AttachCore(model, template, owner, dispatcher, target.Append, target.Remove);
+    }
+
+    public static IDisposable Attach<T, TKey, TWidget>(
+        Gtk.Box target,
+        CollectionModel<T, TKey> model,
+        ItemTemplate<T, TWidget> template,
         LifetimeScope owner)
         where T : class
         where TKey : notnull
         where TWidget : Gtk.Widget
     {
         ArgumentNullException.ThrowIfNull(target);
-        return Attach(model, template, owner, target.Append, target.Remove);
+        return AttachCore(model, template, owner, UiDispatcher.TryFromCurrentSynchronizationContext(), target.Append, target.Remove);
+    }
+
+    public static IDisposable Attach<T, TKey, TWidget>(
+        Gtk.ListBox target,
+        CollectionModel<T, TKey> model,
+        ItemTemplate<T, TWidget> template,
+        ViewContext context)
+        where T : class
+        where TKey : notnull
+        where TWidget : Gtk.Widget
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Attach(target, model, template, context.Lifetime, context.Dispatcher);
+    }
+
+    public static IDisposable Attach<T, TKey, TWidget>(
+        Gtk.ListBox target,
+        CollectionModel<T, TKey> model,
+        ItemTemplate<T, TWidget> template,
+        LifetimeScope owner,
+        IUiDispatcher dispatcher)
+        where T : class
+        where TKey : notnull
+        where TWidget : Gtk.Widget
+    {
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        return AttachListBoxCore(target, model, template, owner, dispatcher);
     }
 
     public static IDisposable Attach<T, TKey, TWidget>(
@@ -21,6 +76,17 @@ public static class EagerItems
         CollectionModel<T, TKey> model,
         ItemTemplate<T, TWidget> template,
         LifetimeScope owner)
+        where T : class
+        where TKey : notnull
+        where TWidget : Gtk.Widget =>
+        AttachListBoxCore(target, model, template, owner, UiDispatcher.TryFromCurrentSynchronizationContext());
+
+    private static IDisposable AttachListBoxCore<T, TKey, TWidget>(
+        Gtk.ListBox target,
+        CollectionModel<T, TKey> model,
+        ItemTemplate<T, TWidget> template,
+        LifetimeScope owner,
+        IUiDispatcher? dispatcher)
         where T : class
         where TKey : notnull
         where TWidget : Gtk.Widget
@@ -43,7 +109,7 @@ public static class EagerItems
                 target.Remove(row);
         }
 
-        var attachment = Attach(model, template, owner, Append, Remove);
+        var attachment = AttachCore(model, template, owner, dispatcher, Append, Remove);
         var release = owner.OnRetire(attachment.Dispose);
         return new Subscription(() =>
         {
@@ -61,6 +127,34 @@ public static class EagerItems
         Action<TWidget> remove)
         where T : class
         where TKey : notnull
+        where TWidget : Gtk.Widget =>
+        AttachCore(model, template, owner, UiDispatcher.TryFromCurrentSynchronizationContext(), append, remove);
+
+    /// <summary>Attaches item roots through the supplied container-specific mount operations.</summary>
+    public static IDisposable Attach<T, TKey, TWidget>(
+        CollectionModel<T, TKey> model,
+        ItemTemplate<T, TWidget> template,
+        LifetimeScope owner,
+        IUiDispatcher dispatcher,
+        Action<TWidget> append,
+        Action<TWidget> remove)
+        where T : class
+        where TKey : notnull
+        where TWidget : Gtk.Widget
+    {
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        return AttachCore(model, template, owner, dispatcher, append, remove);
+    }
+
+    private static IDisposable AttachCore<T, TKey, TWidget>(
+        CollectionModel<T, TKey> model,
+        ItemTemplate<T, TWidget> template,
+        LifetimeScope owner,
+        IUiDispatcher? dispatcher,
+        Action<TWidget> append,
+        Action<TWidget> remove)
+        where T : class
+        where TKey : notnull
         where TWidget : Gtk.Widget
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -72,7 +166,7 @@ public static class EagerItems
         ArgumentNullException.ThrowIfNull(remove);
         if (!owner.IsActive) throw new ObjectDisposedException(nameof(LifetimeScope));
 
-        var attachment = new Attachment<T, TKey, TWidget>(model, template, owner, append, remove);
+        var attachment = new Attachment<T, TKey, TWidget>(model, template, owner, dispatcher, append, remove);
         attachment.Initialize();
         return attachment;
     }
@@ -85,6 +179,7 @@ public static class EagerItems
         private readonly CollectionModel<T, TKey> model;
         private readonly ItemTemplate<T, TWidget> template;
         private readonly LifetimeScope owner;
+        private readonly IUiDispatcher? dispatcher;
         private readonly Action<TWidget> append;
         private readonly Action<TWidget> remove;
         private readonly List<Entry> entries = new();
@@ -92,11 +187,12 @@ public static class EagerItems
         private bool disposed;
 
         internal Attachment(CollectionModel<T, TKey> model, ItemTemplate<T, TWidget> template,
-            LifetimeScope owner, Action<TWidget> append, Action<TWidget> remove)
+            LifetimeScope owner, IUiDispatcher? dispatcher, Action<TWidget> append, Action<TWidget> remove)
         {
             this.model = model;
             this.template = template;
             this.owner = owner;
+            this.dispatcher = dispatcher;
             this.append = append;
             this.remove = remove;
         }
@@ -178,7 +274,7 @@ public static class EagerItems
             var entry = new Entry(row, widget) { Position = position };
             entry.Changed = () => Rebind(entry);
             row.Changed += entry.Changed;
-            try { entry.Bind(template, owner); }
+            try { entry.Bind(template, owner, dispatcher); }
             catch
             {
                 row.Changed -= entry.Changed;
@@ -191,7 +287,7 @@ public static class EagerItems
         private void Rebind(Entry entry)
         {
             if (disposed || !owner.IsActive) return;
-            try { entry.Bind(template, owner); }
+            try { entry.Bind(template, owner, dispatcher); }
             catch (Exception error) { owner.Report(error, ErrorSubsystem.Collection, "ItemChanged"); }
         }
 
@@ -219,17 +315,25 @@ public static class EagerItems
         private sealed class Entry(CollectionRow row, TWidget widget)
         {
             private LifetimeScope? binding;
+            private ItemContext<T>? context;
             internal CollectionRow Row { get; } = row;
             internal TWidget Widget { get; } = widget;
             internal uint Position { get; set; }
             internal Action? Changed { get; set; }
 
-            internal void Bind(ItemTemplate<T, TWidget> template, LifetimeScope owner)
+            internal void Bind(ItemTemplate<T, TWidget> template, LifetimeScope owner, IUiDispatcher? dispatcher)
             {
                 DisposeBinding(owner);
                 var item = Row.Item as T ?? throw new InvalidOperationException("The collection row contains an unexpected item type.");
                 binding = owner.CreateChild();
-                try { template.Bind(Widget, new ItemContext<T>(item, () => Position, binding)); }
+                var activeDispatcher = dispatcher ?? UiDispatcher.TryFromCurrentSynchronizationContext();
+                context = new ItemContext<T>(item, () => Position, binding, activeDispatcher);
+                context.BeginBindBatch();
+                try
+                {
+                    template.Bind(Widget, context);
+                    context.EndBindBatch();
+                }
                 catch
                 {
                     DisposeBinding(owner);
@@ -239,6 +343,8 @@ public static class EagerItems
 
             internal void DisposeBinding(LifetimeScope owner)
             {
+                context?.Clear();
+                context = null;
                 var current = binding;
                 binding = null;
                 current?.Retire();

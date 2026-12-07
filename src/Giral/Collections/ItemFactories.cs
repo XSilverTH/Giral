@@ -4,7 +4,36 @@ namespace Giral;
 public static class ItemFactories
 {
     public static Gtk.SignalListItemFactory Create<T, TWidget>(
+        ViewContext context,
+        ItemTemplate<T, TWidget> template)
+        where T : class
+        where TWidget : Gtk.Widget
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return Create(context.Lifetime, context.Dispatcher, template);
+    }
+
+    public static Gtk.SignalListItemFactory Create<T, TWidget>(
         LifetimeScope owner,
+        ItemTemplate<T, TWidget> template)
+        where T : class
+        where TWidget : Gtk.Widget =>
+        CreateCore(owner, UiDispatcher.TryFromCurrentSynchronizationContext(), template);
+
+    public static Gtk.SignalListItemFactory Create<T, TWidget>(
+        LifetimeScope owner,
+        IUiDispatcher dispatcher,
+        ItemTemplate<T, TWidget> template)
+        where T : class
+        where TWidget : Gtk.Widget
+    {
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        return CreateCore(owner, dispatcher, template);
+    }
+
+    private static Gtk.SignalListItemFactory CreateCore<T, TWidget>(
+        LifetimeScope owner,
+        IUiDispatcher? dispatcher,
         ItemTemplate<T, TWidget> template)
         where T : class
         where TWidget : Gtk.Widget
@@ -16,7 +45,7 @@ public static class ItemFactories
         owner.VerifyAccess();
 
         var factory = Gtk.SignalListItemFactory.New();
-        var relay = new FactoryRelay<T, TWidget>(owner, template, factory);
+        var relay = new FactoryRelay<T, TWidget>(owner, dispatcher, template, factory);
         factory.OnSetup += relay.Setup;
         factory.OnBind += relay.Bind;
         factory.OnUnbind += relay.Unbind;
@@ -29,9 +58,9 @@ public static class ItemFactories
     {
         private Controller? controller;
 
-        public FactoryRelay(LifetimeScope owner, ItemTemplate<T, TWidget> template, Gtk.SignalListItemFactory factory)
+        public FactoryRelay(LifetimeScope owner, IUiDispatcher? dispatcher, ItemTemplate<T, TWidget> template, Gtk.SignalListItemFactory factory)
         {
-            controller = new Controller(owner, template, factory, this);
+            controller = new Controller(owner, dispatcher, template, factory, this);
         }
 
         public void Setup(object? sender, Gtk.SignalListItemFactory.SetupSignalArgs args) =>
@@ -62,16 +91,18 @@ public static class ItemFactories
         private sealed class Controller
         {
             private readonly LifetimeScope owner;
+            private readonly IUiDispatcher? dispatcher;
             private readonly ItemTemplate<T, TWidget> template;
             private readonly Dictionary<Gtk.ListItem, ItemState> items = new(ReferenceEqualityComparer.Instance);
             private Gtk.SignalListItemFactory? factory;
             private FactoryRelay<T, TWidget>? relay;
             private bool detached;
 
-            public Controller(LifetimeScope owner, ItemTemplate<T, TWidget> template,
+            public Controller(LifetimeScope owner, IUiDispatcher? dispatcher, ItemTemplate<T, TWidget> template,
                 Gtk.SignalListItemFactory factory, FactoryRelay<T, TWidget> relay)
             {
                 this.owner = owner;
+                this.dispatcher = dispatcher;
                 this.template = template;
                 this.factory = factory;
                 this.relay = relay;
@@ -156,7 +187,6 @@ public static class ItemFactories
                 if (errors is { Count: > 1 }) throw new AggregateException(errors);
             }
 
-
             private void BindItem(ItemState state)
             {
                 EndBinding(state);
@@ -166,16 +196,19 @@ public static class ItemFactories
                     throw new InvalidOperationException("The collection row contains an item of an unexpected type.");
 
                 var activation = owner.CreateChild();
-                var context = new ItemContext<T>(item, () => state.ListItem.Position, activation);
+                var activeDispatcher = dispatcher ?? UiDispatcher.TryFromCurrentSynchronizationContext();
+                var context = new ItemContext<T>(item, () => state.ListItem.Position, activation, activeDispatcher);
                 Action changed = () => Invoke("ItemChanged", () =>
                 {
                     if (state.IsBoundTo(row))
                         BindItem(state);
                 });
                 state.Activate(row, activation, changed, context);
+                context.BeginBindBatch();
                 try
                 {
                     template.Bind(state.Widget, context);
+                    context.EndBindBatch();
                 }
                 catch
                 {

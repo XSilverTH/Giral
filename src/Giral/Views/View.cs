@@ -11,6 +11,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
     private LifetimeScope? bindingLifetime;
     private BindingScope? bindingScope;
     private BindingScope? viewBindingScope;
+    private AsyncScope? asyncScope;
+    private AsyncScope? viewAsyncScope;
+    private AsyncScope? activationAsyncScope;
     private TRoot? root;
     private bool initialized;
     private bool initializing;
@@ -29,6 +32,15 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
     protected BindingScope Bindings => bindingScope ??= new BindingScope(BindingLifetime, Context.Dispatcher);
 
     protected BindingScope ViewBindings => viewBindingScope ??= new BindingScope(Lifetime, Context.Dispatcher);
+
+    protected AsyncScope Async => asyncScope ??= new AsyncScope(BindingLifetime, Context.Dispatcher, ErrorSubsystem.View);
+
+    protected AsyncScope ViewAsync => viewAsyncScope ??= new AsyncScope(Lifetime, Context.Dispatcher, ErrorSubsystem.View);
+
+    protected AsyncScope ActivationAsync => activationAsyncScope ??= new AsyncScope(
+        ActivationLifetime ?? throw new InvalidOperationException("The view is not currently active."),
+        Context.Dispatcher,
+        ErrorSubsystem.View);
 
     BindingScope IBindingHost.BindingScope => Bindings;
 
@@ -79,6 +91,10 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
     protected abstract void ClearBlueprint();
 
     protected virtual void OnInitialized() { }
+
+    protected virtual void OnActivated() { }
+
+    protected virtual void OnDeactivated() { }
 
     private protected virtual void ReleaseViewState() { }
 
@@ -135,6 +151,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
         var scope = EnsureLifetime();
         var previous = EnsureBindingLifetime();
         bindingScope = null;
+        asyncScope = null;
         bindingLifetime = scope.CreateChild();
         previous.Retire();
         return previous.IsExecutingWithin() ? ValueTask.CompletedTask : previous.DisposeAsync();
@@ -146,6 +163,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
         var scope = EnsureLifetime();
         var previous = EnsureBindingLifetime();
         bindingScope = null;
+        asyncScope = null;
         bindingLifetime = scope.CreateChild();
         previous.Retire();
     }
@@ -154,7 +172,19 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
     {
         EnsureUsable();
         var scope = EnsureLifetime();
-        ActivationLifetime ??= scope.CreateChild();
+        if (ActivationLifetime is not null)
+            return;
+        var activation = scope.CreateChild();
+        activationAsyncScope = null;
+        activation.OnRetire(() =>
+        {
+            if (ReferenceEquals(ActivationLifetime, activation))
+                ActivationLifetime = null;
+            activationAsyncScope = null;
+            OnDeactivated();
+        });
+        ActivationLifetime = activation;
+        RunWithBindingBatch(OnActivated);
     }
 
     public void Deactivate()
@@ -164,6 +194,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
         if (previous is null)
             return;
         ActivationLifetime = null;
+        activationAsyncScope = null;
         previous.Retire();
     }
 
@@ -174,6 +205,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
         if (previous is null)
             return ValueTask.CompletedTask;
         ActivationLifetime = null;
+        activationAsyncScope = null;
         previous.Retire();
         return previous.IsExecutingWithin() ? ValueTask.CompletedTask : previous.DisposeAsync();
     }
@@ -317,6 +349,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRo
         bindingLifetime = null;
         bindingScope = null;
         viewBindingScope = null;
+        asyncScope = null;
+        viewAsyncScope = null;
+        activationAsyncScope = null;
         if (resourcesRetained)
         {
             try
