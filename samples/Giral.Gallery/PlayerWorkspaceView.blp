@@ -1,0 +1,51 @@
+using Gtk 4.0;
+using GiralGallery 1.0;
+using GiralControls 1.0;
+
+Gtk.Box workspace_root {
+  orientation: vertical;
+  spacing: 8;
+
+  Gtk.Label workspace_title {
+    label: "Workspace";
+    xalign: 0;
+    styles ["heading"]
+  }
+
+  Gtk.Overlay workspace_overlay {
+    child: GiralGallery.WorkspaceSurfaceView surface_host {};
+
+    [overlay]
+    GiralGallery.WorkspaceControlsView {
+      halign: end;
+      valign: start;
+    }
+
+    [overlay]
+    GiralControls.RemoteStatusPanel {
+      halign: start;
+      valign: end;
+    }
+  }
+
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 6;
+
+    Gtk.Button {
+      label: "Load Inspector";
+      clicked => $OnLoadInspector();
+    }
+
+    Gtk.Button {
+      label: "Swap Inspector";
+      clicked => $OnSwapInspector();
+    }
+  }
+
+  GiralGallery.WorkspaceInspectorView lazy_inspector {
+    lazy: true;
+  }
+
+  GiralControls.NativeHostCard template_card {}
+}

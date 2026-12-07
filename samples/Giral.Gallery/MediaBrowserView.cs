@@ -186,7 +186,7 @@ internal sealed class MediaBrowserViewModel : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
-[View]
+[View(Composable = true)]
 internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
     : View<Gtk.Box, MediaBrowserViewModel>(viewModel)
 {

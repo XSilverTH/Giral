@@ -307,4 +307,24 @@ if dotnet build samples/Giral.Gallery/Giral.Gallery.csproj --no-restore >"$work/
 fi
 rm -f samples/Giral.Gallery/InvalidManagedBindings.cs
 
+cat > samples/Giral.Hello/InvalidComposableWindow.blp <<'EOF'
+using Gtk 4.0;
+Gtk.Window {
+  title: "Invalid";
+}
+EOF
+cat > samples/Giral.Hello/InvalidComposableWindow.cs <<'EOF'
+using Giral;
+
+[View(Composable = true)]
+public partial class InvalidComposableWindow : Window<Gtk.Window>;
+EOF
+if dotnet build samples/Giral.Hello/Giral.Hello.csproj --no-restore >"$work/invalid-composable-window.log" 2>&1 ||
+   ! grep -Eq 'error GIRAL00[12]:.*Window' "$work/invalid-composable-window.log"; then
+  echo 'composable Window did not produce expected GIRAL diagnostic' >&2
+  cat "$work/invalid-composable-window.log" >&2
+  exit 1
+fi
+rm -f samples/Giral.Hello/InvalidComposableWindow.blp samples/Giral.Hello/InvalidComposableWindow.cs
+
 echo 'blueprint: smoke ok'

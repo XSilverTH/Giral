@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Giral;
+using Microsoft.Extensions.DependencyInjection;
 using Giral.Adwaita;
 using Giral.Controls;
 
@@ -1122,9 +1123,17 @@ internal static class BindingChecks
         await DrainAsync(dispatcher);
         Require(inspectorView.DetailControl.GetLabel() == "Beta · score 20", "InspectorCardView leaked notifications from previous ViewModel.");
 
-        // ShowcaseWindow smoke check
-        await using var showcase = new ShowcaseWindow();
-        showcase.AttachContext(new ViewContext(EmptyServices.Instance, owner, dispatcher));
+        // ShowcaseWindow smoke check (declarative Blueprint composition + IFeatureScope)
+        await using var showcaseServices = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+            .AddSingleton<WorkspaceAppRegistry>()
+            .AddScoped<WorkspaceWindowCounter>()
+            .BuildServiceProvider();
+        await using var showcaseScope = showcaseServices.CreateAsyncScope();
+        var showcaseContext = FeatureScope.Create(
+            new ViewContext(showcaseScope.ServiceProvider, owner, dispatcher),
+            ShowcaseWindow.ConfigureServices);
+        await using var showcase = Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance<ShowcaseWindow>(showcaseContext.Services);
+        showcase.AttachContext(showcaseContext);
         var showcaseWidget = showcase.CreateWidget();
         showcase.Activate();
         Require(showcaseWidget.GetTitle() == "Managed Binding Showcase", "ShowcaseWindow did not initialize.");

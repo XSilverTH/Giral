@@ -1,0 +1,15 @@
+using Gtk 4.0;
+using GiralGallery 1.0;
+
+Gtk.Box dual_workspace_root {
+  orientation: horizontal;
+  spacing: 16;
+
+  GiralGallery.PlayerWorkspaceView primary_workspace {
+    hexpand: true;
+  }
+
+  GiralGallery.PlayerWorkspaceView secondary_workspace {
+    hexpand: true;
+  }
+}

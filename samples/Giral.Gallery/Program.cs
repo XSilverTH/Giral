@@ -9,6 +9,8 @@ var builder = AdwaitaApplication.CreateBuilder("org.giral.Gallery", args);
 builder.Services.AddScoped<GalleryScope>();
 builder.Services.AddScoped<GalleryForm>();
 builder.Services.AddScoped<CompositionProbe>();
+builder.Services.AddScoped<WorkspaceWindowCounter>();
+builder.Services.AddSingleton<WorkspaceAppRegistry>();
 builder.Services.AddSingleton<RecordDetailLoader>();
 builder.Services.AddSingleton<MediaPreviewService>();
 builder.Services.AddSingleton(static _ => new NativeLocalization("giral-gallery"));
@@ -136,8 +138,9 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
 
     private void OnOpenShowcase()
     {
-        var showcase = new ShowcaseWindow();
-        showcase.AttachContext(Context.CreateChild());
+        var showcaseContext = Context.CreateFeature(ShowcaseWindow.ConfigureServices);
+        var showcase = ActivatorUtilities.CreateInstance<ShowcaseWindow>(showcaseContext.Services);
+        showcase.AttachContext(showcaseContext);
         var window = showcase.CreateWindow();
         window.SetTransientFor(Root);
         showcase.Activate();

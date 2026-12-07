@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using Giral;
 using Giral.Adwaita;
+using Microsoft.Extensions.DependencyInjection;
 
 internal enum GalleryTheme
 {
@@ -122,7 +123,7 @@ internal sealed class PreferencesModel : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
-[View]
+[View(Composable = true)]
 internal sealed partial class PreferencesView(PreferencesModel model) : View<Gtk.Box, PreferencesModel>(model)
 {
     private BindingHandle? apiKeyBinding;
@@ -206,7 +207,7 @@ internal sealed record PlayerPresentationState(
     bool IsPlaying,
     double Volume);
 
-[View]
+[View(Composable = true)]
 internal sealed partial class PlayerView(PlayerPresentationState initial)
     : View<Gtk.Box, PlayerPresentationState>(initial)
 {
@@ -304,7 +305,7 @@ internal sealed class InspectorItem(string name, string category, int score) : I
     }
 }
 
-[View]
+[View(Composable = true)]
 internal sealed partial class InspectorCardView(InspectorItem? initial = null)
     : View<Gtk.Box, InspectorItem?>(initial)
 {
@@ -342,10 +343,10 @@ internal sealed class ShowcaseViewModel : INotifyPropertyChanged
 }
 
 [View]
-internal sealed partial class ShowcaseWindow : Window<Adw.Window>
+internal sealed partial class ShowcaseWindow(
+    ShowcaseViewModel showcaseModel,
+    PlayerPresentationState initialPlayerState) : Window<Adw.Window>, IFeatureScope
 {
-    private readonly PreferencesModel preferencesModel = new();
-    private readonly ShowcaseViewModel showcaseModel = new();
     private readonly InspectorItem[] items =
     [
         new("Signal Pipeline", "Core", 98),
@@ -353,55 +354,33 @@ internal sealed partial class ShowcaseWindow : Window<Adw.Window>
         new("NativeAOT Publish", "Runtime", 99)
     ];
 
-    private PlayerPresentationState playerState = new(
-        new TrackSnapshot("First Light", "Giral Ensemble", TimeSpan.FromSeconds(185)),
-        TimeSpan.FromSeconds(42),
-        IsPlaying: true,
-        Volume: 0.75);
-
-    private PreferencesView? preferencesView;
-    private PlayerView? playerView;
-    private InspectorCardView? inspectorView;
-    private AsyncShowcaseView? asyncShowcaseView;
-    private MediaBrowserView? mediaBrowserView;
+    private PlayerPresentationState playerState = initialPlayerState;
     private int trackStep;
+
+    public static void ConfigureServices(IServiceCollection services)
+    {
+        services.AddScoped<PreferencesModel>();
+        services.AddScoped<ShowcaseViewModel>();
+        services.AddScoped<MediaBrowserViewModel>();
+        services.AddScoped(static _ => new PlayerPresentationState(
+            new TrackSnapshot("First Light", "Giral Ensemble", TimeSpan.FromSeconds(185)),
+            TimeSpan.FromSeconds(42),
+            IsPlaying: true,
+            Volume: 0.75));
+    }
 
     protected override void OnInitialized()
     {
-        preferencesView = new PreferencesView(preferencesModel);
-        preferencesView.AttachContext(Context.CreateChild());
-        PreferencesSlot.Append(preferencesView.CreateWidget());
-        preferencesView.Activate();
-
-        playerView = new PlayerView(playerState);
-        playerView.AttachContext(Context.CreateChild());
-        PlayerSlot.Append(playerView.CreateWidget());
-        playerView.Activate();
-
-        inspectorView = new InspectorCardView(items[0]);
-        inspectorView.AttachContext(Context.CreateChild());
-        InspectorSlot.Append(inspectorView.CreateWidget());
-        inspectorView.Activate();
-
-        asyncShowcaseView = new AsyncShowcaseView();
-        asyncShowcaseView.AttachContext(Context.CreateChild());
-        AsyncSlot.Append(asyncShowcaseView.CreateWidget());
-        asyncShowcaseView.Activate();
-
-        mediaBrowserView = new MediaBrowserView(new MediaBrowserViewModel());
-        mediaBrowserView.AttachContext(Context.CreateChild());
-        MediaBrowserSlot.Append(mediaBrowserView.CreateWidget());
-        mediaBrowserView.Activate();
-
         showcaseModel.SelectedItem = items[0];
+        _ = InspectorCardHost.View?.ReplaceViewModelAsync(items[0]);
         Bind(ItemPicker.AsSelection(items, item => item.Name))
             .From(showcaseModel, m => m.SelectedItem)
             .TwoWay();
 
         showcaseModel.PropertyChanged += (_, args) =>
         {
-            if (args.PropertyName == nameof(ShowcaseViewModel.SelectedItem) && inspectorView is not null)
-                _ = inspectorView.ReplaceViewModelAsync(showcaseModel.SelectedItem);
+            if (args.PropertyName == nameof(ShowcaseViewModel.SelectedItem) && InspectorCardHost.View is { } inspector)
+                _ = inspector.ReplaceViewModelAsync(showcaseModel.SelectedItem);
         };
     }
 
@@ -419,18 +398,18 @@ internal sealed partial class ShowcaseWindow : Window<Adw.Window>
                 TimeSpan.FromSeconds(42),
                 IsPlaying: true,
                 Volume: 0.75);
-        _ = playerView?.ReplaceViewModelAsync(playerState);
+        _ = PlayerViewHost.View?.ReplaceViewModelAsync(playerState);
     }
 
     private void OnTogglePlay()
     {
         playerState = playerState with { IsPlaying = !playerState.IsPlaying };
-        _ = playerView?.ReplaceViewModelAsync(playerState);
+        _ = PlayerViewHost.View?.ReplaceViewModelAsync(playerState);
     }
 
     private void OnClearTrack()
     {
         playerState = playerState with { CurrentTrack = null, IsPlaying = false, Position = TimeSpan.Zero };
-        _ = playerView?.ReplaceViewModelAsync(playerState);
+        _ = PlayerViewHost.View?.ReplaceViewModelAsync(playerState);
     }
 }

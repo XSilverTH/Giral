@@ -1,0 +1,11 @@
+using Gtk 4.0;
+
+Gtk.Box controls_root {
+  orientation: horizontal;
+  spacing: 4;
+
+  Gtk.Button ping_button {
+    label: "Ping Session";
+    clicked => $OnPingClicked();
+  }
+}

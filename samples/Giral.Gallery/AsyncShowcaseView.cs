@@ -22,7 +22,7 @@ internal sealed class TelemetryModel : INotifyPropertyChanged
     }
 }
 
-[View]
+[View(Composable = true)]
 internal sealed partial class AsyncShowcaseView : View<Gtk.Box>
 {
     private readonly TelemetryModel telemetry = new();

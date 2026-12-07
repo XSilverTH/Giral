@@ -1,0 +1,16 @@
+using Gtk 4.0;
+using GiralGallery 1.0;
+
+Gtk.Box surface_root {
+  orientation: vertical;
+  spacing: 4;
+  hexpand: true;
+  vexpand: true;
+
+  Gtk.Label surface_label {
+    label: "Surface";
+    xalign: 0;
+  }
+
+  GiralGallery.WorkspaceBadgeView {}
+}

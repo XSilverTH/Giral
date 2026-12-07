@@ -1,5 +1,6 @@
 using Gtk 4.0;
 using Adw 1;
+using GiralGallery 1.0;
 
 Adw.Window showcase_window {
   title: "Managed Binding Showcase";
@@ -20,7 +21,7 @@ Adw.Window showcase_window {
         margin-start: 16;
         margin-end: 16;
 
-        Gtk.Box preferences_slot {}
+        GiralGallery.PreferencesView {}
 
         Gtk.Separator {}
 
@@ -32,7 +33,7 @@ Adw.Window showcase_window {
             xalign: 0;
             styles ["heading"]
           }
-          Gtk.Box player_slot {}
+          GiralGallery.PlayerView player_view_host {}
           Gtk.Box {
             orientation: horizontal;
             spacing: 8;
@@ -62,16 +63,29 @@ Adw.Window showcase_window {
             styles ["heading"]
           }
           Gtk.DropDown item_picker {}
-          Gtk.Box inspector_slot {}
+          GiralGallery.InspectorCardView inspector_card_host {}
         }
 
         Gtk.Separator {}
 
-        Gtk.Box async_slot {}
+        GiralGallery.AsyncShowcaseView {}
 
         Gtk.Separator {}
 
-        Gtk.Box media_browser_slot {}
+        GiralGallery.MediaBrowserView {}
+
+        Gtk.Separator {}
+
+        Gtk.Box {
+          orientation: vertical;
+          spacing: 8;
+          Gtk.Label {
+            label: "Isolated Composable Feature Workspaces";
+            xalign: 0;
+            styles ["heading"]
+          }
+          GiralGallery.DualWorkspaceView {}
+        }
       };
     };
   };
