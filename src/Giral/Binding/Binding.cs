@@ -429,9 +429,16 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
         try
         {
             TSource input;
+            bool hasInput;
             try
             {
-                input = currentSource.Read();
+                if (currentSource.TryRead is { } tryRead)
+                    hasInput = tryRead(out input);
+                else
+                {
+                    input = currentSource.Read();
+                    hasInput = true;
+                }
             }
             catch (Exception ex)
             {
@@ -441,7 +448,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
 
             if (!IsCurrent(token)) return;
 
-            if (!TryConvertToTarget(currentOptions, input, out var value, out var conversionError))
+            if (!TryConvertToTarget(currentOptions, input, hasInput, out var value, out var conversionError))
             {
                 if (throwOnError)
                     throw conversionError!;
@@ -615,9 +622,16 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
                 return;
 
             TSource canonical;
+            bool hasCanonical;
             try
             {
-                canonical = currentSource.Read();
+                if (currentSource.TryRead is { } tryRead)
+                    hasCanonical = tryRead(out canonical);
+                else
+                {
+                    canonical = currentSource.Read();
+                    hasCanonical = true;
+                }
             }
             catch (Exception ex)
             {
@@ -643,7 +657,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
                 if (!IsCurrent(token) || IsSuperseded(op.Sequence)) return;
             }
 
-            if (!TryConvertToTarget(currentOptions, canonical, out var canonicalTarget, out var reconcileError))
+            if (!TryConvertToTarget(currentOptions, canonical, hasCanonical, out var canonicalTarget, out var reconcileError))
             {
                 HandleTargetFailure(currentOptions, currentLifetime, reconcileError!, throwOnError: false);
                 return;
@@ -692,11 +706,12 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
     private static bool TryConvertToTarget(
         BindingOptions<TSource, TTarget> options,
         TSource input,
+        bool hasInput,
         out TTarget value,
         out Exception? error)
     {
         error = null;
-        if (options.HasFallbackValue && input is null)
+        if (options.HasFallbackValue && (!hasInput || input is null))
         {
             value = options.FallbackValue!;
             return true;

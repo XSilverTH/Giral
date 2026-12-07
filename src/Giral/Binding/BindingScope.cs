@@ -1,0 +1,294 @@
+using System.ComponentModel;
+
+namespace Giral;
+
+/// <summary>Implemented by views and binding hosts that own a <see cref="Giral.BindingScope"/>.</summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public interface IBindingHost
+{
+    BindingScope BindingScope { get; }
+}
+
+/// <summary>Implemented by model-backed views and binding hosts.</summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public interface IBindingHost<TViewModel> : IBindingHost
+{
+    BindingScope<TViewModel> ViewModelBindingScope { get; }
+}
+
+internal interface IPendingBinding
+{
+    bool IsCommitted { get; }
+    void Commit();
+    void Cancel();
+}
+
+/// <summary>
+/// Owns a group of managed bindings sharing a <see cref="LifetimeScope"/> and <see cref="IUiDispatcher"/>.
+/// </summary>
+public sealed class BindingScope
+{
+    private readonly List<IPendingBinding> pending = new();
+    private readonly IDisposable? retireRegistration;
+    private int batchDepth;
+    private bool commitPosted;
+    private bool retired;
+
+    public BindingScope(LifetimeScope lifetime, IUiDispatcher dispatcher)
+    {
+        Lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
+        Dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
+        dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(!lifetime.IsActive, lifetime);
+        retireRegistration = lifetime.OnRetire(OnRetired);
+    }
+
+    public BindingScope(ViewContext context)
+        : this(
+            (context ?? throw new ArgumentNullException(nameof(context))).Lifetime,
+            context.Dispatcher)
+    {
+    }
+
+    public LifetimeScope Lifetime { get; }
+    public IUiDispatcher Dispatcher { get; }
+
+    public BindingScope<TSource> For<TSource>(TSource source) => new(this, source);
+
+    public TargetBinding<TTargetValue> Bind<TTarget, TTargetValue>(
+        TTarget target,
+        Func<TTarget, TTargetValue> property)
+        where TTarget : GObject.Object
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(property);
+        throw new NotSupportedException(
+            $"Target property selector for '{typeof(TTarget).Name}' was not intercepted at compile time. " +
+            "Pass a GObject.Property<TValue, TOwner> definition (for example Gtk.Label.Label_PropertyDefinition) " +
+            "or ensure the Giral source generator and InterceptorsNamespaces are enabled.");
+    }
+
+    public TargetBinding<TTargetValue> Bind<TTarget, TOwner, TTargetValue>(
+        TTarget target,
+        GObject.Property<TTargetValue, TOwner> property)
+        where TTarget : GObject.Object, TOwner
+        where TOwner : class
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(property);
+        return new TargetBinding<TTargetValue>(this, BindingEndpoint<TTargetValue>.ForNativeProperty<TOwner>(target, property));
+    }
+
+    public TargetBinding<TTargetValue> Bind<TTargetValue>(BindingEndpoint<TTargetValue> target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return new TargetBinding<TTargetValue>(this, target);
+    }
+
+    public TargetBinding<TItem?> Bind<TItem>(ItemSelection<TItem> selection) where TItem : class
+    {
+        ArgumentNullException.ThrowIfNull(selection);
+        return new TargetBinding<TItem?>(this, selection.Endpoint);
+    }
+
+    public TargetBinding<TTargetValue> BindProperty<TTargetValue>(
+        GObject.Object target,
+        string nativePropertyName,
+        Func<GObject.Object, TTargetValue> read,
+        Action<GObject.Object, TTargetValue>? write = null)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentException.ThrowIfNullOrWhiteSpace(nativePropertyName);
+        ArgumentNullException.ThrowIfNull(read);
+        return new TargetBinding<TTargetValue>(
+            this,
+            BindingEndpoint<TTargetValue>.ForNativeProperty(target, nativePropertyName, read, write));
+    }
+
+    public TargetBinding<TEnum> BindEnum<TEnum>(
+        Gtk.DropDown dropDown,
+        Func<TEnum, string>? format = null)
+        where TEnum : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(dropDown);
+        return Bind(dropDown.AsEnum(format));
+    }
+
+    public TargetBinding<TItem?> BindSelection<TItem>(
+        Gtk.DropDown dropDown,
+        IReadOnlyList<TItem> items,
+        Func<TItem, string>? format = null,
+        IEqualityComparer<TItem>? comparer = null)
+    {
+        ArgumentNullException.ThrowIfNull(dropDown);
+        ArgumentNullException.ThrowIfNull(items);
+        return Bind(dropDown.AsSelection(items, format, comparer));
+    }
+
+    /// <summary>Commits any pending fluent bindings registered in this scope immediately.</summary>
+    public void Commit()
+    {
+        Dispatcher.VerifyAccess();
+        commitPosted = false;
+        if (retired || !Lifetime.IsActive || pending.Count == 0)
+            return;
+
+        while (pending.Count > 0)
+        {
+            var batch = pending.ToArray();
+            pending.Clear();
+            foreach (var item in batch)
+            {
+                if (!item.IsCommitted)
+                    item.Commit();
+            }
+        }
+    }
+
+    internal void BeginBatch()
+    {
+        Dispatcher.VerifyAccess();
+        batchDepth++;
+    }
+
+    internal void EndBatch()
+    {
+        Dispatcher.VerifyAccess();
+        if (batchDepth > 0)
+            batchDepth--;
+        if (batchDepth == 0)
+            Commit();
+    }
+
+    internal void EnqueuePending(IPendingBinding binding)
+    {
+        Dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(retired || !Lifetime.IsActive, Lifetime);
+        pending.Add(binding);
+        if (batchDepth == 0 && !commitPosted)
+        {
+            commitPosted = true;
+            Dispatcher.Post(CommitScheduled);
+        }
+    }
+
+    internal void RemovePending(IPendingBinding binding) => pending.Remove(binding);
+
+    private void CommitScheduled()
+    {
+        commitPosted = false;
+        if (retired || !Lifetime.IsActive || pending.Count == 0)
+            return;
+        try
+        {
+            Commit();
+        }
+        catch (Exception error)
+        {
+            Lifetime.Report(error, ErrorSubsystem.Binding, "Commit");
+        }
+    }
+
+    private void OnRetired()
+    {
+        retired = true;
+        commitPosted = false;
+        if (pending.Count == 0)
+            return;
+        var remaining = pending.ToArray();
+        pending.Clear();
+        foreach (var item in remaining)
+            item.Cancel();
+    }
+}
+
+/// <summary>
+/// A <see cref="BindingScope"/> paired with a default source object (such as a view's ViewModel).
+/// </summary>
+public sealed class BindingScope<TSource>
+{
+    public BindingScope(BindingScope scope, TSource source)
+    {
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Source = source;
+    }
+
+    public BindingScope Scope { get; }
+    public TSource Source { get; }
+
+    public TargetBinding<TSource, TTargetValue> Bind<TTarget, TTargetValue>(
+        TTarget target,
+        Func<TTarget, TTargetValue> property)
+        where TTarget : GObject.Object
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(property);
+        throw new NotSupportedException(
+            $"Target property selector for '{typeof(TTarget).Name}' was not intercepted at compile time. " +
+            "Pass a GObject.Property<TValue, TOwner> definition (for example Gtk.Label.Label_PropertyDefinition) " +
+            "or ensure the Giral source generator and InterceptorsNamespaces are enabled.");
+    }
+
+    public TargetBinding<TSource, TTargetValue> Bind<TTarget, TOwner, TTargetValue>(
+        TTarget target,
+        GObject.Property<TTargetValue, TOwner> property)
+        where TTarget : GObject.Object, TOwner
+        where TOwner : class
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(property);
+        return new TargetBinding<TSource, TTargetValue>(
+            Scope,
+            Source,
+            BindingEndpoint<TTargetValue>.ForNativeProperty<TOwner>(target, property));
+    }
+
+    public TargetBinding<TSource, TTargetValue> Bind<TTargetValue>(BindingEndpoint<TTargetValue> target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return new TargetBinding<TSource, TTargetValue>(Scope, Source, target);
+    }
+
+    public TargetBinding<TSource, TItem?> Bind<TItem>(ItemSelection<TItem> selection) where TItem : class
+    {
+        ArgumentNullException.ThrowIfNull(selection);
+        return new TargetBinding<TSource, TItem?>(Scope, Source, selection.Endpoint);
+    }
+
+    public TargetBinding<TSource, TTargetValue> BindProperty<TTargetValue>(
+        GObject.Object target,
+        string nativePropertyName,
+        Func<GObject.Object, TTargetValue> read,
+        Action<GObject.Object, TTargetValue>? write = null)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentException.ThrowIfNullOrWhiteSpace(nativePropertyName);
+        ArgumentNullException.ThrowIfNull(read);
+        return new TargetBinding<TSource, TTargetValue>(
+            Scope,
+            Source,
+            BindingEndpoint<TTargetValue>.ForNativeProperty(target, nativePropertyName, read, write));
+    }
+
+    public TargetBinding<TSource, TEnum> BindEnum<TEnum>(
+        Gtk.DropDown dropDown,
+        Func<TEnum, string>? format = null)
+        where TEnum : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(dropDown);
+        return Bind(dropDown.AsEnum(format));
+    }
+
+    public TargetBinding<TSource, TItem?> BindSelection<TItem>(
+        Gtk.DropDown dropDown,
+        IReadOnlyList<TItem> items,
+        Func<TItem, string>? format = null,
+        IEqualityComparer<TItem>? comparer = null)
+    {
+        ArgumentNullException.ThrowIfNull(dropDown);
+        ArgumentNullException.ThrowIfNull(items);
+        return Bind(dropDown.AsSelection(items, format, comparer));
+    }
+
+    public void Commit() => Scope.Commit();
+}

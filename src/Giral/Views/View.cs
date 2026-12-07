@@ -4,11 +4,13 @@ namespace Giral;
 
 public readonly record struct ViewBlueprint(Assembly Assembly, string ResourcePath, string RootId);
 
-public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widget
+public abstract partial class View<TRoot> : IManagedView, IBindingHost where TRoot : Gtk.Widget
 {
     private readonly int creationThreadId = Environment.CurrentManagedThreadId;
     private LifetimeScope? lifetime;
     private LifetimeScope? bindingLifetime;
+    private BindingScope? bindingScope;
+    private BindingScope? viewBindingScope;
     private TRoot? root;
     private bool initialized;
     private bool initializing;
@@ -23,6 +25,12 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
     protected LifetimeScope Lifetime => EnsureLifetime();
 
     protected LifetimeScope BindingLifetime => EnsureBindingLifetime();
+
+    protected BindingScope Bindings => bindingScope ??= new BindingScope(BindingLifetime, Context.Dispatcher);
+
+    protected BindingScope ViewBindings => viewBindingScope ??= new BindingScope(Lifetime, Context.Dispatcher);
+
+    BindingScope IBindingHost.BindingScope => Bindings;
 
     protected ViewContext Context => context
         ?? throw new InvalidOperationException("A view context has not been attached.");
@@ -82,11 +90,51 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
             ?? throw new InvalidOperationException($"Object '{id}' is missing or is not a {typeof(T).FullName}.");
     }
 
+    protected TargetBinding<TTargetValue> Bind<TTarget, TTargetValue>(
+        TTarget target,
+        Func<TTarget, TTargetValue> property)
+        where TTarget : GObject.Object =>
+        Bindings.Bind(target, property);
+
+    protected TargetBinding<TTargetValue> Bind<TTarget, TOwner, TTargetValue>(
+        TTarget target,
+        GObject.Property<TTargetValue, TOwner> property)
+        where TTarget : GObject.Object, TOwner
+        where TOwner : class =>
+        Bindings.Bind(target, property);
+
+    protected TargetBinding<TTargetValue> Bind<TTargetValue>(BindingEndpoint<TTargetValue> target) =>
+        Bindings.Bind(target);
+
+    protected TargetBinding<TItem?> Bind<TItem>(ItemSelection<TItem> selection) where TItem : class =>
+        Bindings.Bind(selection);
+
+    protected TargetBinding<TTargetValue> BindProperty<TTargetValue>(
+        GObject.Object target,
+        string nativePropertyName,
+        Func<GObject.Object, TTargetValue> read,
+        Action<GObject.Object, TTargetValue>? write = null) =>
+        Bindings.BindProperty(target, nativePropertyName, read, write);
+
+    protected TargetBinding<TEnum> BindEnum<TEnum>(
+        Gtk.DropDown dropDown,
+        Func<TEnum, string>? format = null)
+        where TEnum : struct, Enum =>
+        Bindings.BindEnum(dropDown, format);
+
+    protected TargetBinding<TItem?> BindSelection<TItem>(
+        Gtk.DropDown dropDown,
+        IReadOnlyList<TItem> items,
+        Func<TItem, string>? format = null,
+        IEqualityComparer<TItem>? comparer = null) =>
+        Bindings.BindSelection(dropDown, items, format, comparer);
+
     protected ValueTask ReplaceBindingLifetimeAsync()
     {
         EnsureUsable();
         var scope = EnsureLifetime();
         var previous = EnsureBindingLifetime();
+        bindingScope = null;
         bindingLifetime = scope.CreateChild();
         previous.Retire();
         return previous.IsExecutingWithin() ? ValueTask.CompletedTask : previous.DisposeAsync();
@@ -97,6 +145,7 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
         EnsureUsable();
         var scope = EnsureLifetime();
         var previous = EnsureBindingLifetime();
+        bindingScope = null;
         bindingLifetime = scope.CreateChild();
         previous.Retire();
     }
@@ -156,10 +205,13 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
                 ?? throw new InvalidOperationException($"Root object '{blueprint.RootId}' is not a {typeof(TRoot).FullName}.");
 
             BindBlueprint(builder);
-            BindViewModel();
-            OnViewModelBound();
+            RunWithBindingBatch(() =>
+            {
+                BindViewModel();
+                OnViewModelBound();
+            });
             initialized = true;
-            OnInitialized();
+            RunWithBindingBatch(OnInitialized);
         }
         catch
         {
@@ -263,6 +315,8 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
         initialized = false;
         ActivationLifetime = null;
         bindingLifetime = null;
+        bindingScope = null;
+        viewBindingScope = null;
         if (resourcesRetained)
         {
             try
@@ -285,6 +339,34 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
             throw new AggregateException(errors);
     }
 
+    private protected void RunWithBindingBatch(Action action)
+    {
+        if (context is null)
+        {
+            action();
+            return;
+        }
+        var activeScope = bindingScope;
+        if (activeScope is null)
+        {
+            action();
+            bindingScope?.Commit();
+            viewBindingScope?.Commit();
+            return;
+        }
+        activeScope.BeginBatch();
+        try
+        {
+            action();
+        }
+        finally
+        {
+            activeScope.EndBatch();
+            bindingScope?.Commit();
+            viewBindingScope?.Commit();
+        }
+    }
+
     private protected void EnsureUsable()
     {
         EnsureThread();
@@ -305,7 +387,7 @@ public abstract class Window<TRoot> : View<TRoot>, IWindowSource where TRoot : G
     public Gtk.Window CreateWindow() => CreateWidget();
 }
 
-public abstract class View<TRoot, TViewModel> : View<TRoot> where TRoot : Gtk.Widget
+public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewModel> where TRoot : Gtk.Widget
 {
     private uint modelRevision;
 
@@ -313,9 +395,50 @@ public abstract class View<TRoot, TViewModel> : View<TRoot> where TRoot : Gtk.Wi
 
     protected TViewModel ViewModel { get; private set; }
 
+    BindingScope<TViewModel> IBindingHost<TViewModel>.ViewModelBindingScope => Bindings.For(ViewModel);
+
+    protected new TargetBinding<TViewModel, TTargetValue> Bind<TTarget, TTargetValue>(
+        TTarget target,
+        Func<TTarget, TTargetValue> property)
+        where TTarget : GObject.Object =>
+        Bindings.For(ViewModel).Bind(target, property);
+
+    protected new TargetBinding<TViewModel, TTargetValue> Bind<TTarget, TOwner, TTargetValue>(
+        TTarget target,
+        GObject.Property<TTargetValue, TOwner> property)
+        where TTarget : GObject.Object, TOwner
+        where TOwner : class =>
+        Bindings.For(ViewModel).Bind(target, property);
+
+    protected new TargetBinding<TViewModel, TTargetValue> Bind<TTargetValue>(BindingEndpoint<TTargetValue> target) =>
+        Bindings.For(ViewModel).Bind(target);
+
+    protected new TargetBinding<TViewModel, TItem?> Bind<TItem>(ItemSelection<TItem> selection) where TItem : class =>
+        Bindings.For(ViewModel).Bind(selection);
+
+    protected new TargetBinding<TViewModel, TTargetValue> BindProperty<TTargetValue>(
+        GObject.Object target,
+        string nativePropertyName,
+        Func<GObject.Object, TTargetValue> read,
+        Action<GObject.Object, TTargetValue>? write = null) =>
+        Bindings.For(ViewModel).BindProperty(target, nativePropertyName, read, write);
+
+    protected new TargetBinding<TViewModel, TEnum> BindEnum<TEnum>(
+        Gtk.DropDown dropDown,
+        Func<TEnum, string>? format = null)
+        where TEnum : struct, Enum =>
+        Bindings.For(ViewModel).BindEnum(dropDown, format);
+
+    protected new TargetBinding<TViewModel, TItem?> BindSelection<TItem>(
+        Gtk.DropDown dropDown,
+        IReadOnlyList<TItem> items,
+        Func<TItem, string>? format = null,
+        IEqualityComparer<TItem>? comparer = null) =>
+        Bindings.For(ViewModel).BindSelection(dropDown, items, format, comparer);
+
     private protected override void ReleaseViewState() => ViewModel = default!;
 
-    protected ValueTask ReplaceViewModelAsync(TViewModel next)
+    public ValueTask ReplaceViewModelAsync(TViewModel next)
     {
         EnsureUsable();
         var revision = ++modelRevision;
@@ -325,8 +448,11 @@ public abstract class View<TRoot, TViewModel> : View<TRoot> where TRoot : Gtk.Wi
         ViewModel = next;
         if (IsInitialized)
         {
-            BindViewModel();
-            OnViewModelBound();
+            RunWithBindingBatch(() =>
+            {
+                BindViewModel();
+                OnViewModelBound();
+            });
         }
         return previous;
     }
