@@ -1,10 +1,37 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>true</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageId>Giral</PackageId>
+    <Description>A .NET application framework for GTK 4 with Blueprint, dependency injection, view ownership, and native desktop integration.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);GiralAddPackageContent</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="GirCore.Gtk-4.0" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <ProjectReference Include="../Giral.Build/Giral.Build.csproj"
+                      ReferenceOutputAssembly="false"
+                      PrivateAssets="all"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun" />
+    <ProjectReference Include="../Giral.Generator/Giral.Generator.csproj"
+                      ReferenceOutputAssembly="false"
+                      PrivateAssets="all"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun" />
+    <None Include="../../README.md" Pack="true" PackagePath="README.md" />
+    <None Include="../../build/Giral.Blueprint.targets" Pack="true" PackagePath="buildTransitive/Giral.targets" />
+    <None Include="../../build/Giral.Tooling.targets" Pack="true" PackagePath="buildTransitive/Giral.Tooling.targets" />
   </ItemGroup>
+  <Target Name="GiralAddPackageContent">
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(MSBuildThisFileDirectory)../Giral.Generator/bin/$(Configuration)/netstandard2.0/Giral.Generator.dll"
+                              PackagePath="analyzers/dotnet/cs/Giral.Generator.dll"
+                              BuildAction="None" />
+      <TfmSpecificPackageFile Include="$(MSBuildThisFileDirectory)../Giral.Build/bin/$(Configuration)/net10.0/*.dll"
+                              PackagePath="tools/net10.0/"
+                              BuildAction="None" />
+    </ItemGroup>
+  </Target>
 </Project>

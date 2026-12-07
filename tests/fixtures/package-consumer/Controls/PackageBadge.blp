@@ -1,0 +1,10 @@
+using Gtk 4.0;
+
+template $GiralPackageConsumerBadge : Gtk.Box {
+    orientation: horizontal;
+    spacing: 6;
+
+    Gtk.Label Caption {
+        label: bind template.caption-text;
+    }
+}

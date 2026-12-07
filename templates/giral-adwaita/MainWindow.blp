@@ -1,0 +1,17 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.ApplicationWindow {
+  title: "Giral application";
+  content: Gtk.Box {
+    orientation: vertical;
+    spacing: 12;
+    margin-top: 24;
+    margin-bottom: 24;
+    margin-start: 24;
+    margin-end: 24;
+    Gtk.Label {
+      label: "Hello from Giral and Libadwaita!";
+    };
+  };
+}

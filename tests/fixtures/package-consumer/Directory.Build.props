@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GiralNativeModels>true</GiralNativeModels>
+    <GiralBlueprint>true</GiralBlueprint>
+    <GiralTestPackageVersion Condition="'$(GiralTestPackageVersion)' == ''">0.1.0-alpha.1</GiralTestPackageVersion>
+  </PropertyGroup>
+</Project>

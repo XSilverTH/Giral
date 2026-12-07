@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "Giral",
+  "classifications": ["Giral", "GTK", "Desktop"],
+  "identity": "Giral.Templates.Gtk",
+  "name": "Giral GTK application",
+  "shortName": "giral-gtk",
+  "sourceName": "GiralApp",
+  "preferNameDirectory": true,
+  "symbols": {
+    "applicationId": {
+      "type": "parameter",
+      "datatype": "text",
+      "defaultValue": "org.giral.Application",
+      "replaces": "org.giral.Application",
+      "description": "Reverse-DNS GApplication identifier"
+    }
+  }
+}

@@ -146,4 +146,7 @@
       <Compile Include="$(IntermediateOutputPath)giral/BlueprintInventory.g.cs" Condition="Exists('$(IntermediateOutputPath)giral/BlueprintInventory.g.cs')" />
     </ItemGroup>
   </Target>
+
+  <Import Project="$(MSBuildThisFileDirectory)Giral.Tooling.targets"
+          Condition="Exists('$(MSBuildThisFileDirectory)Giral.Tooling.targets')" />
 </Project>

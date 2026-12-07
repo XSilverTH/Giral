@@ -1,63 +1,79 @@
 # Giral
 
-Giral is a .NET application framework for GTK 4 and Libadwaita. Its goal is to make Blueprint, constructor injection, view ownership and native desktop integration work together while leaving the underlying Gir.Core widgets and APIs accessible. Giral does not provide its own widget toolkit or application loop.
+Giral is a .NET 10 application framework for GTK 4. It adds managed hosting, dependency injection, Blueprint-backed views, generated native components, and desktop services while keeping GTK and Gir.Core as the UI surface. Libadwaita integration is optional and lives in `Giral.Adwaita`.
 
-## Run the gallery
+## Preview
 
-The development target is Linux x64 with a .NET 10 SDK, GTK 4, Libadwaita and GLib 2.80 or later. For single-instance activation and command forwarding, use a desktop session with D-Bus. `Giral.Adwaita` is optional; see `samples/Giral.Hello` for a GTK-only example.
+The preview targets Linux x64. The pinned development stack is .NET SDK 10, Gir.Core GTK/Adwaita 0.8.1, GTK 4.24.2, Libadwaita 1.10.0, GLib 2.90.2, and Blueprint 0.22.2. Managed package versions are `Microsoft.Extensions.DependencyInjection` 10.0.14 and `Microsoft.CodeAnalysis.CSharp` 4.14.0. These pins are not a compatibility promise for other versions or platforms. Install the GTK/Adwaita development libraries and typelibs as needed, plus `blueprint-compiler`, `glib-compile-resources`, and (for native model projection) `g-ir-compiler`. D-Bus session support is needed for single-instance activation and command forwarding.
+
+Preview package IDs are `Giral`, `Giral.Adwaita`, and `Giral.Templates` at `0.1.0-alpha.1`; these are local packages, not published on NuGet. Pack the app packages into a local feed, then pack and install the templates:
 
 ```sh
-dotnet build Giral.slnx
-dotnet run --project samples/Giral.Gallery
+mkdir -p artifacts/feed
+dotnet pack src/Giral -o artifacts/feed
+dotnet pack src/Giral.Adwaita -o artifacts/feed
+dotnet pack templates/Giral.Templates.csproj -o artifacts/feed
+dotnet new install "$PWD/artifacts/feed/Giral.Templates.0.1.0-alpha.1.nupkg"
 ```
 
-Start an Adwaita app with ordinary top-level statements:
+Restore generated apps with that feed plus NuGet.org for ordinary dependencies. The template commands are:
+
+```sh
+dotnet new giral-gtk -n Example
+dotnet new giral-adwaita -n Example
+dotnet new giral-view -n Example
+```
+
+`giral-gtk` and `giral-adwaita` create starter apps; `giral-view` creates a view for an existing app. Set `-p:PackageVersion=...` consistently when building a different preview version. `tests/package-smoke.sh` verifies a fresh local-package app consumer.
+
+## Startup
+
+GTK-only startup uses `Giral` and a native `Gtk.Window`:
 
 ```csharp
+using Giral;
+
+return GtkApplication.CreateBuilder("org.example.MyApp", args)
+    .UseMainWindow<MainWindow>()
+    .Build()
+    .Run();
+
+[View]
+sealed partial class MainWindow : Window<Gtk.Window>
+{
+}
+```
+
+For an Adwaita app, reference `Giral.Adwaita` and choose an Adwaita window:
+
+```csharp
+using Giral;
 using Giral.Adwaita;
 
 return AdwaitaApplication.CreateBuilder("org.example.MyApp", args)
     .UseMainWindow<MainWindow>()
     .Build()
     .Run();
+
+[View]
+sealed partial class MainWindow : Window<Adw.ApplicationWindow>;
 ```
 
-`MainWindow` is managed, accepts normal constructor dependencies, and supplies a native window. Register services on `builder.Services`. Each window has its own DI scope, while singleton services are shared. Call `RunningApplication.RequestStop()` for managed shutdown; `NativeApplication.Quit()` bypasses the async drain. Do not dispose GTK widget wrappers to close windows.
+Register dependencies on `builder.Services`. Each managed window gets its own DI scope; singleton services are shared. Configure application-wide error handling with `builder.UseErrorHandler(report => ...)` or `builder.UseErrorHandling(errors => ...)` (supporting `ErrorDisposition` policies, `ErrorSubsystem`/`ErrorPhase` context, and optional `Microsoft.Extensions.Logging` `ILoggerFactory` resolution from `builder.Services` or `UseLogger(...)`). The managed view is a DI-owned controller, not a native GType subclass. Use `RunningApplication.RequestStop()` for managed shutdown and draining; calling native `Quit()` bypasses that path. GTK/Gir.Core own native object relationships, so do not dispose shared widget wrappers to close windows.
 
-Launches with no arguments activate the existing window or create the first one. Use `UseCommandLine` to route nonempty argument lists in the primary process. Configure application-wide error handling with `builder.UseErrorHandler(report => ...)` or `builder.UseErrorHandling(errors => ...)` (supporting `ErrorDisposition` policies, `ErrorSubsystem`/`ErrorPhase` context, and optional `Microsoft.Extensions.Logging` `ILoggerFactory` resolution from `builder.Services` or `UseLogger(...)`).
+## Blueprint
 
-## Blueprint views
-
-In this source tree, set `<GiralBlueprint>true</GiralBlueprint>` in a project that owns Blueprint files. Builds require the official `blueprint-compiler`, the native typelibs imported by the markup, and `glib-compile-resources`.
-
-For a `MainWindow.blp` with an `Adw.ApplicationWindow` and a named `status_label`:
+In a project that owns `.blp` files, set `<GiralBlueprint>true</GiralBlueprint>`. For managed native model projection, also set `<GiralNativeModels>true</GiralNativeModels>` and install `g-ir-compiler`. `OnInitialized` runs after the generated view members are assigned:
 
 ```csharp
 [View]
 public partial class MainWindow : Window<Adw.ApplicationWindow>
 {
-    protected override void OnInitialized()
-    {
-        StatusLabel.SetLabel("Ready");
-    }
+    protected override void OnInitialized() => StatusLabel.SetLabel("Ready");
 }
 ```
 
-Use `[View("Ui/File.blp", Root = "id")]` to select an explicit file and root. `OnInitialized` runs after the generated typed members have been assigned. The controller may take ordinary constructor dependencies and does not act as a native GType subclass.
-
-### Bind a form
-
-Enable `<GiralNativeModels>true</GiralNativeModels>` and install `g-ir-compiler`. Declare `[assembly: ProjectModel(typeof(FormModel), "ExampleModels", "Form")]` and use `Window<Adw.ApplicationWindow, FormModel>` with normal constructor injection. The model remains a CLR class; implement `INotifyPropertyChanged` (directly or through an MVVM library) to drive changes from managed code.
-
-```blp
-using Gtk 4.0;
-using ExampleModels 1.0;
-
-ExampleModels.Form model {}
-Entry {
-    text: bind model.query bidirectional;
-}
-```
+The view may select a Blueprint file and root with `[View("Ui/File.blp", Root = "id")]`. Native property bindings use Blueprint syntax; for example `text: bind model.query bidirectional;`. Native model declarations are ordinary CLR types, not runtime introspection libraries. See [architecture](docs/architecture.md) for the build pipeline, ownership boundaries, and supported scope.
 
 ### Managed bindings
 
@@ -86,20 +102,23 @@ internal sealed partial class PlayerView(PlayerState state) : View<Gtk.Box, Play
 
 The view supplies its own `ViewModel`, `IUiDispatcher`, and `BindingLifetime` (detached cleanly on `ReplaceViewModelAsync`), while `Giral.Generator` resolves Gir.Core `PropertyDefinition` fields and `INotifyPropertyChanged` dependency paths at compile time for full NativeAOT compatibility. Low-level `BindingEndpoint<T>` and `Binding.Connect` remain available when dynamic endpoints are needed.
 
+Run `dotnet msbuild -t:GiralDescribeBlueprint` from a Blueprint project after building. The target lists source and generated file paths, including directories to add to `GI_TYPELIB_PATH` for native metadata lookup.
+
 ## Verification
 
-The smoke script uses a private D-Bus session and a disposable GTK Broadway display. It requires `dbus-run-session`, `gtk4-broadwayd` and `timeout`.
+The targeted scripts are:
 
 ```sh
 bash tests/blueprint-smoke.sh
 bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Debug/net10.0/Giral.Gallery \
   samples/Giral.Hello/bin/Debug/net10.0/Giral.Hello
-dotnet publish samples/Giral.Gallery -c Release -r linux-x64 -p:PublishAot=true
 dotnet build tests/Giral.ErrorTests/Giral.ErrorTests.csproj
 bash tests/error-smoke.sh tests/Giral.ErrorTests/bin/Debug/net10.0/Giral.ErrorTests
+bash tests/package-smoke.sh
+dotnet publish samples/Giral.Gallery -c Release -r linux-x64 -p:PublishAot=true
 bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Release/net10.0/linux-x64/publish/Giral.Gallery
 dotnet publish tests/Giral.ErrorTests -c Release -r linux-x64 -p:PublishAot=true
 bash tests/error-smoke.sh tests/Giral.ErrorTests/bin/Release/net10.0/linux-x64/publish/Giral.ErrorTests
 ```
 
-See [implementation status](STATUS.md) for architectural decisions, supported versions and work not yet verified.
+GTK smoke runs require `dbus-run-session`, `gtk4-broadwayd`, and `timeout`. Live portal file selection and external URI launch have not been verified. IDE Blueprint tooling, live editor support, and hot reload are not provided.

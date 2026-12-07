@@ -1,0 +1,37 @@
+<Project>
+  <Target Name="GiralDescribeBlueprint"
+          DependsOnTargets="GiralGetReferencedBlueprintMetadata"
+          Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != ''">
+    <ItemGroup>
+      <_GiralToolingSource Include="@(GiralBlueprintFile)" />
+      <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/metadata/**/*.giral.xml"
+                              Condition="Exists('$(IntermediateOutputPath)giral/metadata')" />
+      <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/compiled/**/*.ui"
+                              Condition="Exists('$(IntermediateOutputPath)giral/compiled')" />
+      <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/BlueprintInventory.g.cs"
+                              Condition="Exists('$(IntermediateOutputPath)giral/BlueprintInventory.g.cs')" />
+      <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/resources.xml"
+                              Condition="Exists('$(IntermediateOutputPath)giral/resources.xml')" />
+      <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/Giral.gresource"
+                              Condition="Exists('$(IntermediateOutputPath)giral/Giral.gresource')" />
+      <_GiralToolingGenerated Include="$(GiralNativeModelsOutputDirectory)/NativeModels.giral-types"
+                              Condition="Exists('$(GiralNativeModelsOutputDirectory)/NativeModels.giral-types')" />
+      <_GiralToolingTypelib Include="$(GiralNativeModelsOutputDirectory)/typelibs/*.typelib" />
+      <_GiralToolingTypelib Include="@(_GiralReferencedTypelib)" />
+      <_GiralToolingTypelibDirectory Include="@(_GiralToolingTypelib->'%(RootDir)%(Directory)')" />
+    </ItemGroup>
+
+    <Message Importance="high" Text="Blueprint project: $(MSBuildProjectFullPath)" />
+    <Message Importance="high" Text="Blueprint source: %(_GiralToolingSource.FullPath)" />
+    <Message Importance="high" Text="Generated Blueprint file: %(_GiralToolingGenerated.FullPath)" />
+    <Message Importance="high" Text="Run dotnet build first to generate Blueprint metadata and resources, then rerun this target to inspect them." Condition="'@(_GiralToolingGenerated)' == ''" />
+    <Message Importance="high" Text="If the application has project references, build those projects before querying their exported Blueprint metadata." Condition="'@(_GiralToolingGenerated)' == ''" />
+    <Message Importance="high" Text="No Blueprint source files are included." Condition="'@(_GiralToolingSource)' == ''" />
+    <Message Importance="high" Text="No generated Blueprint files were found; build the project with GiralBlueprint enabled to create them."
+             Condition="'@(_GiralToolingGenerated)' == ''" />
+    <Message Importance="high" Text="Typelib file: %(_GiralToolingTypelib.FullPath)" />
+    <Message Importance="high" Text="No typelib files were found in local or referenced Blueprint metadata."
+             Condition="'@(_GiralToolingTypelib)' == ''" />
+    <Message Importance="high" Text="Add to GI_TYPELIB_PATH for Blueprint language-server lookup: %(_GiralToolingTypelibDirectory.Identity)" />
+  </Target>
+</Project>

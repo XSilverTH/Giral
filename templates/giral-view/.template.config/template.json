@@ -1,0 +1,10 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "Giral",
+  "classifications": ["Giral", "Blueprint", "View"],
+  "identity": "Giral.Templates.View",
+  "name": "Giral Blueprint view",
+  "shortName": "giral-view",
+  "sourceName": "GiralItemView",
+  "tags": {"language": "C#", "type": "item"}
+}

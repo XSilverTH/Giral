@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "Giral",
+  "classifications": ["Giral", "GTK", "Libadwaita", "Desktop"],
+  "identity": "Giral.Templates.Adwaita",
+  "name": "Giral Libadwaita application",
+  "shortName": "giral-adwaita",
+  "sourceName": "GiralApp",
+  "preferNameDirectory": true,
+  "symbols": {
+    "applicationId": {
+      "type": "parameter",
+      "datatype": "text",
+      "defaultValue": "org.giral.Application",
+      "replaces": "org.giral.Application",
+      "description": "Reverse-DNS GApplication identifier"
+    }
+  }
+}
