@@ -163,6 +163,18 @@ public sealed class BindingScope
     public ItemsBindingTarget BindItems(IItemsSurface target) =>
         new(this, EffectiveViewContext, new CustomSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
 
+    /// <summary>Binds a dynamic <see cref="Gio.Menu"/> (or Blueprint <c>section</c>) to a reactive value.</summary>
+    public TargetBinding<TValue> BindMenu<TValue>(Gio.Menu menu, Action<MenuBuilder, TValue> populate)
+    {
+        ArgumentNullException.ThrowIfNull(menu);
+        ArgumentNullException.ThrowIfNull(populate);
+        return Bind(BindingEndpoint<TValue>.WriteOnly(value => NativeMenu.Rebuild(menu, builder => populate(builder, value))));
+    }
+
+    /// <summary>Binds a <see cref="Gio.Menu"/> (or Blueprint <c>section</c>) to an <see cref="IEnumerable{T}"/> (supporting live <see cref="System.Collections.Specialized.INotifyCollectionChanged"/> updates).</summary>
+    public IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
+        NativeMenu.BindItems(menu, items, buildItem, Lifetime, Dispatcher);
+
     /// <summary>Commits any pending fluent bindings registered in this scope immediately.</summary>
     public void Commit()
     {
@@ -354,6 +366,18 @@ public sealed class BindingScope<TSource>
 
     public ItemsBindingTarget<TSource> BindItems(IItemsSurface target) =>
         new(this, Scope.EffectiveViewContext, new CustomSurfaceFactory(target ?? throw new ArgumentNullException(nameof(target))));
+
+    /// <summary>Binds a dynamic <see cref="Gio.Menu"/> (or Blueprint <c>section</c>) to a value on <typeparamref name="TSource"/>.</summary>
+    public TargetBinding<TSource, TValue> BindMenu<TValue>(Gio.Menu menu, Action<MenuBuilder, TValue> populate)
+    {
+        ArgumentNullException.ThrowIfNull(menu);
+        ArgumentNullException.ThrowIfNull(populate);
+        return Bind(BindingEndpoint<TValue>.WriteOnly(value => NativeMenu.Rebuild(menu, builder => populate(builder, value))));
+    }
+
+    /// <summary>Binds a <see cref="Gio.Menu"/> (or Blueprint <c>section</c>) to an <see cref="IEnumerable{T}"/>.</summary>
+    public IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
+        Scope.BindMenuItems(menu, items, buildItem);
 
     public void Commit() => Scope.Commit();
 }

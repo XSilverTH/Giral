@@ -736,27 +736,75 @@ public abstract class ItemsBindingBuilderBase<T, TSelf> : IPendingBinding
         return Self;
     }
 
+    public TSelf Action(string name, System.Windows.Input.ICommand command)
+    {
+        EnsureConfigurable();
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(command);
+        Configuration.ActionRegistrations.Add((actions, item, bindLifetime) =>
+            actions.Add(name, new BoundItemCommand<T>(command, item, static x => x, bindLifetime), bindLifetime));
+        return Self;
+    }
+
+    public TSelf Action<TArg>(string name, System.Windows.Input.ICommand command, Func<T, TArg> argumentSelector)
+    {
+        EnsureConfigurable();
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(argumentSelector);
+        Configuration.ActionRegistrations.Add((actions, item, bindLifetime) =>
+            actions.Add(name, new BoundItemCommand<TArg>(command, argumentSelector(item), static x => x, bindLifetime), bindLifetime));
+        return Self;
+    }
+
+    public TSelf ActionToggle(
+        string name,
+        Func<T, bool> getInitialState,
+        Action<T, bool> onToggle,
+        Func<T, bool>? canExecute = null)
+    {
+        EnsureConfigurable();
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(getInitialState);
+        ArgumentNullException.ThrowIfNull(onToggle);
+        Configuration.ActionRegistrations.Add((actions, item, bindLifetime) =>
+            actions.AddToggle(
+                name,
+                getInitialState(item),
+                next => onToggle(item, next),
+                canExecute is null ? null : () => canExecute(item),
+                bindLifetime));
+        return Self;
+    }
+
     [OverloadResolutionPriority(1)]
     public TSelf ActionAsync(
         string name,
         Func<T, CancellationToken, ValueTask> execute,
-        OperationPolicy policy = OperationPolicy.Exclusive)
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<T, bool>? canExecute = null)
     {
         EnsureConfigurable();
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(execute);
-        Configuration.ActionRegistrations.Add((actions, item, _) =>
-            actions.AddAsync(name, ct => execute(item, ct), policy));
+        Configuration.ActionRegistrations.Add((actions, item, bindLifetime) =>
+            actions.AddAsync(
+                name,
+                ct => execute(item, ct),
+                policy,
+                canExecute is null ? null : () => canExecute(item),
+                routeLifetime: bindLifetime));
         return Self;
     }
 
     public TSelf ActionAsync(
         string name,
         Func<T, CancellationToken, Task> execute,
-        OperationPolicy policy = OperationPolicy.Exclusive)
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<T, bool>? canExecute = null)
     {
         ArgumentNullException.ThrowIfNull(execute);
-        return ActionAsync(name, (item, ct) => new ValueTask(execute(item, ct)), policy);
+        return ActionAsync(name, (item, ct) => new ValueTask(execute(item, ct)), policy, canExecute);
     }
 
     public TSelf OnActivate(Action<T> handler)
@@ -841,7 +889,52 @@ public abstract class ItemsBindingBuilderBase<T, TSelf> : IPendingBinding
     {
         public event EventHandler? CanExecuteChanged { add { } remove { } }
         public bool CanExecute(object? parameter) => canExecute?.Invoke() ?? true;
-        public void Execute(object? parameter) => execute();
+        public void Execute(object? parameter)
+        {
+            if (CanExecute(parameter))
+                execute();
+        }
+    }
+
+    private sealed class BoundItemCommand<TArg> : System.Windows.Input.ICommand
+    {
+        private readonly System.Windows.Input.ICommand inner;
+        private readonly TArg arg;
+        private readonly Func<TArg, object?> boxArg;
+        private readonly EventHandler relay;
+        private bool active = true;
+
+        public BoundItemCommand(System.Windows.Input.ICommand inner, TArg arg, Func<TArg, object?> boxArg, LifetimeScope bindLifetime)
+        {
+            this.inner = inner;
+            this.arg = arg;
+            this.boxArg = boxArg;
+            var weak = new WeakReference<BoundItemCommand<TArg>>(this);
+            relay = (s, e) =>
+            {
+                if (weak.TryGetTarget(out var self) && self.active)
+                    self.CanExecuteChanged?.Invoke(self, e);
+            };
+            inner.CanExecuteChanged += relay;
+            bindLifetime.OnRetire(() =>
+            {
+                active = false;
+                inner.CanExecuteChanged -= relay;
+            });
+        }
+
+        public event EventHandler? CanExecuteChanged;
+
+        public bool CanExecute(object? parameter) => active && inner.CanExecute(boxArg(arg));
+
+        public void Execute(object? parameter)
+        {
+            if (!active)
+                return;
+            var value = boxArg(arg);
+            if (inner.CanExecute(value))
+                inner.Execute(value);
+        }
     }
 }
 

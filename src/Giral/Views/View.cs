@@ -14,6 +14,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     private AsyncScope? asyncScope;
     private AsyncScope? viewAsyncScope;
     private AsyncScope? activationAsyncScope;
+    private Dictionary<string, ActionScope>? actionScopes;
+    private Shortcuts? viewShortcuts;
+    private Shortcuts? activationShortcuts;
     private TRoot? root;
     private bool initialized;
     private bool initializing;
@@ -42,6 +45,37 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         ActivationLifetime ?? throw new InvalidOperationException("The view is not currently active."),
         Context.Dispatcher,
         ErrorSubsystem.View);
+
+    protected string DefaultActionPrefix => this is IWindowSource ? "win" : ItemContext is not null ? "item" : "view";
+
+    protected ActionScope Actions => ActionsFor(DefaultActionPrefix);
+
+    protected ActionScope ActionsFor(string prefix)
+    {
+        EnsureUsable();
+        ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
+        if (ItemContext is { } itemContext && string.Equals(prefix, "item", StringComparison.Ordinal))
+        {
+            if (itemContext.IsBound)
+                return itemContext.Actions("item");
+            throw new InvalidOperationException("Item-scoped actions can only be accessed while an item is bound.");
+        }
+        actionScopes ??= new Dictionary<string, ActionScope>(StringComparer.Ordinal);
+        if (actionScopes.TryGetValue(prefix, out var existing))
+            return existing;
+        var scope = this is IWindowSource && string.Equals(prefix, "win", StringComparison.Ordinal)
+            ? ActionScope.ForWindow((Gtk.Window)(object)Root, Lifetime, Context.Dispatcher)
+            : ActionScope.ForWidget(Root, prefix, Lifetime, Context.Dispatcher);
+        actionScopes.Add(prefix, scope);
+        return scope;
+    }
+
+    protected Shortcuts ViewShortcuts => viewShortcuts ??= new Shortcuts(Root, Lifetime);
+
+    protected Shortcuts ActivationShortcuts => activationShortcuts ??= new Shortcuts(
+        Root,
+        ActivationLifetime ?? throw new InvalidOperationException("Activation shortcuts are only available while the view is active."),
+        Gtk.ShortcutScope.Managed);
 
     BindingScope IBindingHost.BindingScope => Bindings;
 
@@ -95,6 +129,10 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     protected virtual void ConfigureBuilder(Gtk.Builder builder) { }
 
     protected virtual void RegisterBlueprintTypes() { }
+
+    protected virtual void BindActions() { }
+
+    protected virtual void BindActivationShortcuts() { }
 
     protected virtual void BindViewModel() { }
 
@@ -165,6 +203,26 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     protected ItemsBindingTarget BindItems(Gtk.FlowBox target) => Bindings.BindItems(target);
     protected ItemsBindingTarget BindItems(IItemsSurface target) => Bindings.BindItems(target);
 
+    protected TargetBinding<TValue> BindMenu<TValue>(Gio.Menu menu, Action<MenuBuilder, TValue> populate) =>
+        Bindings.BindMenu(menu, populate);
+
+    protected IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
+        Bindings.BindMenuItems(menu, items, buildItem);
+
+    protected IDisposable BindSensitivity<T>(
+        Gtk.Widget widget,
+        string actionName,
+        ActionParameter<T> parameter,
+        T target,
+        string? prefix = null) =>
+        (prefix is null ? Actions : ActionsFor(prefix)).BindSensitivity(widget, actionName, parameter, target, BindingLifetime);
+
+    protected IDisposable BindActionableSensitivity(
+        Gtk.Widget widget,
+        string actionName,
+        string? prefix = null) =>
+        (prefix is null ? Actions : ActionsFor(prefix)).BindActionableSensitivity(widget, actionName, BindingLifetime);
+
     protected ActionScope ItemActions(string prefix = "item")
     {
         if (ItemContext is { } itemContext)
@@ -208,9 +266,11 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             if (ReferenceEquals(ActivationLifetime, activation))
                 ActivationLifetime = null;
             activationAsyncScope = null;
+            activationShortcuts = null;
             OnDeactivated();
         });
         ActivationLifetime = activation;
+        BindActivationShortcuts();
         RunWithBindingBatch(OnActivated);
         activationCoordinator?.Activate();
     }
@@ -224,6 +284,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         activationCoordinator?.Deactivate();
         ActivationLifetime = null;
         activationAsyncScope = null;
+        activationShortcuts = null;
         previous.Retire();
     }
 
@@ -235,6 +296,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             return ValueTask.CompletedTask;
         ActivationLifetime = null;
         activationAsyncScope = null;
+        activationShortcuts = null;
         return DeactivateCoreAsync(previous);
     }
 
@@ -301,6 +363,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             BindBlueprint(builder);
             if (context is not null)
                 ViewHost.AttachDescendants(root, context);
+            BindActions();
             if (ShouldBindViewModelOnInitialize)
             {
                 RunWithBindingBatch(() =>
@@ -422,6 +485,10 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         asyncScope = null;
         viewAsyncScope = null;
         activationAsyncScope = null;
+        actionScopes?.Clear();
+        actionScopes = null;
+        viewShortcuts = null;
+        activationShortcuts = null;
         if (resourcesRetained)
         {
             try
@@ -583,6 +650,12 @@ public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewM
     protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.ListBox target) => Bindings.For(ViewModel).BindItems(target);
     protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.FlowBox target) => Bindings.For(ViewModel).BindItems(target);
     protected new ItemsBindingTarget<TViewModel> BindItems(IItemsSurface target) => Bindings.For(ViewModel).BindItems(target);
+
+    protected new TargetBinding<TViewModel, TValue> BindMenu<TValue>(Gio.Menu menu, Action<MenuBuilder, TValue> populate) =>
+        Bindings.For(ViewModel).BindMenu(menu, populate);
+
+    protected new IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
+        Bindings.For(ViewModel).BindMenuItems(menu, items, buildItem);
 
     private protected override void ReleaseViewState()
     {

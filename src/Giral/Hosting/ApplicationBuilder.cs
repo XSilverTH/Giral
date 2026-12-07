@@ -30,6 +30,8 @@ public sealed class ApplicationBuilder
     internal ApplicationMetadata Metadata { get; private set; }
     internal Func<ViewContext, CancellationToken, Task>? Startup { get; private set; }
     internal Func<ViewContext, Task>? Shutdown { get; private set; }
+    internal Action<ActionScope, ViewContext>? ActionConfigurator { get; private set; }
+    internal Action<RunningApplication>? AcceleratorConfigurator { get; private set; }
     internal ErrorHandlingBuilder ErrorHandling => errorHandling;
     internal Gio.ApplicationFlags Flags { get; private set; }
 
@@ -91,6 +93,30 @@ public sealed class ApplicationBuilder
     public ApplicationBuilder UseFlags(Gio.ApplicationFlags flags)
     {
         Flags = flags;
+        return this;
+    }
+
+    /// <summary>Configures application-level <c>app.*</c> actions once startup context is initialized.</summary>
+    public ApplicationBuilder ConfigureActions(Action<ActionScope, ViewContext> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        ActionConfigurator += configure;
+        return this;
+    }
+
+    /// <summary>Configures application-level <c>app.*</c> actions once the primary application starts.</summary>
+    public ApplicationBuilder ConfigureActions(Action<ActionScope> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        ActionConfigurator += (actions, _) => configure(actions);
+        return this;
+    }
+
+    /// <summary>Configures application-wide keyboard accelerators once the primary application starts.</summary>
+    public ApplicationBuilder ConfigureAccelerators(Action<RunningApplication> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        AcceleratorConfigurator += configure;
         return this;
     }
 

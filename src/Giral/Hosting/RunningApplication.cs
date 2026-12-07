@@ -30,6 +30,7 @@ public sealed class RunningApplication
     private GObject.SignalHandler<Gio.Application>? shutdownHandler;
     private UiDispatcher? dispatcher;
     private ServiceProvider? root;
+    private ActionScope? actions;
     private State state;
     private bool held;
     private bool runFailed;
@@ -49,6 +50,41 @@ public sealed class RunningApplication
     public IUiDispatcher Dispatcher => state is State.Running or State.Stopping
         ? dispatcher!
         : throw new InvalidOperationException("The UI dispatcher is available after application startup.");
+
+    /// <summary>Application-scoped native Gio actions (<c>app.*</c>).</summary>
+    public ActionScope Actions => actions ??= ActionScope.ForApplication(NativeApplication, Lifetime, dispatcher!);
+
+    /// <summary>Registers GTK application-level accelerators for a detailed action name (for example <c>app.quit</c>).</summary>
+    public void SetAccelerator(string detailedAction, params string[] accelerators)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(detailedAction);
+        ArgumentNullException.ThrowIfNull(accelerators);
+        VerifyAppAccess();
+        NativeApplication.SetAccelsForAction(detailedAction, accelerators);
+    }
+
+    /// <summary>Removes all GTK application-level accelerators for a detailed action name.</summary>
+    public void ClearAccelerator(string detailedAction)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(detailedAction);
+        VerifyAppAccess();
+        NativeApplication.SetAccelsForAction(detailedAction, []);
+    }
+
+    /// <summary>Gets the GTK application-level accelerators currently bound to a detailed action name.</summary>
+    public string[] GetAccelerators(string detailedAction)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(detailedAction);
+        VerifyAppAccess();
+        return NativeApplication.GetAccelsForAction(detailedAction);
+    }
+
+    private void VerifyAppAccess()
+    {
+        if (application is null || dispatcher is null)
+            throw new InvalidOperationException("The application has not been started.");
+        dispatcher.VerifyAccess();
+    }
 
     public int Run()
     {
@@ -173,6 +209,8 @@ public sealed class RunningApplication
                 startupContext = startupContext.With(localization);
             if (!string.Equals(Metadata.ApplicationName, builder.ApplicationId, StringComparison.Ordinal))
                 GLib.Functions.SetApplicationName(Metadata.ApplicationName);
+            builder.ActionConfigurator?.Invoke(Actions, startupContext);
+            builder.AcceleratorConfigurator?.Invoke(this);
             startupLifetime = lifetime.CreateChild();
             if (builder.Startup is null)
                 CompleteStartup(null);
@@ -470,6 +508,7 @@ public sealed class RunningApplication
                 try { await lifetime.DisposeAsync(); }
                 catch (Exception ex) { ReportShutdownFailure(ex, ErrorSubsystem.Lifetime, "ApplicationTeardown"); }
                 lifetime = null;
+                actions = null;
                 startupContext = null;
             }
             if (root is not null)
