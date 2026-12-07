@@ -133,7 +133,8 @@ internal sealed class UiDispatcher(Action<Exception> report) : IUiDispatcher
 
             if (!scheduled)
             {
-                GLib.Functions.IdleAdd(GLib.Constants.PRIORITY_DEFAULT_IDLE, Pump);
+                using (ExecutionContext.SuppressFlow())
+                    GLib.Functions.IdleAdd(GLib.Constants.PRIORITY_DEFAULT_IDLE, Pump);
                 scheduled = true;
             }
             queue.Enqueue(work);

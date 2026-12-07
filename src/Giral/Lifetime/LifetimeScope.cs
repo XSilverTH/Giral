@@ -1,21 +1,37 @@
 namespace Giral;
 
-/// <summary>Owns work and releases associated with a logical UI lifetime.</summary>
+/// <summary>
+/// Owns logical work, retirement callbacks, and final resource release for a UI lifetime.
+/// Retirement immediately gates new work, cancels operations, disconnects subscriptions, and
+/// transitions descendants; final release runs only after all child scopes and tracked work complete.
+/// </summary>
 public sealed class LifetimeScope : IAsyncDisposable
 {
+    private static readonly AsyncLocal<ActiveExecution?> CurrentExecution = new();
+
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
     private readonly LifetimeScope? parent;
+    private readonly Action<Exception>? errorHandler;
     private readonly object gate = new();
     private readonly CancellationTokenSource cancellationSource;
     private readonly CancellationToken cancellationToken;
     private readonly List<LifetimeScope> children = new();
-    private readonly List<ReleaseEntry> releases = new();
+    private readonly List<CallbackEntry> retires = new();
+    private readonly List<ReleaseEntryBase> releases = new();
     private readonly HashSet<Task> work = new();
     private volatile bool active = true;
+    private volatile bool retired;
+    private volatile bool disposed;
     private DisposalState? disposal;
 
     public LifetimeScope()
+        : this((Action<Exception>?)null)
     {
+    }
+
+    public LifetimeScope(Action<Exception>? errorHandler)
+    {
+        this.errorHandler = errorHandler;
         cancellationSource = new CancellationTokenSource();
         cancellationToken = cancellationSource.Token;
     }
@@ -23,6 +39,7 @@ public sealed class LifetimeScope : IAsyncDisposable
     private LifetimeScope(LifetimeScope parent)
     {
         this.parent = parent;
+        errorHandler = parent.errorHandler;
         parent.VerifyAccess();
         lock (parent.gate)
         {
@@ -36,6 +53,10 @@ public sealed class LifetimeScope : IAsyncDisposable
 
     public bool IsActive => active && (parent?.IsActive ?? true);
 
+    public bool IsRetired => retired || (parent?.IsRetired ?? false);
+
+    public bool IsDisposed => disposed;
+
     public CancellationToken CancellationToken => cancellationToken;
 
     public LifetimeScope CreateChild()
@@ -44,6 +65,28 @@ public sealed class LifetimeScope : IAsyncDisposable
         return new LifetimeScope(this);
     }
 
+    /// <summary>
+    /// Registers a synchronous callback invoked when this scope enters retirement,
+    /// before awaiting outstanding work or running final <see cref="OnRelease"/> callbacks.
+    /// </summary>
+    public IDisposable OnRetire(Action retire)
+    {
+        ArgumentNullException.ThrowIfNull(retire);
+        VerifyAccess();
+        lock (gate)
+        {
+            if (!IsActive)
+                throw new ObjectDisposedException(nameof(LifetimeScope));
+            var entry = new CallbackEntry(this, retire);
+            retires.Add(entry);
+            return entry;
+        }
+    }
+
+    /// <summary>
+    /// Registers a synchronous resource release callback invoked at final destruction,
+    /// after all child scopes and tracked asynchronous work have completed.
+    /// </summary>
     public IDisposable OnRelease(Action release)
     {
         ArgumentNullException.ThrowIfNull(release);
@@ -52,7 +95,25 @@ public sealed class LifetimeScope : IAsyncDisposable
         {
             if (!IsActive)
                 throw new ObjectDisposedException(nameof(LifetimeScope));
-            var entry = new ReleaseEntry(this, release);
+            var entry = new SyncReleaseEntry(this, release);
+            releases.Add(entry);
+            return entry;
+        }
+    }
+
+    /// <summary>
+    /// Registers an asynchronous resource release callback invoked at final destruction,
+    /// after all child scopes and tracked asynchronous work have completed.
+    /// </summary>
+    public IAsyncDisposable OnReleaseAsync(Func<ValueTask> release)
+    {
+        ArgumentNullException.ThrowIfNull(release);
+        VerifyAccess();
+        lock (gate)
+        {
+            if (!IsActive)
+                throw new ObjectDisposedException(nameof(LifetimeScope));
+            var entry = new AsyncReleaseEntry(this, release);
             releases.Add(entry);
             return entry;
         }
@@ -73,6 +134,8 @@ public sealed class LifetimeScope : IAsyncDisposable
         }
 
         Task task;
+        var previousExecution = CurrentExecution.Value;
+        CurrentExecution.Value = new ActiveExecution(this, previousExecution);
         try
         {
             task = operation(cancellationToken) ?? throw new InvalidOperationException("A lifetime operation returned a null task.");
@@ -85,6 +148,10 @@ public sealed class LifetimeScope : IAsyncDisposable
         {
             task = Task.FromException(ex);
         }
+        finally
+        {
+            CurrentExecution.Value = previousExecution;
+        }
 
         _ = Track(task, trackedWork);
     }
@@ -92,77 +159,190 @@ public sealed class LifetimeScope : IAsyncDisposable
     internal void Report(Exception error)
     {
         ArgumentNullException.ThrowIfNull(error);
+        if (errorHandler is not null)
+        {
+            try
+            {
+                errorHandler(error);
+                return;
+            }
+            catch (Exception handlerError)
+            {
+                try { Console.Error.WriteLine($"{error}\nError handler failed: {handlerError}"); }
+                catch { }
+                return;
+            }
+        }
         try { Console.Error.WriteLine(error); }
         catch { }
+    }
+
+    /// <summary>
+    /// Synchronously retires this scope and its active descendants: gates new work,
+    /// requests cancellation, runs <see cref="OnRetire"/> callbacks, and begins supervised
+    /// draining toward final destruction without blocking on outstanding operations.
+    /// </summary>
+    public void Retire()
+    {
+        VerifyAccess();
+        var plan = PrepareRetire();
+        if (plan is not null)
+            StartDrain(plan, observeUnhandledFailures: true);
     }
 
     public ValueTask DisposeAsync()
     {
         VerifyAccess();
-        var state = PrepareDispose();
-        if (state.Prepared)
-            StartDrain(state);
+        if (IsExecutingWithin())
+            throw new InvalidOperationException(
+                "Cannot await disposal of a LifetimeScope from within an operation it tracks; call Retire() instead.");
+
+        var plan = PrepareRetire();
+        var state = disposal!;
+        state.AwaitedByCaller = true;
+        if (plan is not null)
+            StartDrain(plan, observeUnhandledFailures: false);
         return new ValueTask(state.Completion.Task);
     }
 
-    private DisposalState PrepareDispose()
+    internal bool IsExecutingWithin()
     {
+        for (var current = CurrentExecution.Value; current is not null; current = current.Parent)
+        {
+            if (current.Scope.IsSelfOrDescendantOf(this))
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsSelfOrDescendantOf(LifetimeScope ancestor)
+    {
+        for (var current = this; current is not null; current = current.parent)
+        {
+            if (ReferenceEquals(current, ancestor))
+                return true;
+        }
+        return false;
+    }
+
+    private List<RetireNode>? PrepareRetire()
+    {
+        if (disposal is not null)
+            return null;
+
+        var plan = new List<RetireNode>();
+        CollectActiveSubtree(this, plan);
+
+        // Cancel descendants before ancestors while the entire subtree is already marked retired.
+        for (var i = 0; i < plan.Count; i++)
+            plan[i].Scope.Cancel(plan[i].State);
+
+        // Run OnRetire callbacks bottom-up (children first, LIFO within each scope).
+        for (var i = 0; i < plan.Count; i++)
+            plan[i].Scope.InvokeRetires(plan[i].State);
+
+        for (var i = 0; i < plan.Count; i++)
+            plan[i].State.Prepared = true;
+
+        return plan;
+    }
+
+    private static DisposalState CollectActiveSubtree(LifetimeScope scope, List<RetireNode> plan)
+    {
+        LifetimeScope[] snapshotChildren;
         DisposalState state;
-        lock (gate)
+        lock (scope.gate)
         {
-            if (disposal is not null)
-                return disposal;
+            if (scope.disposal is not null)
+                return scope.disposal;
 
-            active = false;
-            state = new DisposalState(this, children.ToArray(), releases.ToArray(), work.ToArray());
-            disposal = state;
-            children.Clear();
-            releases.Clear();
+            scope.active = false;
+            scope.retired = true;
+            snapshotChildren = scope.children.ToArray();
+            state = new DisposalState(
+                scope,
+                scope.retires.ToArray(),
+                scope.releases.ToArray(),
+                scope.work.ToArray());
+            scope.disposal = state;
+            scope.retires.Clear();
+            scope.releases.Clear();
         }
 
-        Cancel(state);
-        state.ChildDisposals = new DisposalState[state.Children.Length];
-        for (var i = 0; i < state.Children.Length; ++i)
-            state.ChildDisposals[i] = state.Children[i].PrepareDispose();
+        var childDisposals = new DisposalState[snapshotChildren.Length];
+        for (var i = 0; i < snapshotChildren.Length; i++)
+            childDisposals[i] = CollectActiveSubtree(snapshotChildren[i], plan);
+        state.ChildDisposals = childDisposals;
 
-        for (var i = state.Releases.Length - 1; i >= 0; --i)
-        {
-            try { state.Releases[i].Invoke(); }
-            catch (Exception ex) { state.Failures.Add(ex); }
-        }
-
-        state.Prepared = true;
+        plan.Add(new RetireNode(scope, state));
         return state;
     }
 
-    private void StartDrain(DisposalState state)
+    private static void StartDrain(List<RetireNode> plan, bool observeUnhandledFailures)
     {
-        if (state.DrainStarted)
-            return;
-        state.DrainStarted = true;
-
-        foreach (var child in state.ChildDisposals)
-            child.Owner.StartDrain(child);
-        _ = CompleteDisposalAsync(state);
+        // Note: start children before parent; synchronous scopes complete bottom-up immediately.
+        for (var i = 0; i < plan.Count; i++)
+        {
+            var node = plan[i];
+            if (node.State.DrainStarted)
+                continue;
+            node.State.DrainStarted = true;
+            if (observeUnhandledFailures)
+                node.State.AwaitedByCaller = false;
+            _ = node.Scope.CompleteDisposalAsync(node.State);
+        }
     }
 
     private async Task CompleteDisposalAsync(DisposalState state)
     {
+        var pendingCount = state.ChildDisposals.Length + state.Work.Length;
+        if (pendingCount > 0)
+        {
+            var pending = new Task[pendingCount];
+            for (var i = 0; i < state.ChildDisposals.Length; i++)
+            {
+                state.ChildDisposals[i].AwaitedByCaller = true;
+                pending[i] = state.ChildDisposals[i].Completion.Task;
+            }
+            Array.Copy(state.Work, 0, pending, state.ChildDisposals.Length, state.Work.Length);
+
+            for (var i = 0; i < pending.Length; i++)
+            {
+                try
+                {
+                    await pending[i].ConfigureAwait(true);
+                }
+                catch (Exception ex)
+                {
+                    state.Failures.Add(ex);
+                }
+            }
+        }
+
+        for (var i = state.Releases.Length - 1; i >= 0; i--)
+        {
+            try
+            {
+                await state.Releases[i].InvokeAsync().ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                state.Failures.Add(ex);
+            }
+        }
+
+        state.Releases = [];
+        state.ChildDisposals = [];
+        state.Work = [];
+
         try
         {
-            var pending = new Task[state.ChildDisposals.Length + state.Work.Length];
-            for (var i = 0; i < state.ChildDisposals.Length; ++i)
-                pending[i] = state.ChildDisposals[i].Completion.Task;
-            Array.Copy(state.Work, 0, pending, state.ChildDisposals.Length, state.Work.Length);
-            await Task.WhenAll(pending).ConfigureAwait(true);
+            cancellationSource.Dispose();
         }
         catch (Exception ex)
         {
             state.Failures.Add(ex);
         }
-
-        try { cancellationSource.Dispose(); }
-        catch (Exception ex) { state.Failures.Add(ex); }
 
         if (parent is not null)
         {
@@ -170,15 +350,54 @@ public sealed class LifetimeScope : IAsyncDisposable
                 parent.children.Remove(this);
         }
 
+        disposed = true;
+
         if (state.Failures.Count > 0)
-            Report(new AggregateException(state.Failures));
-        state.Completion.TrySetResult(true);
+        {
+            var error = state.Failures.Count == 1
+                ? state.Failures[0]
+                : new AggregateException(state.Failures);
+            state.Failures.Clear();
+            state.Completion.TrySetException(error);
+            if (!state.AwaitedByCaller && !state.Reported)
+            {
+                state.Reported = true;
+                _ = state.Completion.Task.Exception;
+                Report(error);
+            }
+        }
+        else
+        {
+            state.Completion.TrySetResult(true);
+        }
     }
 
     private void Cancel(DisposalState state)
     {
-        try { cancellationSource.Cancel(); }
-        catch (Exception ex) { state.Failures.Add(ex); }
+        try
+        {
+            cancellationSource.Cancel();
+        }
+        catch (Exception ex)
+        {
+            state.Failures.Add(ex);
+        }
+    }
+
+    private void InvokeRetires(DisposalState state)
+    {
+        for (var i = state.Retires.Length - 1; i >= 0; i--)
+        {
+            try
+            {
+                state.Retires[i].Invoke();
+            }
+            catch (Exception ex)
+            {
+                state.Failures.Add(ex);
+            }
+        }
+        state.Retires = [];
     }
 
     private async Task Track(Task task, TaskCompletionSource<bool> trackedWork)
@@ -200,7 +419,13 @@ public sealed class LifetimeScope : IAsyncDisposable
     private bool IsOwnCancellation(OperationCanceledException error) =>
         cancellationToken.IsCancellationRequested && error.CancellationToken == cancellationToken;
 
-    private void RemoveRelease(ReleaseEntry entry)
+    private void RemoveRetire(CallbackEntry entry)
+    {
+        lock (gate)
+            retires.Remove(entry);
+    }
+
+    private void RemoveRelease(ReleaseEntryBase entry)
     {
         lock (gate)
             releases.Remove(entry);
@@ -212,21 +437,35 @@ public sealed class LifetimeScope : IAsyncDisposable
             throw new InvalidOperationException("Lifetime scopes must be used on their owning UI thread.");
     }
 
-    private sealed class DisposalState(LifetimeScope owner, LifetimeScope[] children, ReleaseEntry[] releases, Task[] work)
+    private readonly record struct RetireNode(LifetimeScope Scope, DisposalState State);
+
+    private sealed class ActiveExecution(LifetimeScope scope, ActiveExecution? parent)
     {
-        public LifetimeScope[] Children { get; } = children;
-        public ReleaseEntry[] Releases { get; } = releases;
-        public Task[] Work { get; } = work;
+        public LifetimeScope Scope { get; } = scope;
+        public ActiveExecution? Parent { get; } = parent;
+    }
+
+    private sealed class DisposalState(
+        LifetimeScope owner,
+        CallbackEntry[] retires,
+        ReleaseEntryBase[] releases,
+        Task[] work)
+    {
+        public LifetimeScope Owner { get; } = owner;
+        public CallbackEntry[] Retires { get; set; } = retires;
+        public ReleaseEntryBase[] Releases { get; set; } = releases;
+        public Task[] Work { get; set; } = work;
+        public DisposalState[] ChildDisposals { get; set; } = [];
         public TaskCompletionSource<bool> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public DisposalState[] ChildDisposals { get; set; } = [];
         public List<Exception> Failures { get; } = new();
         public bool Prepared { get; set; }
         public bool DrainStarted { get; set; }
-        public LifetimeScope Owner { get; } = owner;
+        public bool AwaitedByCaller { get; set; }
+        public bool Reported { get; set; }
     }
 
-    private sealed class ReleaseEntry(LifetimeScope owner, Action action) : IDisposable
+    private sealed class CallbackEntry(LifetimeScope owner, Action action) : IDisposable
     {
         private Action? action = action;
 
@@ -242,8 +481,57 @@ public sealed class LifetimeScope : IAsyncDisposable
             var callback = Interlocked.Exchange(ref action, null);
             if (callback is null)
                 return;
+            owner.RemoveRetire(this);
+            callback();
+        }
+    }
+
+    private abstract class ReleaseEntryBase
+    {
+        public abstract ValueTask InvokeAsync();
+    }
+
+    private sealed class SyncReleaseEntry(LifetimeScope owner, Action action) : ReleaseEntryBase, IDisposable
+    {
+        private Action? action = action;
+
+        public override ValueTask InvokeAsync()
+        {
+            owner.VerifyAccess();
+            Interlocked.Exchange(ref action, null)?.Invoke();
+            return ValueTask.CompletedTask;
+        }
+
+        public void Dispose()
+        {
+            owner.VerifyAccess();
+            var callback = Interlocked.Exchange(ref action, null);
+            if (callback is null)
+                return;
             owner.RemoveRelease(this);
             callback();
+        }
+    }
+
+    private sealed class AsyncReleaseEntry(LifetimeScope owner, Func<ValueTask> action) : ReleaseEntryBase, IAsyncDisposable
+    {
+        private Func<ValueTask>? action = action;
+
+        public override ValueTask InvokeAsync()
+        {
+            owner.VerifyAccess();
+            var callback = Interlocked.Exchange(ref action, null);
+            return callback is null ? ValueTask.CompletedTask : callback();
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            owner.VerifyAccess();
+            var callback = Interlocked.Exchange(ref action, null);
+            if (callback is null)
+                return ValueTask.CompletedTask;
+            owner.RemoveRelease(this);
+            return callback();
         }
     }
 }
