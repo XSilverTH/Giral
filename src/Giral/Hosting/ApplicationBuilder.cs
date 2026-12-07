@@ -75,8 +75,55 @@ public sealed class ApplicationBuilder
     public ApplicationBuilder UseLocalization(string domain, string? localeDirectory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(domain);
-        Services.AddSingleton(_ => new NativeLocalization(domain, localeDirectory));
+        Services.AddSingleton(_ =>
+        {
+            var localization = new NativeLocalization(domain, localeDirectory);
+            localization.BindAsDefaultTextDomain();
+            return localization;
+        });
         return this;
+    }
+
+    public ApplicationBuilder UseLocalization(
+        string domain,
+        string sourcePoFile,
+        string translationsDirectory,
+        string? localeDirectory = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(domain);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePoFile);
+        ArgumentException.ThrowIfNullOrWhiteSpace(translationsDirectory);
+
+        var normalizedDir = NormalizeRelativePath(translationsDirectory);
+        var resolvedDirectory = localeDirectory ??
+            (Path.IsPathRooted(translationsDirectory)
+                ? translationsDirectory
+                : Path.Combine(AppContext.BaseDirectory, normalizedDir));
+        var sourceLocale = DeriveSourceLocale(sourcePoFile);
+
+        Services.AddSingleton(_ =>
+        {
+            var localization = new NativeLocalization(domain, resolvedDirectory, sourceLocale);
+            localization.BindAsDefaultTextDomain();
+            return localization;
+        });
+        return this;
+    }
+
+    private static string NormalizeRelativePath(string path)
+    {
+        var normalized = path.Replace('\\', '/').Trim('/');
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+            normalized = normalized[2..];
+        return normalized == "." ? "" : normalized.Replace('/', Path.DirectorySeparatorChar);
+    }
+
+    private static string? DeriveSourceLocale(string sourcePoFile)
+    {
+        if (!sourcePoFile.EndsWith(".po", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var stem = Path.GetFileNameWithoutExtension(sourcePoFile);
+        return string.IsNullOrWhiteSpace(stem) ? null : stem;
     }
 
     public ApplicationBuilder UseResources(string? prefix = null, Assembly? assembly = null)

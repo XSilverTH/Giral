@@ -406,10 +406,20 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
 
             RegisterBlueprintTypes();
             builder = Gtk.Builder.New();
-            if (context?.TryGet<NativeLocalization>(out var localization) == true)
+            NativeLocalization? localization = null;
+            if (context?.TryGet<NativeLocalization>(out localization) == true)
                 builder.SetTranslationDomain(localization.Domain);
             ConfigureBuilder(builder);
-            builder.AddFromResource(blueprint.ResourcePath);
+            if (localization is not null && localization.RequiresBuilderXmlFallback)
+            {
+                var xml = BlueprintResources.LookupUtf8String(blueprint.Assembly, blueprint.ResourcePath);
+                var translatedXml = localization.TranslateBuilderXml(xml);
+                builder.AddFromString(translatedXml, -1);
+            }
+            else
+            {
+                builder.AddFromResource(blueprint.ResourcePath);
+            }
             builtRoot = builder.GetObject(blueprint.RootId) as Gtk.Widget
                 ?? throw new InvalidOperationException($"Root object '{blueprint.RootId}' is missing or is not a Gtk.Widget.");
             root = builtRoot as TRoot

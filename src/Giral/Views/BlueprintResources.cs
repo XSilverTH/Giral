@@ -38,6 +38,23 @@ internal static class BlueprintResources
         }
     }
 
+    internal static string LookupUtf8String(Assembly assembly, string resourcePath)
+    {
+        var resource = Retain(assembly);
+        try
+        {
+            using var bytes = resource.LookupData(resourcePath, Gio.ResourceLookupFlags.None);
+            var size = (nuint)bytes.GetSize();
+            return size == 0
+                ? string.Empty
+                : System.Text.Encoding.UTF8.GetString(bytes.GetRegionSpan<byte>(0, size));
+        }
+        finally
+        {
+            Release(assembly);
+        }
+    }
+
     internal static Gio.Resource Load(Assembly assembly)
     {
         using var stream = assembly.GetManifestResourceStream("Giral.gresource")
