@@ -121,7 +121,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var member in view.GetMembers())
             names[member.Name.TrimStart('@')] = member.Name;
-        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "BindViewModel", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "IsInitialized", "ReplaceViewModelAsync", "ViewModel", "CreateWidget", "CreateWindow", "OnInitialized", "Dispose" })
+        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "BindViewModel", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "CreateWidget", "CreateWindow", "OnInitialized", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState" })
             names[reserved] = reserved;
         names["Context"] = "Context";
         names["AttachContext"] = "AttachContext";

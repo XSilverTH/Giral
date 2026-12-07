@@ -49,6 +49,16 @@ public sealed class ViewContext
         return new ViewContext(Services, Lifetime, Dispatcher, this, typeof(T), value);
     }
 
+    /// <summary>Returns a child context bound to <paramref name="lifetime"/> while preserving services, dispatch, and inherited features.</summary>
+    public ViewContext WithLifetime(LifetimeScope lifetime)
+    {
+        ArgumentNullException.ThrowIfNull(lifetime);
+        return new ViewContext(this, lifetime);
+    }
+
+    /// <summary>Creates a child context backed by a new child <see cref="LifetimeScope"/>.</summary>
+    public ViewContext CreateChild() => new(this, Lifetime.CreateChild());
+
     /// <summary>Looks for the nearest feature assignable to <typeparamref name="T"/>.</summary>
     public bool TryGet<T>(out T value)
     {
@@ -78,4 +88,30 @@ public interface IManagedView : IAsyncDisposable
     void Activate();
     ValueTask DeactivateAsync();
     void AttachContext(ViewContext context);
+
+    /// <summary>Synchronously retires the current activation without blocking on outstanding operations.</summary>
+    void Deactivate() => Observe(DeactivateAsync());
+
+    /// <summary>Synchronously retires the view without blocking on outstanding operations.</summary>
+    void Retire() => Observe(DisposeAsync());
+
+    private static void Observe(ValueTask task)
+    {
+        if (task.IsCompletedSuccessfully)
+            return;
+        _ = ObserveAsync(task);
+    }
+
+    private static async Task ObserveAsync(ValueTask task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            try { Console.Error.WriteLine(error); }
+            catch { }
+        }
+    }
 }

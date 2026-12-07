@@ -98,7 +98,7 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
         var registration = new SignalRegistration(Lifetime, clear,
             () => descriptor.Disconnect(sender, forward));
         descriptor.Connect(sender, forward, after, detail);
-        Lifetime.OnRelease(registration.Release);
+        Lifetime.OnRetire(registration.Release);
     }
 
     private void RegisterSignal<TSender, TArgs>(
@@ -114,7 +114,7 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
         var registration = new SignalRegistration(Lifetime, clear,
             () => descriptor.Disconnect(sender, forward));
         descriptor.Connect(sender, forward, after, detail);
-        Lifetime.OnRelease(registration.Release);
+        Lifetime.OnRetire(registration.Release);
     }
 
     private void RegisterSignal<TSender, TResult>(
@@ -129,7 +129,7 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
         var registration = new SignalRegistration(Lifetime, clear,
             () => descriptor.Disconnect(sender, forward));
         descriptor.Connect(sender, forward, after, detail);
-        Lifetime.OnRelease(registration.Release);
+        Lifetime.OnRetire(registration.Release);
     }
 
     private void RegisterSignal<TSender, TArgs, TResult>(
@@ -145,7 +145,7 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
         var registration = new SignalRegistration(Lifetime, clear,
             () => descriptor.Disconnect(sender, forward));
         descriptor.Connect(sender, forward, after, detail);
-        Lifetime.OnRelease(registration.Release);
+        Lifetime.OnRetire(registration.Release);
     }
 
     private sealed class SignalRelay<TSender, TArgs>(
@@ -211,7 +211,7 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
         {
             var currentTarget = Volatile.Read(ref target);
             var currentLifetime = Volatile.Read(ref lifetime);
-            if (currentTarget is null || currentLifetime is null) return;
+            if (currentTarget is null || currentLifetime is null || !currentLifetime.IsActive) return;
             try { currentLifetime.Run(token => currentTarget(sender, args, token)); }
             catch (Exception error) { currentLifetime.Report(error); }
         }

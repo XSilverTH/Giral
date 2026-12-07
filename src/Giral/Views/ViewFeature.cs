@@ -5,13 +5,11 @@ public sealed class ViewFeature<T> : IAsyncDisposable where T : class
 {
     private readonly ViewContext parent;
     private readonly Func<ViewContext, T> create;
-    private readonly IDisposable ownerRelease;
-    private readonly TaskCompletionSource ownerDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private LifetimeScope? lifetime;
+    private readonly LifetimeScope lifetime;
     private ViewContext? context;
     private T? state;
     private bool initializing;
-    private bool disposing;
+    private bool retired;
 
     public ViewFeature(ViewContext parent, Func<ViewContext, T> create)
     {
@@ -20,8 +18,9 @@ public sealed class ViewFeature<T> : IAsyncDisposable where T : class
         parent.Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!parent.Lifetime.IsActive, parent.Lifetime);
 
-        parent.Lifetime.Run(_ => ownerDrain.Task);
-        ownerRelease = parent.Lifetime.OnRelease(() => _ = DisposeAsync());
+        lifetime = parent.Lifetime.CreateChild();
+        lifetime.OnRetire(() => retired = true);
+        lifetime.OnReleaseAsync(ReleaseStateAsync);
     }
 
     /// <summary>Gets the lazily initialized context that exposes the feature as <typeparamref name="T"/>.</summary>
@@ -30,92 +29,54 @@ public sealed class ViewFeature<T> : IAsyncDisposable where T : class
         get
         {
             parent.Dispatcher.VerifyAccess();
-            ObjectDisposedException.ThrowIf(disposing || !parent.Lifetime.IsActive, this);
+            ObjectDisposedException.ThrowIf(retired || !lifetime.IsActive, this);
             if (context is not null)
                 return context;
             if (initializing)
                 throw new InvalidOperationException("The view feature factory cannot access its own context.");
 
-            var childLifetime = parent.Lifetime.CreateChild();
-            lifetime = childLifetime;
             initializing = true;
             try
             {
-                state = create(new ViewContext(parent, childLifetime))
+                state = create(new ViewContext(parent, lifetime))
                     ?? throw new InvalidOperationException("The view feature factory returned null.");
-                ObjectDisposedException.ThrowIf(disposing || !childLifetime.IsActive, this);
-                context = new ViewContext(parent.With(state), childLifetime);
+                ObjectDisposedException.ThrowIf(retired || !lifetime.IsActive, this);
+                context = new ViewContext(parent.With(state), lifetime);
                 return context;
             }
             catch
             {
-                _ = childLifetime.DisposeAsync();
-                lifetime = null;
+                lifetime.Retire();
                 throw;
             }
             finally
             {
                 initializing = false;
-                if (disposing)
-                    _ = CompleteDisposeAsync();
             }
         }
+    }
+
+    public void Retire()
+    {
+        parent.Dispatcher.VerifyAccess();
+        lifetime.Retire();
     }
 
     public ValueTask DisposeAsync()
     {
         parent.Dispatcher.VerifyAccess();
-        if (!disposing)
-        {
-            // The factory can indirectly stop its parent; finish releasing after it returns.
-            disposing = true;
-            if (!initializing)
-                _ = CompleteDisposeAsync();
-        }
-        return new ValueTask(ownerDrain.Task);
+        return lifetime.DisposeAsync();
     }
 
-    private async Task CompleteDisposeAsync()
+    private ValueTask ReleaseStateAsync()
     {
-        Exception? failure = null;
-        try
-        {
-            if (lifetime is not null)
-                await lifetime.DisposeAsync();
-        }
-        catch (Exception ex)
-        {
-            failure = ex;
-        }
-
         var feature = state;
         context = null;
-        lifetime = null;
         state = null;
-        try
-        {
-            if (feature is IAsyncDisposable asynchronous)
-                await asynchronous.DisposeAsync();
-            else if (feature is IDisposable synchronous)
-                synchronous.Dispose();
-        }
-        catch (Exception ex)
-        {
-            failure = failure is null ? ex : new AggregateException(failure, ex);
-        }
-
-        try
-        {
-            ownerRelease.Dispose();
-        }
-        catch (Exception ex)
-        {
-            failure = failure is null ? ex : new AggregateException(failure, ex);
-        }
-
-        if (failure is null)
-            ownerDrain.TrySetResult();
-        else
-            ownerDrain.TrySetException(failure);
+        if (feature is IAsyncDisposable asynchronous)
+            return asynchronous.DisposeAsync();
+        if (feature is IDisposable synchronous)
+            synchronous.Dispose();
+        return ValueTask.CompletedTask;
     }
 }
