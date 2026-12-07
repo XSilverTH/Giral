@@ -105,6 +105,7 @@
           Condition="'$(GiralNativeModelsEnabled)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' == 'true'">
     <ItemGroup>
       <Compile Include="$(GiralNativeModelsOutputDirectory)/NativeModels.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/NativeModels.g.cs')" />
+      <Compile Include="$(GiralNativeModelsOutputDirectory)/TemplateFactories.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/TemplateFactories.g.cs')" />
     </ItemGroup>
   </Target>
   <Target Name="GiralPrepareBlueprint"

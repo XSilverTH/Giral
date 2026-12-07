@@ -108,7 +108,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
             _ => null
         };
 
-        return name is "Bind" or "From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo";
+        return name is "Bind" or "From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo"
+            or "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort";
     }
 
     private static SiteItem? Transform(
@@ -167,6 +168,12 @@ public sealed class BindingGenerator : IIncrementalGenerator
             InvocationKind.SourceAsync => BuildSingleSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct),
             InvocationKind.SourceMulti2 => BuildMultiSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, 2, ct),
             InvocationKind.SourceMulti3 => BuildMultiSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, 3, ct),
+            InvocationKind.CollectionItemsSource => BuildCollectionItemsSourceSite(invocation, method, model, attrSyntax, diagLocation, ct),
+            InvocationKind.CollectionSelectedItem => BuildCollectionSelectedItemSite(invocation, method, model, attrSyntax, diagLocation, ct),
+            InvocationKind.CollectionSelectedItems => BuildCollectionSelectedItemsSite(invocation, method, model, attrSyntax, diagLocation, isObservableCollection: false, ct),
+            InvocationKind.CollectionSelectedObservable => BuildCollectionSelectedItemsSite(invocation, method, model, attrSyntax, diagLocation, isObservableCollection: true, ct),
+            InvocationKind.CollectionFilterArg => BuildCollectionArgTransformSite(invocation, method, model, attrSyntax, diagLocation, isSort: false, ct),
+            InvocationKind.CollectionSortArg => BuildCollectionArgTransformSite(invocation, method, model, attrSyntax, diagLocation, isSort: true, ct),
             _ => null
         };
     }
@@ -177,17 +184,21 @@ public sealed class BindingGenerator : IIncrementalGenerator
         BlueprintMetadataLookup blueprintLookup,
         CancellationToken ct)
     {
-        if (invocation.Expression is not MemberAccessExpressionSyntax member)
-            return null;
-
-        var methodName = member.Name switch
+        MemberAccessExpressionSyntax? member = invocation.Expression as MemberAccessExpressionSyntax;
+        var methodName = invocation.Expression switch
         {
             IdentifierNameSyntax id => id.Identifier.ValueText,
             GenericNameSyntax gen => gen.Identifier.ValueText,
+            MemberAccessExpressionSyntax { Name: IdentifierNameSyntax mid } => mid.Identifier.ValueText,
+            MemberAccessExpressionSyntax { Name: GenericNameSyntax mgen } => mgen.Identifier.ValueText,
             _ => null
         };
 
-        if (methodName is not ("From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo"))
+        if (methodName is not ("Bind" or "From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo"
+            or "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort"))
+            return null;
+
+        if (methodName != "Bind" && member is null)
             return null;
 
         var compilation = model.Compilation;
@@ -214,7 +225,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
             if (!validArgCount)
                 return null;
 
-            var builderType = ResolveFluentBuilderType(member.Expression, model, blueprintLookup, ct);
+            var builderType = ResolveFluentBuilderType(member!.Expression, model, blueprintLookup, ct);
             if (builderType is null)
                 return null;
             var widgetType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
@@ -229,8 +240,42 @@ public sealed class BindingGenerator : IIncrementalGenerator
             return BuildTargetSite(invocation, constructed, model, blueprintLookup, attrSyntax, diagLocation, feedbackKind, ct);
         }
 
+        if (methodName == "Bind")
+        {
+            if (args.Count != 2)
+                return null;
+            var hostType = member is not null
+                ? ResolveExpressionType(member.Expression, invocation, model, blueprintLookup, ct) as INamedTypeSymbol
+                : model.GetEnclosingSymbol(invocation.SpanStart, ct)?.ContainingType;
+            if (hostType is null || ContainsUnresolvedType(hostType))
+                return null;
+
+            IMethodSymbol? bindDef = null;
+            for (var cur = hostType; cur is not null && bindDef is null; cur = cur.BaseType)
+            {
+                bindDef = cur.GetMembers("Bind").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 2 && m.TypeParameters.Length == 2 && IsFunc2(m.Parameters[1].Type));
+            }
+            if (bindDef is null)
+                return null;
+
+            var targetWidgetType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+            if (targetWidgetType is null || ContainsUnresolvedType(targetWidgetType))
+                return null;
+
+            var propType = TryExtractTargetProperty(args[1].Expression, targetWidgetType, model, ct, out var propSym, out _) && propSym is not null
+                ? propSym.Type
+                : targetWidgetType;
+            return BuildTargetSite(invocation, bindDef.Construct(targetWidgetType, propType), model, blueprintLookup, attrSyntax, diagLocation, TargetFeedbackKind.None, ct);
+        }
+
+        if (methodName is "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort")
+        {
+            return TryTransformUnresolvedCollectionCall(invocation, member!, methodName, model, blueprintLookup, attrSyntax, diagLocation, ct);
+        }
+
         // From or FromAsync
-        var bindInfo = ResolveRootBindInfo(member.Expression, model, blueprintLookup, ct);
+        var bindInfo = ResolveRootBindInfo(member!.Expression, model, blueprintLookup, ct);
         if (bindInfo is null || ContainsUnresolvedType(bindInfo.Value.TargetValueType))
             return null;
 
@@ -368,6 +413,341 @@ public sealed class BindingGenerator : IIncrementalGenerator
         }
 
         return (implicitSource, targetValType);
+    }
+
+    private static SiteItem? TryTransformUnresolvedCollectionCall(
+        InvocationExpressionSyntax invocation,
+        MemberAccessExpressionSyntax member,
+        string methodName,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        string attrSyntax,
+        Location diagLocation,
+        CancellationToken ct)
+    {
+        var chainInfo = ResolveRootBindItemsChain(member.Expression, model, blueprintLookup, ct);
+        if (chainInfo is null)
+            return null;
+
+        var compilation = model.Compilation;
+        var args = invocation.ArgumentList.Arguments;
+
+        if (methodName == "ItemsSource")
+        {
+            if (args.Count == 1 && chainInfo.Value.TargetImplicitSourceType is { } impSrc && !ContainsUnresolvedType(impSrc))
+            {
+                if (ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct) is INamedTypeSymbol argNamed &&
+                    (argNamed.OriginalDefinition.MetadataName is "BindingEndpoint`1" or "CollectionModel`2" or "PagedItems`2"))
+                    return null;
+
+                if (args[0].Expression is not LambdaExpressionSyntax)
+                    return null;
+
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, impSrc, model, ct, out _, out _, out _, out var colType) ||
+                    colType is null ||
+                    !TryExtractCollectionElementType(colType, compilation, out var itemType))
+                {
+                    return SiteItem.Error(InvalidSourceSelector, diagLocation,
+                        "ItemsSource selector must be an inline lambda expression returning an IEnumerable<T> (such as vm => vm.Items).");
+                }
+
+                var targetType = compilation.GetTypeByMetadataName(
+                    chainInfo.Value.IsColumnView ? "Giral.ColumnItemsBindingTarget`1" : "Giral.ItemsBindingTarget`1")!
+                    .Construct(impSrc);
+                var itemsSourceDef = targetType.GetMembers("ItemsSource").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 1 && IsFunc2(m.Parameters[0].Type));
+                if (itemsSourceDef is null)
+                    return null;
+                return BuildCollectionItemsSourceSite(invocation, itemsSourceDef.Construct(itemType!), model, attrSyntax, diagLocation, ct);
+            }
+
+            if (args.Count == 2)
+            {
+                var explicitSrcType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (explicitSrcType is null || ContainsUnresolvedType(explicitSrcType))
+                    return null;
+
+                if (!TryBindLambdaSpeculatively(invocation, args[1].Expression, explicitSrcType, model, ct, out _, out _, out _, out var colType) ||
+                    colType is null ||
+                    !TryExtractCollectionElementType(colType, compilation, out var itemType))
+                {
+                    return null;
+                }
+
+                var targetType = compilation.GetTypeByMetadataName(
+                    chainInfo.Value.IsColumnView ? "Giral.ColumnItemsBindingTarget" : "Giral.ItemsBindingTarget")!;
+                var itemsSourceDef = targetType.GetMembers("ItemsSource").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 2 && IsFunc2(m.Parameters[1].Type));
+                if (itemsSourceDef is null)
+                    return null;
+                return BuildCollectionItemsSourceSite(invocation, itemsSourceDef.Construct(explicitSrcType, itemType!), model, attrSyntax, diagLocation, ct);
+            }
+
+            return null;
+        }
+
+        if (chainInfo.Value.ItemType is not { } resolvedItemType || ContainsUnresolvedType(resolvedItemType))
+            return null;
+
+        var activeImplicitSource = chainInfo.Value.BuilderImplicitSourceType;
+        var builderConcrete = compilation.GetTypeByMetadataName(
+            chainInfo.Value.IsColumnView
+                ? (activeImplicitSource is not null ? "Giral.ColumnItemsBindingBuilder`2" : "Giral.ColumnItemsBindingBuilder`1")
+                : (activeImplicitSource is not null ? "Giral.ItemsBindingBuilder`2" : "Giral.ItemsBindingBuilder`1"))!;
+        var concreteConstructed = activeImplicitSource is not null
+            ? builderConcrete.Construct(activeImplicitSource, resolvedItemType)
+            : builderConcrete.Construct(resolvedItemType);
+        var baseConstructed = (INamedTypeSymbol)concreteConstructed.BaseType!;
+
+        if (methodName == "SelectedItem")
+        {
+            if (args.Count is 1 or 2 && activeImplicitSource is not null && args[0].Expression is LambdaExpressionSyntax)
+            {
+                var def = baseConstructed.GetMembers("SelectedItem").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 2 && IsFunc2(m.Parameters[0].Type));
+                return def is null ? null : BuildCollectionSelectedItemSite(invocation, def, model, attrSyntax, diagLocation, ct);
+            }
+            if (args.Count is 2 or 3 && args[1].Expression is LambdaExpressionSyntax)
+            {
+                var expSrc = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (expSrc is null || ContainsUnresolvedType(expSrc))
+                    return null;
+                var def = baseConstructed.GetMembers("SelectedItem").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 3 && IsFunc2(m.Parameters[1].Type));
+                return def is null ? null : BuildCollectionSelectedItemSite(invocation, def.Construct(expSrc), model, attrSyntax, diagLocation, ct);
+            }
+            return null;
+        }
+
+        if (methodName == "SelectedItems")
+        {
+            if (args.Count is 1 or 2 && activeImplicitSource is not null && args[0].Expression is LambdaExpressionSyntax)
+            {
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, activeImplicitSource, model, ct, out _, out _, out _, out var selType) || selType is null)
+                    return null;
+                var isObs = args.Count == 1 && IsObservableCollectionType(selType, resolvedItemType, compilation);
+                var paramCount = isObs ? 1 : 2;
+                var def = baseConstructed.GetMembers("SelectedItems").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == paramCount && IsFunc2(m.Parameters[0].Type));
+                return def is null ? null : BuildCollectionSelectedItemsSite(invocation, def, model, attrSyntax, diagLocation, isObs, ct);
+            }
+            if (args.Count is 2 or 3 && args[1].Expression is LambdaExpressionSyntax)
+            {
+                var expSrc = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (expSrc is null || ContainsUnresolvedType(expSrc) ||
+                    !TryBindLambdaSpeculatively(invocation, args[1].Expression, expSrc, model, ct, out _, out _, out _, out var selType) || selType is null)
+                    return null;
+                var isObs = args.Count == 2 && IsObservableCollectionType(selType, resolvedItemType, compilation);
+                var paramCount = isObs ? 2 : 3;
+                var def = baseConstructed.GetMembers("SelectedItems").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == paramCount && IsFunc2(m.Parameters[1].Type));
+                return def is null ? null : BuildCollectionSelectedItemsSite(invocation, def.Construct(expSrc), model, attrSyntax, diagLocation, isObs, ct);
+            }
+            return null;
+        }
+
+        if (methodName is "Filter" or "Sort")
+        {
+            var isSort = methodName == "Sort";
+            if (args.Count == 2 && activeImplicitSource is not null && args[0].Expression is LambdaExpressionSyntax)
+            {
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, activeImplicitSource, model, ct, out _, out _, out _, out var argType) ||
+                    argType is null || ContainsUnresolvedType(argType))
+                    return null;
+                var def = baseConstructed.GetMembers(methodName).OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 2 && IsFunc2(m.Parameters[0].Type));
+                return def is null ? null : BuildCollectionArgTransformSite(invocation, def.Construct(argType), model, attrSyntax, diagLocation, isSort, ct);
+            }
+            if (args.Count == 3 && args[1].Expression is LambdaExpressionSyntax)
+            {
+                var expSrc = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (expSrc is null || ContainsUnresolvedType(expSrc) ||
+                    !TryBindLambdaSpeculatively(invocation, args[1].Expression, expSrc, model, ct, out _, out _, out _, out var argType) ||
+                    argType is null || ContainsUnresolvedType(argType))
+                    return null;
+                var def = baseConstructed.GetMembers(methodName).OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 3 && IsFunc2(m.Parameters[1].Type));
+                return def is null ? null : BuildCollectionArgTransformSite(invocation, def.Construct(expSrc, argType), model, attrSyntax, diagLocation, isSort, ct);
+            }
+            return null;
+        }
+
+        return null;
+    }
+
+    private readonly struct CollectionChainInfo
+    {
+        public CollectionChainInfo(
+            ITypeSymbol? targetImplicitSourceType,
+            ITypeSymbol? builderImplicitSourceType,
+            ITypeSymbol? itemType,
+            bool isColumnView)
+        {
+            TargetImplicitSourceType = targetImplicitSourceType;
+            BuilderImplicitSourceType = builderImplicitSourceType;
+            ItemType = itemType;
+            IsColumnView = isColumnView;
+        }
+
+        public ITypeSymbol? TargetImplicitSourceType { get; }
+        public ITypeSymbol? BuilderImplicitSourceType { get; }
+        public ITypeSymbol? ItemType { get; }
+        public bool IsColumnView { get; }
+    }
+
+    private static CollectionChainInfo? ResolveRootBindItemsChain(
+        ExpressionSyntax expr,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        var steps = new List<InvocationExpressionSyntax>();
+        var current = UnwrapParentheses(expr);
+        InvocationExpressionSyntax? bindItemsInv = null;
+        while (current is InvocationExpressionSyntax inv)
+        {
+            var invName = inv.Expression switch
+            {
+                IdentifierNameSyntax id => id.Identifier.ValueText,
+                MemberAccessExpressionSyntax ma => (ma.Name as SimpleNameSyntax)?.Identifier.ValueText,
+                _ => null
+            };
+            if (invName == "BindItems")
+            {
+                bindItemsInv = inv;
+                break;
+            }
+            steps.Add(inv);
+            if (inv.Expression is MemberAccessExpressionSyntax nextMember)
+                current = UnwrapParentheses(nextMember.Expression);
+            else
+                break;
+        }
+
+        if (bindItemsInv is null || bindItemsInv.ArgumentList.Arguments.Count != 1)
+            return null;
+
+        var targetWidgetType = ResolveExpressionType(bindItemsInv.ArgumentList.Arguments[0].Expression, bindItemsInv, model, blueprintLookup, ct);
+        if (targetWidgetType is null)
+            return null;
+
+        var isColumnView = targetWidgetType.Name == "ColumnView" &&
+                           targetWidgetType.ContainingNamespace?.ToDisplayString() == "Gtk";
+
+        ITypeSymbol? targetImplicitSource = null;
+        if (bindItemsInv.Expression is MemberAccessExpressionSyntax recvMember)
+        {
+            var hostType = ResolveExpressionType(recvMember.Expression, bindItemsInv, model, blueprintLookup, ct) as INamedTypeSymbol;
+            targetImplicitSource = ExtractImplicitSourceFromHost(hostType);
+        }
+        else
+        {
+            var enclosing = model.GetEnclosingSymbol(bindItemsInv.SpanStart, ct)?.ContainingType;
+            targetImplicitSource = ExtractImplicitSourceFromHost(enclosing);
+        }
+
+        ITypeSymbol? itemType = null;
+        var builderImplicitSource = targetImplicitSource;
+        for (var i = steps.Count - 1; i >= 0; i--)
+        {
+            var step = steps[i];
+            var stepName = (step.Expression as MemberAccessExpressionSyntax)?.Name is SimpleNameSyntax sn ? sn.Identifier.ValueText : null;
+            var stepArgs = step.ArgumentList.Arguments;
+            if (stepName == "ItemsSource")
+            {
+                if (stepArgs.Count == 1)
+                {
+                    if (stepArgs[0].Expression is LambdaExpressionSyntax && targetImplicitSource is not null)
+                    {
+                        if (TryBindLambdaSpeculatively(step, stepArgs[0].Expression, targetImplicitSource, model, ct, out _, out _, out _, out var colType) &&
+                            colType is not null && TryExtractCollectionElementType(colType, model.Compilation, out var elem))
+                            itemType = elem;
+                    }
+                    else if (ResolveExpressionType(stepArgs[0].Expression, step, model, blueprintLookup, ct) is { } directType &&
+                             TryExtractCollectionElementType(directType, model.Compilation, out var elem))
+                    {
+                        itemType = elem;
+                    }
+                }
+                else if (stepArgs.Count == 2)
+                {
+                    builderImplicitSource = null;
+                    var expSrc = ResolveExpressionType(stepArgs[0].Expression, step, model, blueprintLookup, ct);
+                    if (expSrc is not null &&
+                        TryBindLambdaSpeculatively(step, stepArgs[1].Expression, expSrc, model, ct, out _, out _, out _, out var colType) &&
+                        colType is not null && TryExtractCollectionElementType(colType, model.Compilation, out var elem))
+                    {
+                        itemType = elem;
+                    }
+                }
+                break;
+            }
+            if (stepName == "IncrementalLoading")
+            {
+                if ((step.Expression as MemberAccessExpressionSyntax)?.Name is GenericNameSyntax gen && gen.TypeArgumentList.Arguments.Count == 1)
+                {
+                    itemType = model.GetTypeInfo(gen.TypeArgumentList.Arguments[0], ct).Type;
+                }
+                else if (stepArgs.Count >= 1)
+                {
+                    var fetchInfo = model.GetTypeInfo(stepArgs[0].Expression, ct);
+                    var fnType = (fetchInfo.Type ?? fetchInfo.ConvertedType) as INamedTypeSymbol;
+                    if (fnType?.DelegateInvokeMethod?.ReturnType is INamedTypeSymbol { Name: "Task", Arity: 1 } taskRet &&
+                        taskRet.TypeArguments[0] is INamedTypeSymbol { Name: "PagedItemsPage", Arity: 1 } pageRet)
+                    {
+                        itemType = pageRet.TypeArguments[0];
+                    }
+                }
+                break;
+            }
+        }
+
+        return new CollectionChainInfo(targetImplicitSource, builderImplicitSource, itemType, isColumnView);
+    }
+
+    private static bool TryExtractCollectionElementType(ITypeSymbol type, Compilation compilation, out ITypeSymbol? elementType)
+    {
+        elementType = null;
+        if (type is INamedTypeSymbol named)
+        {
+            if (named.OriginalDefinition.MetadataName is "CollectionModel`2" or "PagedItems`2" && named.TypeArguments.Length == 2)
+            {
+                elementType = named.TypeArguments[0];
+                return true;
+            }
+            if (named.OriginalDefinition.MetadataName == "BindingEndpoint`1" && named.TypeArguments.Length == 1)
+                return TryExtractCollectionElementType(named.TypeArguments[0], compilation, out elementType);
+        }
+
+        var ienumDef = compilation.GetTypeByMetadataName("System.Collections.Generic.IEnumerable`1");
+        if (ienumDef is null)
+            return false;
+
+        if (type is INamedTypeSymbol direct && SymbolEqualityComparer.Default.Equals(direct.OriginalDefinition, ienumDef))
+        {
+            elementType = direct.TypeArguments[0];
+            return true;
+        }
+
+        var matches = type.AllInterfaces
+            .Where(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, ienumDef))
+            .ToArray();
+        if (matches.Length == 1)
+        {
+            elementType = matches[0].TypeArguments[0];
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsObservableCollectionType(ITypeSymbol type, ITypeSymbol itemType, Compilation compilation)
+    {
+        var obsDef = compilation.GetTypeByMetadataName("System.Collections.ObjectModel.ObservableCollection`1");
+        return obsDef is not null &&
+               type is INamedTypeSymbol named &&
+               SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, obsDef) &&
+               SymbolEqualityComparer.Default.Equals(named.TypeArguments[0], itemType);
     }
 
     private static ITypeSymbol? ExtractImplicitSourceFromHost(INamedTypeSymbol? type)
@@ -754,6 +1134,25 @@ public sealed class BindingGenerator : IIncrementalGenerator
 
             ("TargetBinding`1", "From", 5) when IsFunc2(original.Parameters[1].Type) && IsFunc2(original.Parameters[2].Type) && IsFunc2(original.Parameters[3].Type) => InvocationKind.SourceMulti3,
             ("TargetBinding`2", "From", 4) when IsFunc2(original.Parameters[0].Type) && IsFunc2(original.Parameters[1].Type) && IsFunc2(original.Parameters[2].Type) => InvocationKind.SourceMulti3,
+
+            ("ItemsBindingTarget", "ItemsSource", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.CollectionItemsSource,
+            ("ItemsBindingTarget`1", "ItemsSource", 1) when IsFunc2(original.Parameters[0].Type) => InvocationKind.CollectionItemsSource,
+            ("ColumnItemsBindingTarget", "ItemsSource", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.CollectionItemsSource,
+            ("ColumnItemsBindingTarget`1", "ItemsSource", 1) when IsFunc2(original.Parameters[0].Type) => InvocationKind.CollectionItemsSource,
+
+            ("ItemsBindingBuilderBase`2", "SelectedItem", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.CollectionSelectedItem,
+            ("ItemsBindingBuilderBase`3", "SelectedItem", 2) when IsFunc2(original.Parameters[0].Type) => InvocationKind.CollectionSelectedItem,
+
+            ("ItemsBindingBuilderBase`2", "SelectedItems", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.CollectionSelectedItems,
+            ("ItemsBindingBuilderBase`2", "SelectedItems", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.CollectionSelectedObservable,
+            ("ItemsBindingBuilderBase`3", "SelectedItems", 2) when IsFunc2(original.Parameters[0].Type) => InvocationKind.CollectionSelectedItems,
+            ("ItemsBindingBuilderBase`3", "SelectedItems", 1) when IsFunc2(original.Parameters[0].Type) => InvocationKind.CollectionSelectedObservable,
+
+            ("ItemsBindingBuilderBase`2", "Filter", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.CollectionFilterArg,
+            ("ItemsBindingBuilderBase`3", "Filter", 2) when IsFunc2(original.Parameters[0].Type) => InvocationKind.CollectionFilterArg,
+
+            ("ItemsBindingBuilderBase`2", "Sort", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.CollectionSortArg,
+            ("ItemsBindingBuilderBase`3", "Sort", 2) when IsFunc2(original.Parameters[0].Type) => InvocationKind.CollectionSortArg,
 
             _ => InvocationKind.None
         };
@@ -1338,6 +1737,439 @@ public sealed class BindingGenerator : IIncrementalGenerator
             sb.AppendLine($"            => target.CreateBuilder(global::Giral.BindingEndpoint<object>.Combine({endpoints[0]}, {endpoints[1]}, {endpoints[2]}, combine));");
         }
 
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildCollectionItemsSourceSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        string attrSyntax,
+        Location diagLocation,
+        CancellationToken ct)
+    {
+        var containingMeta = method.ContainingType.OriginalDefinition.MetadataName;
+        var isImplicitSource = containingMeta is "ItemsBindingTarget`1" or "ColumnItemsBindingTarget`1";
+        var isColumn = containingMeta is "ColumnItemsBindingTarget" or "ColumnItemsBindingTarget`1";
+        var selectorArgIndex = isImplicitSource ? 0 : 1;
+        var selectorExpr = invocation.ArgumentList.Arguments[selectorArgIndex].Expression;
+        var compilation = model.Compilation;
+
+        var sourceType = isImplicitSource ? method.ContainingType.TypeArguments[0] : method.TypeArguments[0];
+        var itemType = method.TypeArguments[isImplicitSource ? 0 : 1];
+        var resultType = compilation.GetTypeByMetadataName("System.Collections.Generic.IEnumerable`1")!.Construct(itemType);
+
+        if (!TryGetSingleParamLambda(selectorExpr, model, ct, out var paramSymbol, out var lambdaBody))
+        {
+            return SiteItem.Error(
+                InvalidSourceSelector,
+                diagLocation,
+                "ItemsSource selector must be an inline lambda expression (such as vm => vm.Items) so dependencies can be tracked without reflection.");
+        }
+
+        var activeModel = model;
+        if (ContainsUnresolvedType(paramSymbol!.Type) &&
+            !ContainsUnresolvedType(sourceType) &&
+            IsAccessible(sourceType, compilation) &&
+            TryBindLambdaSpeculatively(invocation, selectorExpr, sourceType, model, ct,
+                out var specModel, out var specParam, out var specBody, out _))
+        {
+            activeModel = specModel!;
+            paramSymbol = specParam!;
+            lambdaBody = specBody!;
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, resultType, activeModel, ct);
+        if (analysis.RequiresConcreteTypes && !IsAccessible(sourceType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested compile-time collection binding generation.");
+        }
+        if (analysis.InaccessibleType is { } badType && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{badType.ToDisplayString()}' must be internal or public for nested compile-time collection binding generation.");
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+
+        var useGeneric = !IsAccessible(sourceType, compilation) || !IsAccessible(itemType, compilation) ||
+                         ContainsUnresolvedType(sourceType) || ContainsUnresolvedType(itemType);
+        if (!useGeneric)
+        {
+            var receiverFull = method.ContainingType.ToDisplayString(FullTypeFormat);
+            var retFull = method.ReturnType.ToDisplayString(FullTypeFormat);
+            var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+            var itemFull = itemType.ToDisplayString(FullTypeFormat);
+            var enumFull = $"global::System.Collections.Generic.IEnumerable<{itemFull}>";
+            var endpointExpr = EmitEndpointExpression(
+                "target.Scope",
+                isImplicitSource ? "target.Source" : "source",
+                "selector",
+                sourceType,
+                resultType,
+                analysis,
+                isOneTime: false,
+                compilation);
+
+            if (isImplicitSource)
+            {
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {enumFull}> selector)");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {enumFull}> selector)");
+            }
+            sb.AppendLine($"            => target.CreateEndpointItemsSource<{enumFull}, {itemFull}>({endpointExpr});");
+        }
+        else
+        {
+            if (!analysis.IsSingleHop)
+            {
+                return SiteItem.Error(
+                    InaccessibleBindingType,
+                    diagLocation,
+                    $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested compile-time collection binding generation.");
+            }
+            var targetPrefix = isColumn ? "ColumnItemsBindingTarget" : "ItemsBindingTarget";
+            var builderPrefix = isColumn ? "ColumnItemsBindingBuilder" : "ItemsBindingBuilder";
+            if (isImplicitSource)
+            {
+                sb.AppendLine($"        internal static global::Giral.{builderPrefix}<TSrc, TItem> Intercept_{SitePlaceholder}<TSrc, TItem>(this global::Giral.{targetPrefix}<TSrc> target, global::System.Func<TSrc, global::System.Collections.Generic.IEnumerable<TItem>> selector) where TItem : class");
+                sb.AppendLine($"            => target.CreateEndpointItemsSource<global::System.Collections.Generic.IEnumerable<TItem>, TItem>({EmitGenericSingleHopEndpoint("target.Source", "selector", analysis).Replace("TSrcVal", "global::System.Collections.Generic.IEnumerable<TItem>")});");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static global::Giral.{builderPrefix}<TItem> Intercept_{SitePlaceholder}<TSrcObj, TItem>(this global::Giral.{targetPrefix} target, TSrcObj source, global::System.Func<TSrcObj, global::System.Collections.Generic.IEnumerable<TItem>> selector) where TItem : class");
+                sb.AppendLine($"            => target.CreateEndpointItemsSource<global::System.Collections.Generic.IEnumerable<TItem>, TItem>({EmitGenericSingleHopEndpoint("source", "selector", analysis).Replace("TSrcVal", "global::System.Collections.Generic.IEnumerable<TItem>")});");
+            }
+        }
+
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildCollectionSelectedItemSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        string attrSyntax,
+        Location diagLocation,
+        CancellationToken ct)
+    {
+        var isImplicitSource = method.ContainingType.OriginalDefinition.MetadataName == "ItemsBindingBuilderBase`3";
+        var selectorArgIndex = isImplicitSource ? 0 : 1;
+        var modeArgIndex = selectorArgIndex + 1;
+        var selectorExpr = invocation.ArgumentList.Arguments[selectorArgIndex].Expression;
+        var compilation = model.Compilation;
+
+        var sourceType = isImplicitSource ? method.ContainingType.TypeArguments[0] : method.TypeArguments[0];
+        var itemType = method.ContainingType.TypeArguments[isImplicitSource ? 1 : 0];
+        var nullableItemType = itemType.WithNullableAnnotation(NullableAnnotation.Annotated);
+
+        if (!TryGetSingleParamLambda(selectorExpr, model, ct, out var paramSymbol, out var lambdaBody))
+        {
+            return SiteItem.Error(
+                InvalidSourceSelector,
+                diagLocation,
+                "SelectedItem selector must be an inline lambda expression (such as vm => vm.SelectedItem).");
+        }
+
+        var bindingModeValue = 1; // BindingMode.TwoWay
+        if (invocation.ArgumentList.Arguments.Count > modeArgIndex)
+        {
+            var modeConst = model.GetConstantValue(invocation.ArgumentList.Arguments[modeArgIndex].Expression, ct);
+            if (modeConst.HasValue && modeConst.Value is int modeInt)
+                bindingModeValue = modeInt;
+        }
+        var requiresWritable = bindingModeValue is 1 or 3; // TwoWay or OneWayToSource
+
+        var activeModel = model;
+        if (ContainsUnresolvedType(paramSymbol!.Type) &&
+            !ContainsUnresolvedType(sourceType) &&
+            IsAccessible(sourceType, compilation) &&
+            TryBindLambdaSpeculatively(invocation, selectorExpr, sourceType, model, ct,
+                out var specModel, out var specParam, out var specBody, out _))
+        {
+            activeModel = specModel!;
+            paramSymbol = specParam!;
+            lambdaBody = specBody!;
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, nullableItemType, activeModel, ct);
+        if (requiresWritable && !analysis.IsWritablePath)
+        {
+            return SiteItem.Error(
+                InvalidBindingDirection,
+                diagLocation,
+                analysis.NonWritableReason ?? "SelectedItem expression must be a writable property path for two-way or write-back binding.");
+        }
+        if ((analysis.RequiresConcreteTypes || requiresWritable) && !IsAccessible(sourceType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{sourceType.ToDisplayString()}' must be internal or public for compile-time SelectedItem binding.");
+        }
+        if (analysis.InaccessibleType is { } badType && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{badType.ToDisplayString()}' must be internal or public for compile-time SelectedItem binding.");
+        }
+
+        if (!IsAccessible(sourceType, compilation) || !IsAccessible(itemType, compilation) || !IsAccessible(method.ReturnType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Types in SelectedItem binding for '{sourceType.ToDisplayString()}' must be internal or public.");
+        }
+
+        var receiverFull = method.ContainingType.ToDisplayString(FullTypeFormat);
+        var retFull = method.ReturnType.ToDisplayString(FullTypeFormat);
+        var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+        var itemNullFull = nullableItemType.ToDisplayString(FullTypeFormat);
+        var endpointExpr = EmitEndpointExpression(
+            "target.Scope",
+            isImplicitSource ? "target.Source" : "source",
+            "selector",
+            sourceType,
+            nullableItemType,
+            analysis,
+            isOneTime: bindingModeValue == 2,
+            compilation);
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+        if (isImplicitSource)
+        {
+            sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {itemNullFull}> selector, global::Giral.BindingMode mode = global::Giral.BindingMode.TwoWay)");
+        }
+        else
+        {
+            sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {itemNullFull}> selector, global::Giral.BindingMode mode = global::Giral.BindingMode.TwoWay)");
+        }
+        sb.AppendLine($"            => target.SelectedItem({endpointExpr}, mode);");
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildCollectionSelectedItemsSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        string attrSyntax,
+        Location diagLocation,
+        bool isObservableCollection,
+        CancellationToken ct)
+    {
+        var isImplicitSource = method.ContainingType.OriginalDefinition.MetadataName == "ItemsBindingBuilderBase`3";
+        var selectorArgIndex = isImplicitSource ? 0 : 1;
+        var modeArgIndex = selectorArgIndex + 1;
+        var selectorExpr = invocation.ArgumentList.Arguments[selectorArgIndex].Expression;
+        var compilation = model.Compilation;
+
+        var sourceType = isImplicitSource ? method.ContainingType.TypeArguments[0] : method.TypeArguments[0];
+        var itemType = method.ContainingType.TypeArguments[isImplicitSource ? 1 : 0];
+        var resultType = isObservableCollection
+            ? compilation.GetTypeByMetadataName("System.Collections.ObjectModel.ObservableCollection`1")!.Construct(itemType)
+            : compilation.GetTypeByMetadataName("System.Collections.Generic.IReadOnlyList`1")!.Construct(itemType);
+
+        if (!TryGetSingleParamLambda(selectorExpr, model, ct, out var paramSymbol, out var lambdaBody))
+        {
+            return SiteItem.Error(
+                InvalidSourceSelector,
+                diagLocation,
+                "SelectedItems selector must be an inline lambda expression (such as vm => vm.SelectedItems).");
+        }
+
+        var bindingModeValue = 1; // TwoWay
+        if (!isObservableCollection && invocation.ArgumentList.Arguments.Count > modeArgIndex)
+        {
+            var modeConst = model.GetConstantValue(invocation.ArgumentList.Arguments[modeArgIndex].Expression, ct);
+            if (modeConst.HasValue && modeConst.Value is int modeInt)
+                bindingModeValue = modeInt;
+        }
+        var requiresWritable = !isObservableCollection && bindingModeValue is 1 or 3;
+
+        var activeModel = model;
+        if (ContainsUnresolvedType(paramSymbol!.Type) &&
+            !ContainsUnresolvedType(sourceType) &&
+            IsAccessible(sourceType, compilation) &&
+            TryBindLambdaSpeculatively(invocation, selectorExpr, sourceType, model, ct,
+                out var specModel, out var specParam, out var specBody, out _))
+        {
+            activeModel = specModel!;
+            paramSymbol = specParam!;
+            lambdaBody = specBody!;
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, resultType, activeModel, ct);
+        if (requiresWritable && !analysis.IsWritablePath)
+        {
+            return SiteItem.Error(
+                InvalidBindingDirection,
+                diagLocation,
+                analysis.NonWritableReason ?? "SelectedItems expression must be a writable property path for two-way or write-back binding.");
+        }
+        if ((analysis.RequiresConcreteTypes || requiresWritable) && !IsAccessible(sourceType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{sourceType.ToDisplayString()}' must be internal or public for compile-time SelectedItems binding.");
+        }
+        if (analysis.InaccessibleType is { } badType && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{badType.ToDisplayString()}' must be internal or public for compile-time SelectedItems binding.");
+        }
+        if (!IsAccessible(sourceType, compilation) || !IsAccessible(itemType, compilation) || !IsAccessible(method.ReturnType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Types in SelectedItems binding for '{sourceType.ToDisplayString()}' must be internal or public.");
+        }
+
+        var receiverFull = method.ContainingType.ToDisplayString(FullTypeFormat);
+        var retFull = method.ReturnType.ToDisplayString(FullTypeFormat);
+        var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+        var resultFull = resultType.ToDisplayString(FullTypeFormat);
+        var endpointExpr = EmitEndpointExpression(
+            "target.Scope",
+            isImplicitSource ? "target.Source" : "source",
+            "selector",
+            sourceType,
+            resultType,
+            analysis,
+            isOneTime: !isObservableCollection && bindingModeValue == 2,
+            compilation);
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+        if (isObservableCollection)
+        {
+            if (isImplicitSource)
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {resultFull}> selector)");
+            else
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {resultFull}> selector)");
+            sb.AppendLine($"            => target.AttachObservableSelectedItemsEndpoint({endpointExpr});");
+        }
+        else
+        {
+            if (isImplicitSource)
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {resultFull}> selector, global::Giral.BindingMode mode = global::Giral.BindingMode.TwoWay)");
+            else
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {resultFull}> selector, global::Giral.BindingMode mode = global::Giral.BindingMode.TwoWay)");
+            sb.AppendLine($"            => target.SelectedItems({endpointExpr}, mode);");
+        }
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildCollectionArgTransformSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        string attrSyntax,
+        Location diagLocation,
+        bool isSort,
+        CancellationToken ct)
+    {
+        var isImplicitSource = method.ContainingType.OriginalDefinition.MetadataName == "ItemsBindingBuilderBase`3";
+        var selectorArgIndex = isImplicitSource ? 0 : 1;
+        var selectorExpr = invocation.ArgumentList.Arguments[selectorArgIndex].Expression;
+        var compilation = model.Compilation;
+
+        var sourceType = isImplicitSource ? method.ContainingType.TypeArguments[0] : method.TypeArguments[0];
+        var itemType = method.ContainingType.TypeArguments[isImplicitSource ? 1 : 0];
+        var argType = method.TypeArguments[isImplicitSource ? 0 : 1];
+
+        if (!TryGetSingleParamLambda(selectorExpr, model, ct, out var paramSymbol, out var lambdaBody))
+        {
+            return SiteItem.Error(
+                InvalidSourceSelector,
+                diagLocation,
+                $"{(isSort ? "Sort" : "Filter")} argument selector must be an inline lambda expression (such as vm => vm.Query).");
+        }
+
+        var activeModel = model;
+        if (ContainsUnresolvedType(paramSymbol!.Type) &&
+            !ContainsUnresolvedType(sourceType) &&
+            IsAccessible(sourceType, compilation) &&
+            TryBindLambdaSpeculatively(invocation, selectorExpr, sourceType, model, ct,
+                out var specModel, out var specParam, out var specBody, out _))
+        {
+            activeModel = specModel!;
+            paramSymbol = specParam!;
+            lambdaBody = specBody!;
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, argType, activeModel, ct);
+        if (analysis.RequiresConcreteTypes && !IsAccessible(sourceType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested compile-time collection transform binding.");
+        }
+        if (analysis.InaccessibleType is { } badType && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{badType.ToDisplayString()}' must be internal or public for nested compile-time collection transform binding.");
+        }
+        if (!IsAccessible(sourceType, compilation) || !IsAccessible(itemType, compilation) || !IsAccessible(argType, compilation) || !IsAccessible(method.ReturnType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Types in {(isSort ? "Sort" : "Filter")} binding for '{sourceType.ToDisplayString()}' must be internal or public.");
+        }
+
+        var receiverFull = method.ContainingType.ToDisplayString(FullTypeFormat);
+        var retFull = method.ReturnType.ToDisplayString(FullTypeFormat);
+        var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+        var itemFull = itemType.ToDisplayString(FullTypeFormat);
+        var argFull = argType.ToDisplayString(FullTypeFormat);
+        var endpointExpr = EmitEndpointExpression(
+            "target.Scope",
+            isImplicitSource ? "target.Source" : "source",
+            "argSelector",
+            sourceType,
+            argType,
+            analysis,
+            isOneTime: false,
+            compilation);
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+        if (isSort)
+        {
+            var cmpType = $"global::System.Func<{itemFull}, {itemFull}, {argFull}, int>";
+            if (isImplicitSource)
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {argFull}> argSelector, {cmpType} comparison)");
+            else
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {argFull}> argSelector, {cmpType} comparison)");
+            sb.AppendLine($"            => target.Sort({endpointExpr}, comparison);");
+        }
+        else
+        {
+            var predType = $"global::System.Func<{itemFull}, {argFull}, bool>";
+            if (isImplicitSource)
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {argFull}> argSelector, {predType} predicate)");
+            else
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {argFull}> argSelector, {predType} predicate)");
+            sb.AppendLine($"            => target.Filter({endpointExpr}, predicate);");
+        }
         return SiteItem.Code(sb.ToString());
     }
 
@@ -2031,6 +2863,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 if (blueprintLookup.ResolveGeneratedMemberType(current, id.Identifier.ValueText) is { } found)
                     return found;
             }
+            if (ResolveLambdaParameterInCollectionCall(id, model, blueprintLookup, ct) is { } lambdaParamType)
+                return lambdaParamType;
             return null;
         }
 
@@ -2072,6 +2906,91 @@ public sealed class BindingGenerator : IIncrementalGenerator
             }
         }
 
+        return null;
+    }
+
+    private static ITypeSymbol? ResolveLambdaParameterInCollectionCall(
+        IdentifierNameSyntax id,
+        SemanticModel model,
+        BlueprintMetadataLookup blueprintLookup,
+        CancellationToken ct)
+    {
+        var name = id.Identifier.ValueText;
+        for (SyntaxNode? cur = id.Parent; cur is not null; cur = cur.Parent)
+        {
+            if (cur is SimpleLambdaExpressionSyntax simple && simple.Parameter.Identifier.ValueText == name)
+                return null;
+            if (cur is not ParenthesizedLambdaExpressionSyntax paren)
+                continue;
+
+            var paramIndex = -1;
+            for (var i = 0; i < paren.ParameterList.Parameters.Count; i++)
+            {
+                if (paren.ParameterList.Parameters[i].Identifier.ValueText == name)
+                {
+                    paramIndex = i;
+                    break;
+                }
+            }
+            if (paramIndex < 0)
+                continue;
+
+            if (paren.ParameterList.Parameters.Count != 2)
+                return null;
+
+            if (paren.Parent is not ArgumentSyntax arg ||
+                arg.Parent is not ArgumentListSyntax argList ||
+                argList.Parent is not InvocationExpressionSyntax inv ||
+                inv.Expression is not MemberAccessExpressionSyntax ma)
+                return null;
+
+            var callName = (ma.Name as SimpleNameSyntax)?.Identifier.ValueText;
+            if (callName is not ("Column" or "Template"))
+                return null;
+
+            var chainInfo = ResolveRootBindItemsChain(ma.Expression, model, blueprintLookup, ct);
+            if (chainInfo is not { ItemType: { } itemType } || ContainsUnresolvedType(itemType))
+                return null;
+
+            if (paramIndex == 1)
+                return model.Compilation.GetTypeByMetadataName("Giral.ItemContext`1")?.Construct(itemType);
+
+            ExpressionSyntax? createExpr = null;
+            if (arg.NameColon is not null)
+            {
+                createExpr = argList.Arguments
+                    .FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "create")
+                    ?.Expression;
+            }
+            else
+            {
+                var argIndex = argList.Arguments.IndexOf(arg);
+                if (argIndex > 0)
+                    createExpr = argList.Arguments[argIndex - 1].Expression;
+            }
+
+            if (createExpr is LambdaExpressionSyntax { Body: ExpressionSyntax createBody })
+                return ResolveExpressionType(createBody, inv, model, blueprintLookup, ct);
+
+            if (createExpr is not null)
+            {
+                var stmt = inv.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
+                if (stmt is not null)
+                {
+                    var specStmt = SyntaxFactory.ParseStatement($"var _giral_w = ({createExpr.ToFullString()})();");
+                    if (model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) && specModel is not null &&
+                        specStmt is LocalDeclarationStatementSyntax localDecl &&
+                        localDecl.Declaration.Variables[0].Initializer?.Value is { } specInit)
+                    {
+                        var resolved = specModel.GetTypeInfo(specInit, ct).Type;
+                        if (resolved is { TypeKind: not TypeKind.Error } && !ContainsUnresolvedType(resolved))
+                            return resolved;
+                    }
+                }
+            }
+
+            return null;
+        }
         return null;
     }
 
@@ -2425,7 +3344,13 @@ public sealed class BindingGenerator : IIncrementalGenerator
         SourceSingle,
         SourceAsync,
         SourceMulti2,
-        SourceMulti3
+        SourceMulti3,
+        CollectionItemsSource,
+        CollectionSelectedItem,
+        CollectionSelectedItems,
+        CollectionSelectedObservable,
+        CollectionFilterArg,
+        CollectionSortArg
     }
 
     private enum TargetFeedbackKind

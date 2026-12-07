@@ -15,6 +15,14 @@ internal sealed record NativeComponentContract(
     IReadOnlyList<NativeComponentProperty> Properties,
     IReadOnlyList<string> Signals);
 internal sealed record NativeComponentProperty(string Name, string Kind, bool Nullable, bool Construct);
+internal sealed record NativeTemplateFactoryContract(
+    string Namespace,
+    string Name,
+    string NativeType,
+    string ManagedType,
+    string ViewType,
+    string ItemType,
+    bool IsPublic);
 
 internal static class NativeComponentSchema
 {
@@ -92,6 +100,126 @@ internal static class NativeComponentSchema
 
         return result.OrderBy(component => component.Namespace, StringComparer.Ordinal)
             .ThenBy(component => component.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    internal static IReadOnlyList<NativeTemplateFactoryContract> ReadTemplateFactories(Compilation compilation)
+    {
+        var result = new List<NativeTemplateFactoryContract>();
+        foreach (var viewType in GetTypesRecursively(compilation.Assembly.GlobalNamespace))
+        {
+            var attr = viewType.GetAttributes()
+                .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "Giral.TemplateFactoryAttribute");
+            if (attr is null)
+                continue;
+
+            var location = attr.ApplicationSyntaxReference?.GetSyntax().GetLocation() ??
+                viewType.Locations.FirstOrDefault();
+
+            if (viewType.TypeKind != TypeKind.Class || viewType.Arity != 0 || viewType.IsStatic ||
+                viewType.IsAbstract || viewType.ContainingType is not null)
+                throw Error(location, $"'{viewType.ToDisplayString()}' with [TemplateFactory] must be a non-generic, non-abstract, top-level class.");
+
+            if (attr.ConstructorArguments.Length != 2 ||
+                attr.ConstructorArguments[0].Value is not string factoryNamespace ||
+                attr.ConstructorArguments[1].Value is not string factoryName)
+                throw Error(location, "[TemplateFactory] requires (nativeNamespace, nativeName).");
+
+            if (!IsIdentifier(factoryNamespace) || !IsIdentifier(factoryName))
+                throw Error(location, "[TemplateFactory] native namespace and name must be ASCII identifiers beginning with an uppercase letter.");
+
+            ITypeSymbol? itemType = null;
+            for (var current = viewType.BaseType; current is not null; current = current.BaseType)
+            {
+                if (current.OriginalDefinition.ContainingNamespace.ToDisplayString() == "Giral" &&
+                    current.OriginalDefinition.Name == "View" &&
+                    current.TypeArguments.Length == 2)
+                {
+                    itemType = current.TypeArguments[1];
+                    break;
+                }
+            }
+            if (itemType is null)
+                throw Error(location, $"'{viewType.ToDisplayString()}' with [TemplateFactory] must derive from Giral.View<TRoot, TItem>.");
+
+            var nativeType = "Giral" + factoryNamespace + factoryName;
+            var managedType = $"Giral.Generated.{factoryNamespace}.{factoryName}Factory";
+            result.Add(new NativeTemplateFactoryContract(
+                factoryNamespace,
+                factoryName,
+                nativeType,
+                managedType,
+                viewType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                itemType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                viewType.DeclaredAccessibility == Accessibility.Public));
+        }
+
+        var duplicate = result.GroupBy(f => (f.Namespace, f.Name)).FirstOrDefault(g => g.Count() > 1);
+        if (duplicate is not null)
+            throw new InvalidOperationException($"Multiple [TemplateFactory] attributes declare '{duplicate.Key.Namespace}.{duplicate.Key.Name}'.");
+
+        return result.OrderBy(f => f.Namespace, StringComparer.Ordinal)
+            .ThenBy(f => f.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    internal static IReadOnlyDictionary<string, string> CreateTemplateFactoryGirs(IReadOnlyList<NativeTemplateFactoryContract> factories)
+    {
+        return factories.GroupBy(f => f.Namespace, StringComparer.Ordinal)
+            .OrderBy(g => g.Key, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => CreateTemplateFactoryGir(g.Key, g.ToArray()), StringComparer.Ordinal);
+    }
+
+    private static string CreateTemplateFactoryGir(string ns, IReadOnlyList<NativeTemplateFactoryContract> factories)
+    {
+        XNamespace gir = "http://www.gtk.org/introspection/core/1.0";
+        XNamespace c = "http://www.gtk.org/introspection/c/1.0";
+        XNamespace glib = "http://www.gtk.org/introspection/glib/1.0";
+        var namespaceElement = new XElement(gir + "namespace",
+            new XAttribute("name", ns), new XAttribute("version", "1.0"));
+        foreach (var factory in factories.OrderBy(f => f.Name, StringComparer.Ordinal))
+        {
+            namespaceElement.Add(new XElement(gir + "class",
+                new XAttribute("name", factory.Name),
+                new XAttribute(c + "type", factory.NativeType),
+                new XAttribute(glib + "type-name", factory.NativeType),
+                new XAttribute(glib + "get-type", "giral_" + ToSnakeCase(factory.Namespace) + "_" + ToSnakeCase(factory.Name) + "_get_type"),
+                new XAttribute("parent", "Gtk.SignalListItemFactory")));
+        }
+
+        var repository = new XElement(gir + "repository",
+            new XAttribute("version", "1.2"),
+            new XAttribute(XNamespace.Xmlns + "c", c),
+            new XAttribute(XNamespace.Xmlns + "glib", glib),
+            new XElement(gir + "include", new XAttribute("name", "GLib"), new XAttribute("version", "2.0")),
+            new XElement(gir + "include", new XAttribute("name", "GObject"), new XAttribute("version", "2.0")),
+            new XElement(gir + "include", new XAttribute("name", "Gtk"), new XAttribute("version", "4.0")),
+            namespaceElement);
+        return new XDocument(new XDeclaration("1.0", "UTF-8", null), repository)
+            .ToString(SaveOptions.DisableFormatting) + "\n";
+    }
+
+    internal static string EmitTemplateFactories(IReadOnlyList<NativeTemplateFactoryContract> factories)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated />");
+        sb.AppendLine("#nullable enable");
+        foreach (var f in factories)
+        {
+            sb.AppendLine();
+            var vis = f.IsPublic ? "public" : "internal";
+            var className = f.Name + "Factory";
+            sb.AppendLine($"namespace Giral.Generated.{f.Namespace}");
+            sb.AppendLine("{");
+            sb.AppendLine($"[global::GObject.Subclass<global::Gtk.SignalListItemFactory>(\"{f.NativeType}\")]");
+            sb.AppendLine($"{vis} sealed partial class {className} : global::Gtk.SignalListItemFactory, global::Giral.IItemTemplateFactory<{f.ItemType}>");
+            sb.AppendLine("{");
+            sb.AppendLine($"    private readonly global::Giral.Internal.TemplateFactoryAdapter<{f.ItemType}, {f.ViewType}> _adapter = new();");
+            sb.AppendLine("    public global::Gtk.ListItemFactory NativeFactory => this;");
+            sb.AppendLine($"    global::Giral.Internal.ITemplateFactoryBridge<{f.ItemType}> global::Giral.IItemTemplateFactory<{f.ItemType}>.Bridge => _adapter;");
+            sb.AppendLine("    public void AttachContext(global::Giral.ViewContext context) => _adapter.AttachContext(this, context);");
+            sb.AppendLine("}");
+            sb.AppendLine("}");
+        }
+        return sb.ToString();
     }
 
     internal static IReadOnlyDictionary<string, string> CreateGirs(IReadOnlyList<NativeComponentContract> components)
