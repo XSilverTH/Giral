@@ -51,7 +51,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             return;
         }
 
-        if (!TryGetRootType(view, out var rootType))
+        if (!TryGetRootType(view, out var rootType, out var isWindow))
         {
             context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"'{view.ToDisplayString()}' must derive from Giral.View<T> or Giral.Window<T>."));
             return;
@@ -60,6 +60,26 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         var attribute = view.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == AttributeName);
         var requestedPath = attribute?.ConstructorArguments.FirstOrDefault().Value as string;
         var explicitRoot = attribute?.NamedArguments.FirstOrDefault(p => p.Key == "Root").Value.Value as string;
+        var composableArg = attribute?.NamedArguments.FirstOrDefault(p => p.Key == "Composable").Value.Value as bool?;
+        var lazyArg = attribute?.NamedArguments.FirstOrDefault(p => p.Key == "Lazy").Value.Value as bool?;
+        var nativeNamespaceArg = attribute?.NamedArguments.FirstOrDefault(p => p.Key == "NativeNamespace").Value.Value as string;
+        var nativeNameArg = attribute?.NamedArguments.FirstOrDefault(p => p.Key == "NativeName").Value.Value as string;
+        if (composableArg is false && (lazyArg is true || nativeNamespaceArg is not null || nativeNameArg is not null))
+        {
+            context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"'{view.ToDisplayString()}' cannot set Composable = false together with Lazy, NativeNamespace, or NativeName."));
+            return;
+        }
+        var isComposable = composableArg is true || (composableArg is null && (lazyArg is true || nativeNamespaceArg is not null || nativeNameArg is not null));
+        if (isComposable && isWindow)
+        {
+            context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"'{view.ToDisplayString()}' derives from Window and cannot be marked Composable."));
+            return;
+        }
+        if (isComposable && (view.IsAbstract || view.IsStatic))
+        {
+            context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"'{view.ToDisplayString()}' with Composable = true must be a non-abstract, non-static partial class."));
+            return;
+        }
         var metadata = ParseMetadata(context, files);
 
         if (metadata.Count == 0)
@@ -121,7 +141,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var member in view.GetMembers())
             names[member.Name.TrimStart('@')] = member.Name;
-        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "BindViewModel", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "Bindings", "ViewBindings", "Async", "ViewAsync", "ActivationAsync", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "HasViewModel", "TryGetViewModel", "BindItem", "UnbindItem", "ItemContext", "ItemActions", "CreateWidget", "CreateWindow", "OnInitialized", "OnActivated", "OnDeactivated", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState" })
+        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "BindViewModel", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "Bindings", "ViewBindings", "Async", "ViewAsync", "ActivationAsync", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "HasViewModel", "TryGetViewModel", "BindItem", "UnbindItem", "ItemContext", "ItemActions", "CreateWidget", "CreateWindow", "OnInitialized", "OnActivated", "OnDeactivated", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState", "_giral_RegisterFeatureScope" })
             names[reserved] = reserved;
         names["Context"] = "Context";
         names["AttachContext"] = "AttachContext";
@@ -166,17 +186,23 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         var components = selected.Root.Descendants("object")
             .Select(element => (string?)element.Attribute("giral-managed"))
             .OfType<string>()
-            .Where(name => IsNativeComponent(compilation.GetTypeByMetadataName(name)))
+            .Where(name =>
+            {
+                var symbol = compilation.GetTypeByMetadataName(name);
+                return IsNativeComponent(symbol) || IsViewHost(symbol, compilation);
+            })
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
         var contextFactories = selected.Root.Descendants("object")
             .Select(element => (Id: (string?)element.Attribute("id"), Managed: (string?)element.Attribute("giral-managed")))
             .Where(pair => !string.IsNullOrEmpty(pair.Id) && !string.IsNullOrEmpty(pair.Managed) &&
-                           IsContextAttachedFactory(compilation.GetTypeByMetadataName(pair.Managed!), compilation))
+                           compilation.GetTypeByMetadataName(pair.Managed!) is { } managedSymbol &&
+                           (IsContextAttachedFactory(managedSymbol, compilation) || IsViewHost(managedSymbol, compilation)))
             .Select(pair => (Id: pair.Id!, Managed: pair.Managed!))
             .ToArray();
-        Emit(context, view, selected.Resource, rootId, members, signals, projections, components, contextFactories, closures);
+        var implementsFeatureScope = !view.IsAbstract && !view.IsStatic && IsFeatureScope(view, compilation);
+        Emit(context, view, selected.Resource, rootId, members, signals, projections, components, contextFactories, closures, implementsFeatureScope);
     }
 
     private static List<UiMetadata> ParseMetadata(SourceProductionContext context, ImmutableArray<AdditionalText> files)
@@ -257,7 +283,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
     }
 
 
-    private static bool TryGetRootType(INamedTypeSymbol view, out ITypeSymbol root)
+    private static bool TryGetRootType(INamedTypeSymbol view, out ITypeSymbol root, out bool isWindow)
     {
         for (var type = view.BaseType; type != null; type = type.BaseType)
         {
@@ -267,10 +293,12 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
                 definition.TypeParameters.Length is 1 or 2)
             {
                 root = type.TypeArguments[0];
+                isWindow = definition.Name == "Window";
                 return true;
             }
         }
         root = null!;
+        isWindow = false;
         return false;
     }
 
@@ -328,7 +356,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
 
     private static bool IsPartial(INamedTypeSymbol type) => type.DeclaringSyntaxReferences.Length > 0 && type.DeclaringSyntaxReferences.All(r => r.GetSyntax() is ClassDeclarationSyntax c && c.Modifiers.Any(SyntaxKind.PartialKeyword));
 
-    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, ITypeSymbol Type)> members, List<string> signals, List<ProjectionGeneration.Binding> projections, string[] components, (string Id, string Managed)[] contextFactories, List<ComputedClosures.Callback> closures)
+    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, ITypeSymbol Type)> members, List<string> signals, List<ProjectionGeneration.Binding> projections, string[] components, (string Id, string Managed)[] contextFactories, List<ComputedClosures.Callback> closures, bool implementsFeatureScope)
     {
         var builder = new StringBuilder();
         builder.AppendLine("// <auto-generated />");
@@ -385,6 +413,14 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         }
         if (closures.Count != 0)
             ComputedClosures.AppendTrampolines(builder, closures);
+        if (implementsFeatureScope)
+        {
+            var viewType = view.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            builder.AppendLine("    [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
+            builder.AppendLine("    [global::System.Runtime.CompilerServices.ModuleInitializer]");
+            builder.AppendLine("    internal static void _giral_RegisterFeatureScope() =>");
+            builder.Append("        global::Giral.FeatureScopeRegistry.Register<").Append(viewType).Append(">(").Append(viewType).AppendLine(".ConfigureServices);");
+        }
         builder.AppendLine("}");
         context.AddSource(HintName(view), SourceText.From(builder.ToString(), Encoding.UTF8));
     }
@@ -432,6 +468,25 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         if (symbol is null)
             return false;
         var iface = compilation.GetTypeByMetadataName("Giral.IContextAttachedFactory");
+        return iface is not null && symbol.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, iface));
+    }
+
+    internal static bool IsViewHost(INamedTypeSymbol? symbol, Compilation compilation)
+    {
+        if (symbol is null)
+            return false;
+        var hostType = compilation.GetTypeByMetadataName("Giral.ViewHost");
+        if (hostType is null)
+            return false;
+        for (var current = symbol; current is not null; current = current.BaseType)
+            if (SymbolEqualityComparer.Default.Equals(current, hostType))
+                return true;
+        return false;
+    }
+
+    private static bool IsFeatureScope(INamedTypeSymbol symbol, Compilation compilation)
+    {
+        var iface = compilation.GetTypeByMetadataName("Giral.IFeatureScope");
         return iface is not null && symbol.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, iface));
     }
 

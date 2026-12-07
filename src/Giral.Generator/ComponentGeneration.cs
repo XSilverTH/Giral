@@ -195,7 +195,11 @@ public sealed class ComponentGeneration : IIncrementalGenerator
 
         var nestedComponents = objects.Select(e => (string?)e.Attribute("giral-managed"))
             .OfType<string>()
-            .Where(name => IsNativeComponent(compilation.GetTypeByMetadataName(name)))
+            .Where(name =>
+            {
+                var symbol = compilation.GetTypeByMetadataName(name);
+                return IsNativeComponent(symbol) || ViewGenerator.IsViewHost(symbol, compilation);
+            })
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();

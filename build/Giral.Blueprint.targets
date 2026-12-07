@@ -6,7 +6,7 @@
     <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == ''">$(MSBuildThisFileDirectory)../tools/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
     <DisableFastUpToDateCheck Condition="'$(GiralBlueprint)' == 'true'">true</DisableFastUpToDateCheck>
     <GiralNativeModelsOutputDirectory Condition="'$(GiralNativeModelsOutputDirectory)' == ''">$(IntermediateOutputPath)giral-native</GiralNativeModelsOutputDirectory>
-    <GiralNativeModelsEnabled Condition="'$(GiralNativeModels)' == 'true' and '$(GiralBlueprint)' == 'true'">true</GiralNativeModelsEnabled>
+    <GiralNativeModelsEnabled Condition="'$(GiralNativeModels)' != 'false' and '$(GiralBlueprint)' == 'true'">true</GiralNativeModelsEnabled>
     <GiralGirCompiler Condition="'$(GiralGirCompiler)' == ''">g-ir-compiler</GiralGirCompiler>
     <AllowUnsafeBlocks Condition="'$(GiralBlueprint)' == 'true'">true</AllowUnsafeBlocks>
     <InterceptorsNamespaces>$(InterceptorsNamespaces);Giral.Generated</InterceptorsNamespaces>
@@ -89,6 +89,8 @@
     <PrepareNativeModels ProjectDirectory="$(MSBuildProjectDirectory)"
                          OutputDirectory="$(GiralNativeModelsOutputDirectory)"
                          GirCompiler="$(GiralGirCompiler)"
+                         AssemblyName="$(AssemblyName)"
+                         NativeNamespace="$(GiralNativeNamespace)"
                          DefineConstants="$(DefineConstants)"
                          Sources="@(Compile)"
                          References="@(ReferencePath)"
@@ -106,6 +108,7 @@
     <ItemGroup>
       <Compile Include="$(GiralNativeModelsOutputDirectory)/NativeModels.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/NativeModels.g.cs')" />
       <Compile Include="$(GiralNativeModelsOutputDirectory)/TemplateFactories.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/TemplateFactories.g.cs')" />
+      <Compile Include="$(GiralNativeModelsOutputDirectory)/ViewHosts.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/ViewHosts.g.cs')" />
     </ItemGroup>
   </Target>
   <Target Name="GiralPrepareBlueprint"

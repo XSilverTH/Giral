@@ -14,6 +14,8 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
     [Required] public string ProjectDirectory { get; set; } = "";
     [Required] public string OutputDirectory { get; set; } = "";
     [Required] public string GirCompiler { get; set; } = "";
+    public string AssemblyName { get; set; } = "";
+    public string NativeNamespace { get; set; } = "";
     public string DefineConstants { get; set; } = "";
     public ITaskItem[] Sources { get; set; } = [];
     public ITaskItem[] ReferencedTypelibFiles { get; set; } = [];
@@ -49,11 +51,13 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             var parseOptions = new CSharpParseOptions(LanguageVersion.Preview, preprocessorSymbols: ParseConstants(DefineConstants));
             var syntaxTrees = sourcePaths.Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), parseOptions, path)).ToArray();
             var metadataReferences = referencePaths.Select(path => MetadataReference.CreateFromFile(path)).ToArray();
-            var compilation = CSharpCompilation.Create("Giral.NativeModels", syntaxTrees, metadataReferences,
+            var assemblyName = string.IsNullOrWhiteSpace(AssemblyName) ? "Giral.NativeModels" : AssemblyName;
+            var compilation = CSharpCompilation.Create(assemblyName, syntaxTrees, metadataReferences,
                 new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
             var models = NativeModelSchema.Read(compilation);
             var components = NativeComponentSchema.Read(compilation);
             var templateFactories = NativeComponentSchema.ReadTemplateFactories(compilation);
+            var viewHosts = NativeComponentSchema.ReadViewHosts(compilation, NativeNamespace);
             var expected = new HashSet<string>(PathComparer);
             var typelibPaths = new List<string>();
             var includedDirectories = referencedTypelibPaths.Select(path => Path.GetDirectoryName(path)!).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
@@ -62,8 +66,9 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
                 (File.Exists(Path.ChangeExtension(path, ".gir")) ? Hash(File.ReadAllBytes(Path.ChangeExtension(path, ".gir"))) : "missing")));
 
             var templateFactoryCompilePath = Path.Combine(output, "TemplateFactories.g.cs");
+            var viewHostCompilePath = Path.Combine(output, "ViewHosts.g.cs");
             var compileOutput = new List<ITaskItem>();
-            if (models.Count != 0 || components.Count != 0 || templateFactories.Count != 0)
+            if (models.Count != 0 || components.Count != 0 || templateFactories.Count != 0 || viewHosts.Count != 0)
             {
                 if (models.Count != 0)
                 {
@@ -83,11 +88,21 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
                 else if (File.Exists(templateFactoryCompilePath))
                     File.Delete(templateFactoryCompilePath);
 
+                if (viewHosts.Count != 0)
+                {
+                    StableWrite(viewHostCompilePath, Encoding.UTF8.GetBytes(NativeComponentSchema.EmitViewHosts(viewHosts)));
+                    expected.Add(viewHostCompilePath);
+                    compileOutput.Add(new TaskItem(viewHostCompilePath));
+                }
+                else if (File.Exists(viewHostCompilePath))
+                    File.Delete(viewHostCompilePath);
+
                 CompileFiles = compileOutput.ToArray();
 
                 var typeMapEntries = models.Select(model => ($"Giral{model.Namespace}{model.Name}", $"Giral.Generated.{model.Namespace}.{model.Name}Projection"))
                     .Concat(components.Select(component => (component.NativeType, component.ManagedType)))
                     .Concat(templateFactories.Select(factory => (factory.NativeType, factory.ManagedType)))
+                    .Concat(viewHosts.Select(host => (host.NativeType, host.ManagedType)))
                     .OrderBy(entry => entry.Item1, StringComparer.Ordinal);
                 StableWrite(mapPath, Encoding.UTF8.GetBytes(string.Join("\n", typeMapEntries.Select(entry => $"{entry.Item1}\t{entry.Item2}")) + "\n"));
                 expected.Add(mapPath);
@@ -104,6 +119,13 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
                         girs.Add(girNamespace, girText);
                 }
                 foreach (var (girNamespace, girText) in NativeComponentSchema.CreateTemplateFactoryGirs(templateFactories))
+                {
+                    if (girs.TryGetValue(girNamespace, out var existing))
+                        girs[girNamespace] = MergeGirs(girNamespace, existing, girText);
+                    else
+                        girs.Add(girNamespace, girText);
+                }
+                foreach (var (girNamespace, girText) in NativeComponentSchema.CreateViewHostGirs(viewHosts))
                 {
                     if (girs.TryGetValue(girNamespace, out var existing))
                         girs[girNamespace] = MergeGirs(girNamespace, existing, girText);
@@ -134,7 +156,7 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             }
             else
             {
-                foreach (var path in new[] { compilePath, templateFactoryCompilePath, mapPath })
+                foreach (var path in new[] { compilePath, templateFactoryCompilePath, viewHostCompilePath, mapPath })
                     if (File.Exists(path)) File.Delete(path);
             }
 

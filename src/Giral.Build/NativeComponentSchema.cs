@@ -24,6 +24,16 @@ internal sealed record NativeTemplateFactoryContract(
     string ItemType,
     bool IsPublic);
 
+internal sealed record NativeViewHostContract(
+    string Namespace,
+    string Name,
+    string NativeType,
+    string ManagedType,
+    string ViewType,
+    bool IsPublic,
+    bool IsLazy,
+    bool ImplementsFeatureScope);
+
 internal static class NativeComponentSchema
 {
     private static readonly SymbolDisplayFormat ManagedTypeFormat = SymbolDisplayFormat.FullyQualifiedFormat
@@ -159,6 +169,219 @@ internal static class NativeComponentSchema
 
         return result.OrderBy(f => f.Namespace, StringComparer.Ordinal)
             .ThenBy(f => f.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    internal static IReadOnlyList<NativeViewHostContract> ReadViewHosts(Compilation compilation, string? defaultNamespaceOverride)
+    {
+        var result = new List<NativeViewHostContract>();
+        foreach (var viewType in GetTypesRecursively(compilation.Assembly.GlobalNamespace))
+        {
+            var attr = viewType.GetAttributes()
+                .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "Giral.ViewAttribute");
+            if (attr is null)
+                continue;
+
+            bool? composableArg = null;
+            bool lazy = false;
+            bool hasLazy = false;
+            string? explicitNamespace = null;
+            string? explicitName = null;
+            foreach (var named in attr.NamedArguments)
+            {
+                switch (named.Key)
+                {
+                    case "Composable" when named.Value.Value is bool c:
+                        composableArg = c;
+                        break;
+                    case "Lazy" when named.Value.Value is bool l:
+                        lazy = l;
+                        hasLazy = true;
+                        break;
+                    case "NativeNamespace":
+                        explicitNamespace = named.Value.Value as string;
+                        break;
+                    case "NativeName":
+                        explicitName = named.Value.Value as string;
+                        break;
+                }
+            }
+
+            if (composableArg is false && (hasLazy && lazy || explicitNamespace is not null || explicitName is not null))
+            {
+                var errLoc = attr.ApplicationSyntaxReference?.GetSyntax().GetLocation() ?? viewType.Locations.FirstOrDefault();
+                throw Error(errLoc, $"'{viewType.ToDisplayString()}' cannot set Composable = false together with Lazy, NativeNamespace, or NativeName.");
+            }
+
+            var isComposable = composableArg is true ||
+                (composableArg is null && ((hasLazy && lazy) || explicitNamespace is not null || explicitName is not null));
+            if (!isComposable)
+                continue;
+
+            var location = attr.ApplicationSyntaxReference?.GetSyntax().GetLocation() ??
+                viewType.Locations.FirstOrDefault();
+
+            if (viewType.TypeKind != TypeKind.Class || viewType.Arity != 0 || viewType.IsStatic ||
+                viewType.IsAbstract || viewType.ContainingType is not null ||
+                viewType.DeclaringSyntaxReferences.Length == 0 ||
+                viewType.DeclaringSyntaxReferences.Any(reference =>
+                    reference.GetSyntax() is not Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax declaration ||
+                    !declaration.Modifiers.Any(SyntaxKind.PartialKeyword)))
+                throw Error(location, $"'{viewType.ToDisplayString()}' with Composable = true must be a non-generic, non-abstract, top-level partial class.");
+
+            var derivesFromView = false;
+            var derivesFromWindow = false;
+            for (var current = viewType.BaseType; current is not null; current = current.BaseType)
+            {
+                var def = current.OriginalDefinition;
+                if (def.ContainingNamespace.ToDisplayString() == "Giral" && def.TypeParameters.Length is 1 or 2)
+                {
+                    if (def.Name == "Window")
+                    {
+                        derivesFromWindow = true;
+                        break;
+                    }
+                    if (def.Name == "View")
+                    {
+                        derivesFromView = true;
+                        break;
+                    }
+                }
+            }
+            if (derivesFromWindow || !derivesFromView)
+                throw Error(location, $"'{viewType.ToDisplayString()}' with Composable = true must derive from Giral.View<TRoot> or Giral.View<TRoot, TViewModel> (not Window).");
+
+            var hostNamespace = explicitNamespace is not null
+                ? explicitNamespace
+                : !string.IsNullOrWhiteSpace(defaultNamespaceOverride)
+                    ? defaultNamespaceOverride!
+                    : SanitizeIdentifier(compilation.AssemblyName ?? "App");
+            var hostName = explicitName ?? viewType.Name;
+
+            if (!IsIdentifier(hostNamespace) || !IsIdentifier(hostName))
+                throw Error(location, $"Composable view '{viewType.ToDisplayString()}' resolved invalid Blueprint type '{hostNamespace}.{hostName}'. Both namespace and name must be ASCII identifiers beginning with an uppercase letter.");
+
+            var nativeType = "Giral" + hostNamespace + hostName;
+            var managedType = $"Giral.Generated.{hostNamespace}.{hostName}Host";
+            var implementsFeatureScope = viewType.AllInterfaces.Any(i => i.ToDisplayString() == "Giral.IFeatureScope");
+
+            result.Add(new NativeViewHostContract(
+                hostNamespace,
+                hostName,
+                nativeType,
+                managedType,
+                viewType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                viewType.DeclaredAccessibility == Accessibility.Public,
+                lazy,
+                implementsFeatureScope));
+        }
+
+        var duplicate = result.GroupBy(h => (h.Namespace, h.Name)).FirstOrDefault(g => g.Count() > 1);
+        if (duplicate is not null)
+            throw new InvalidOperationException($"Multiple composable views declare Blueprint type '{duplicate.Key.Namespace}.{duplicate.Key.Name}'.");
+
+        return result.OrderBy(h => h.Namespace, StringComparer.Ordinal)
+            .ThenBy(h => h.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    internal static IReadOnlyDictionary<string, string> CreateViewHostGirs(IReadOnlyList<NativeViewHostContract> hosts)
+    {
+        return hosts.GroupBy(h => h.Namespace, StringComparer.Ordinal)
+            .OrderBy(g => g.Key, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => CreateViewHostGir(g.Key, g.ToArray()), StringComparer.Ordinal);
+    }
+
+    private static string CreateViewHostGir(string ns, IReadOnlyList<NativeViewHostContract> hosts)
+    {
+        XNamespace gir = "http://www.gtk.org/introspection/core/1.0";
+        XNamespace c = "http://www.gtk.org/introspection/c/1.0";
+        XNamespace glib = "http://www.gtk.org/introspection/glib/1.0";
+        var namespaceElement = new XElement(gir + "namespace",
+            new XAttribute("name", ns), new XAttribute("version", "1.0"));
+        foreach (var host in hosts.OrderBy(h => h.Name, StringComparer.Ordinal))
+        {
+            var cls = new XElement(gir + "class",
+                new XAttribute("name", host.Name),
+                new XAttribute(c + "type", host.NativeType),
+                new XAttribute(glib + "type-name", host.NativeType),
+                new XAttribute(glib + "get-type", "giral_" + ToSnakeCase(host.Namespace) + "_" + ToSnakeCase(host.Name) + "_get_type"),
+                new XAttribute("parent", "Gtk.Widget"));
+            cls.Add(new XElement(gir + "property",
+                new XAttribute("name", "lazy"),
+                new XAttribute("writable", "1"),
+                new XAttribute("construct", "0"),
+                new XAttribute("transfer-ownership", "none"),
+                new XElement(gir + "type", new XAttribute("name", "gboolean"), new XAttribute(c + "type", "gboolean"))));
+            namespaceElement.Add(cls);
+        }
+
+        var repository = new XElement(gir + "repository",
+            new XAttribute("version", "1.2"),
+            new XAttribute(XNamespace.Xmlns + "c", c),
+            new XAttribute(XNamespace.Xmlns + "glib", glib),
+            new XElement(gir + "include", new XAttribute("name", "GLib"), new XAttribute("version", "2.0")),
+            new XElement(gir + "include", new XAttribute("name", "GObject"), new XAttribute("version", "2.0")),
+            new XElement(gir + "include", new XAttribute("name", "Gtk"), new XAttribute("version", "4.0")),
+            namespaceElement);
+        return new XDocument(new XDeclaration("1.0", "UTF-8", null), repository)
+            .ToString(SaveOptions.DisableFormatting) + "\n";
+    }
+
+    internal static string EmitViewHosts(IReadOnlyList<NativeViewHostContract> hosts)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("// <auto-generated />");
+        sb.AppendLine("#nullable enable");
+        foreach (var h in hosts)
+        {
+            sb.AppendLine();
+            var vis = h.IsPublic ? "public" : "internal";
+            var className = h.Name + "Host";
+            sb.AppendLine($"namespace Giral.Generated.{h.Namespace}");
+            sb.AppendLine("{");
+            sb.AppendLine($"[global::GObject.Subclass<global::Giral.ViewHost>(\"{h.NativeType}\")]");
+            sb.AppendLine($"{vis} sealed partial class {className}");
+            sb.AppendLine("{");
+            sb.AppendLine($"    public {h.ViewType}? View => MountedView as {h.ViewType};");
+            sb.AppendLine($"    protected override global::System.Type DefaultViewType => typeof({h.ViewType});");
+            if (h.ImplementsFeatureScope)
+                sb.AppendLine($"    protected override global::System.Action<global::Microsoft.Extensions.DependencyInjection.IServiceCollection>? DefaultFeatureConfigurator => {h.ViewType}.ConfigureServices;");
+            if (h.IsLazy)
+            {
+                sb.AppendLine("    partial void Initialize()");
+                sb.AppendLine("    {");
+                sb.AppendLine("        Lazy = true;");
+                sb.AppendLine("    }");
+            }
+            sb.AppendLine($"    protected override global::Giral.IManagedView CreateDefaultView(global::System.IServiceProvider services) =>");
+            sb.AppendLine($"        global::Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance<{h.ViewType}>(services);");
+            sb.AppendLine($"    public new global::System.Threading.Tasks.ValueTask<{h.ViewType}> LoadAsync(");
+            sb.AppendLine("        global::System.Threading.CancellationToken cancellationToken = default) =>");
+            sb.AppendLine($"        LoadTypedAsync<{h.ViewType}>(cancellationToken);");
+            sb.AppendLine("}");
+            sb.AppendLine("}");
+        }
+        return sb.ToString();
+    }
+
+    private static string SanitizeIdentifier(string raw)
+    {
+        var sb = new StringBuilder(raw.Length);
+        var upper = true;
+        foreach (var ch in raw)
+        {
+            if (ch is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '_')
+            {
+                if (sb.Length == 0 && ch is >= '0' and <= '9')
+                    sb.Append('G');
+                sb.Append(upper && ch is >= 'a' and <= 'z' ? char.ToUpperInvariant(ch) : ch);
+                upper = false;
+            }
+            else
+            {
+                upper = true;
+            }
+        }
+        return sb.Length == 0 ? "App" : sb.ToString();
     }
 
     internal static IReadOnlyDictionary<string, string> CreateTemplateFactoryGirs(IReadOnlyList<NativeTemplateFactoryContract> factories)
