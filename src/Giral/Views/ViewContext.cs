@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+
 namespace Giral;
 
 /// <summary>Provides services, lifetime ownership, dispatch, and inherited typed features to a view.</summary>
@@ -5,10 +7,11 @@ public sealed class ViewContext
 {
     private readonly object? feature;
     private readonly Type? featureType;
+    private readonly ViewActivationCoordinator? activationCoordinator;
     private AsyncScope? asyncScope;
 
     public ViewContext(IServiceProvider services, LifetimeScope lifetime, IUiDispatcher dispatcher)
-        : this(services, lifetime, dispatcher, null, null, null)
+        : this(services, lifetime, dispatcher, null, null, null, null)
     {
     }
 
@@ -18,7 +21,7 @@ public sealed class ViewContext
     }
 
     internal ViewContext(ViewContext parent, IServiceProvider services, LifetimeScope lifetime)
-        : this(services, lifetime, parent.Dispatcher, parent, null, null)
+        : this(services, lifetime, parent.Dispatcher, parent, null, null, parent.activationCoordinator)
     {
     }
 
@@ -28,7 +31,8 @@ public sealed class ViewContext
         IUiDispatcher dispatcher,
         ViewContext? parent,
         Type? featureType,
-        object? feature)
+        object? feature,
+        ViewActivationCoordinator? activationCoordinator)
     {
         Services = services ?? throw new ArgumentNullException(nameof(services));
         Lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
@@ -36,6 +40,7 @@ public sealed class ViewContext
         Parent = parent;
         this.featureType = featureType;
         this.feature = feature;
+        this.activationCoordinator = activationCoordinator;
     }
 
     public IServiceProvider Services { get; }
@@ -43,12 +48,13 @@ public sealed class ViewContext
     public IUiDispatcher Dispatcher { get; }
     public ViewContext? Parent { get; }
     public AsyncScope Async => asyncScope ??= new AsyncScope(Lifetime, Dispatcher, ErrorSubsystem.View);
+    internal ViewActivationCoordinator? ActivationCoordinator => activationCoordinator;
 
     /// <summary>Returns a context that exposes <paramref name="value"/> as an inherited typed feature.</summary>
     public ViewContext With<T>(T value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        return new ViewContext(Services, Lifetime, Dispatcher, this, typeof(T), value);
+        return new ViewContext(Services, Lifetime, Dispatcher, this, typeof(T), value, activationCoordinator);
     }
 
     /// <summary>Returns a child context bound to <paramref name="lifetime"/> while preserving services, dispatch, and inherited features.</summary>
@@ -58,8 +64,22 @@ public sealed class ViewContext
         return new ViewContext(this, lifetime);
     }
 
+    /// <summary>Returns a child context using <paramref name="services"/> while preserving lifetime, dispatch, and inherited features.</summary>
+    public ViewContext WithServices(IServiceProvider services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        return new ViewContext(services, Lifetime, Dispatcher, this, null, null, activationCoordinator);
+    }
+
+    internal ViewContext WithActivationCoordinator(ViewActivationCoordinator coordinator) =>
+        new(Services, Lifetime, Dispatcher, this, null, null, coordinator);
+
     /// <summary>Creates a child context backed by a new child <see cref="LifetimeScope"/>.</summary>
     public ViewContext CreateChild() => new(this, Lifetime.CreateChild());
+
+    /// <summary>Creates an isolated feature context with feature-scoped services layered over this context.</summary>
+    public ViewContext CreateFeature(Action<IServiceCollection> configureServices) =>
+        FeatureScope.Create(this, configureServices);
 
     /// <summary>Looks for the nearest feature assignable to <typeparamref name="T"/>.</summary>
     public bool TryGet<T>(out T value)
@@ -127,4 +147,100 @@ public interface IManagedItemView<in TItem> : IManagedView
 internal interface IInternalViewLifetime
 {
     LifetimeScope ActiveBindingLifetime { get; }
+}
+
+internal sealed class ViewActivationCoordinator
+{
+    private readonly List<Entry> entries = [];
+    private bool active;
+
+    public bool IsActive => active;
+
+    public IDisposable Subscribe(Action onActivate, Func<ValueTask> onDeactivateAsync)
+    {
+        var entry = new Entry(this, onActivate, onDeactivateAsync);
+        entries.Add(entry);
+        return entry;
+    }
+
+    public void Activate()
+    {
+        if (active)
+            return;
+        active = true;
+        foreach (var entry in entries.ToArray())
+            entry.OnActivate?.Invoke();
+    }
+
+    public void Deactivate()
+    {
+        if (!active)
+            return;
+        active = false;
+        var snapshot = entries.ToArray();
+        for (var i = snapshot.Length - 1; i >= 0; i--)
+        {
+            if (snapshot[i].OnDeactivateAsync is { } deactivate)
+            {
+                var task = deactivate();
+                if (!task.IsCompletedSuccessfully)
+                    _ = ObserveAsync(task);
+            }
+        }
+    }
+
+    public async ValueTask DeactivateAsync()
+    {
+        if (!active)
+            return;
+        active = false;
+        List<Exception>? errors = null;
+        var snapshot = entries.ToArray();
+        for (var i = snapshot.Length - 1; i >= 0; i--)
+        {
+            if (snapshot[i].OnDeactivateAsync is not { } deactivate)
+                continue;
+            try
+            {
+                await deactivate();
+            }
+            catch (Exception ex)
+            {
+                (errors ??= []).Add(ex);
+            }
+        }
+
+        if (errors is { Count: 1 })
+            throw errors[0];
+        if (errors is { Count: > 1 })
+            throw new AggregateException(errors);
+    }
+
+    private static async Task ObserveAsync(ValueTask task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            ErrorReporter.ReportUnhandled(error, ErrorSubsystem.View, "DeactivateChild", ErrorPhase.Teardown);
+        }
+    }
+
+    private sealed class Entry(
+        ViewActivationCoordinator owner,
+        Action onActivate,
+        Func<ValueTask> onDeactivateAsync) : IDisposable
+    {
+        public Action? OnActivate { get; private set; } = onActivate;
+        public Func<ValueTask>? OnDeactivateAsync { get; private set; } = onDeactivateAsync;
+
+        public void Dispose()
+        {
+            OnActivate = null;
+            OnDeactivateAsync = null;
+            owner.entries.Remove(this);
+        }
+    }
 }

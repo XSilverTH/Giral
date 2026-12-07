@@ -5,7 +5,7 @@ namespace Giral;
 
 public sealed class ApplicationBuilder
 {
-    private Func<IServiceProvider, IWindowSource>? windowFactory;
+    private Func<ViewContext, (IWindowSource Controller, ViewContext EffectiveContext)>? windowFactory;
     private readonly ErrorHandlingBuilder errorHandling = new();
 
     public ApplicationBuilder(string applicationId, string[] args, Func<string, Gio.ApplicationFlags, Gtk.Application> factory)
@@ -25,7 +25,7 @@ public sealed class ApplicationBuilder
     internal string ApplicationId { get; }
     internal string[] Args { get; }
     internal Func<string, Gio.ApplicationFlags, Gtk.Application> ApplicationFactory { get; }
-    internal Func<IServiceProvider, IWindowSource>? WindowFactory => windowFactory;
+    internal Func<ViewContext, (IWindowSource Controller, ViewContext EffectiveContext)>? WindowFactory => windowFactory;
     internal Func<RunningApplication, string[], int>? CommandLineHandler { get; private set; }
     internal ApplicationMetadata Metadata { get; private set; }
     internal Func<ViewContext, CancellationToken, Task>? Startup { get; private set; }
@@ -36,7 +36,12 @@ public sealed class ApplicationBuilder
     public ApplicationBuilder UseMainWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
         where T : class, IWindowSource
     {
-        windowFactory = static services => ActivatorUtilities.CreateInstance<T>(services);
+        windowFactory = static context =>
+        {
+            var effectiveContext = FeatureScopeRegistry.PrepareViewContext(context, typeof(T));
+            var window = ActivatorUtilities.CreateInstance<T>(effectiveContext.Services);
+            return (window, effectiveContext);
+        };
         return this;
     }
 

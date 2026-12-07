@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+
 namespace Giral;
 
 /// <summary>Provides a lazily-created typed feature with a child view lifetime.</summary>
@@ -41,7 +43,10 @@ public sealed class ViewFeature<T> : IAsyncDisposable where T : class
                 state = create(new ViewContext(parent, lifetime))
                     ?? throw new InvalidOperationException("The view feature factory returned null.");
                 ObjectDisposedException.ThrowIf(retired || !lifetime.IsActive, this);
-                context = new ViewContext(parent.With(state), lifetime);
+                var services = new ServiceCollection();
+                services.AddSingleton(state);
+                var provider = new ContextualServiceProvider(parent.Services, services);
+                context = new ViewContext(parent.With(state), provider, lifetime);
                 return context;
             }
             catch

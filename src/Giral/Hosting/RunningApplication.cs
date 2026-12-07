@@ -108,9 +108,11 @@ public sealed class RunningApplication
         IWindowSource? controller = null;
         try
         {
-            controller = factory(scope.ServiceProvider);
+            var baseContext = new ViewContext(startupContext!, scope.ServiceProvider, windowLifetime);
+            var (created, effectiveContext) = factory(baseContext);
+            controller = created;
             var managed = controller as IManagedView;
-            managed?.AttachContext(new ViewContext(startupContext!, scope.ServiceProvider, windowLifetime));
+            managed?.AttachContext(effectiveContext);
             window = controller.CreateWindow();
             managed?.Activate();
             if (Metadata.IconId is { Length: > 0 } iconId)
