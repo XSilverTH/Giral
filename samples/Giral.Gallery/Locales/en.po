@@ -1,0 +1,50 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: Giral Gallery\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "gallery.window.title"
+msgstr "Giral Gallery"
+
+msgid "gallery.action.showcase"
+msgstr "Showcase"
+
+msgid "gallery.action.menu"
+msgstr "Actions"
+
+msgid "gallery.action.increment"
+msgstr "Increment"
+
+msgctxt "gallery.button"
+msgid "gallery.action.preview"
+msgstr "Preview"
+
+msgid "gallery.menu.preview"
+msgstr "Preview Query"
+
+msgid "gallery.menu.engineering_only"
+msgstr "Engineering Only"
+
+msgid "gallery.search.placeholder"
+msgstr "Search"
+
+msgid "gallery.collection.filter_engineering"
+msgstr "Filter engineering"
+
+msgid "gallery.status.initial"
+msgstr "Giral Gallery"
+
+msgid "gallery.status.ready"
+msgstr "Giral Gallery · Blueprint view ready"
+
+msgid "gallery.status.action_preview"
+msgstr "Action preview: {0}"
+
+msgid "gallery.status.preset_applied"
+msgstr "Preset applied: {0}"
+
+msgid "gallery.status.incremented"
+msgid_plural "gallery.status.incremented.plural"
+msgstr[0] "Incremented {0} time"
+msgstr[1] "Incremented {0} times"

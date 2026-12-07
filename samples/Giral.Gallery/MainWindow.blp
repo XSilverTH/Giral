@@ -7,8 +7,8 @@ GalleryModels.Form model {}
 
 menu gallery_menu {
   section {
-    item ("Preview Query", "view.preview")
-    item ("Engineering Only", "win.engineering-only")
+    item (_("gallery.menu.preview"), "view.preview")
+    item (_("gallery.menu.engineering_only"), "win.engineering-only")
   }
   section {
     item ("Preset: Core", "view.apply-preset('Core')")
@@ -18,7 +18,7 @@ menu gallery_menu {
 }
 
 Adw.ApplicationWindow {
-  title: "Giral Gallery";
+  title: _("gallery.window.title");
   default-width: 640;
   default-height: 480;
   close-request => $OnCloseRequest();
@@ -27,12 +27,12 @@ Adw.ApplicationWindow {
     Adw.HeaderBar {
       [start]
       Gtk.Button showcase_button {
-        label: "Showcase";
+        label: _("gallery.action.showcase");
         clicked => $OnOpenShowcase();
       }
       [end]
       Gtk.MenuButton actions_menu_button {
-        label: "Actions";
+        label: _("gallery.action.menu");
         menu-model: gallery_menu;
       }
       [end]
@@ -66,13 +66,13 @@ Adw.ApplicationWindow {
       margin-start: 24;
       margin-end: 24;
       Gtk.Button increment_button {
-        label: "Increment";
+        label: _("gallery.action.increment");
         clicked => $OnIncrement();
         clicked => $OnIncrementAsync(gallery_status) not-swapped;
         clicked => $OnIncrementAfter(gallery_status) after;
       }
       Gtk.Entry query_entry {
-        placeholder-text: "Search";
+        placeholder-text: _("gallery.search.placeholder");
         text: bind model.query bidirectional;
       }
       Gtk.Label summary_label {
@@ -89,7 +89,7 @@ Adw.ApplicationWindow {
         label: "Async preview";
       }
       Gtk.Button preview_button {
-        label: "Preview";
+        label: C_("gallery.button", "gallery.action.preview");
         action-name: "view.preview";
       }
       Gtk.Box {
@@ -114,7 +114,7 @@ Adw.ApplicationWindow {
           clicked => $OnCollectionReplace();
         }
         Gtk.Button collection_filter_button {
-          label: "Filter engineering";
+          label: _("gallery.collection.filter_engineering");
           clicked => $OnCollectionFilter();
         }
       }
@@ -155,7 +155,7 @@ Adw.ApplicationWindow {
         Gtk.Box composed_panel_slot {}
       }
       Gtk.Label gallery_status {
-        label: "Giral Gallery";
+        label: _("gallery.status.initial");
         styles ["giral-gallery-status"]
         notify::label => $OnStatusChanged();
       }

@@ -181,6 +181,7 @@ internal static class SmokeChecks
             await FeatureChecks.RunAsync(dispatcher);
             await DesktopChecks.RunAsync(window, dispatcher);
             await ErrorChecks.RunAsync(window, dispatcher);
+            CheckGalleryLocalization(button, previewButton);
 
             Console.WriteLine("smoke: ui-dispatch");
             window.Close();
@@ -262,6 +263,20 @@ internal static class SmokeChecks
         finally
         {
             GObject.Object.NotifySignal.Disconnect(label, notify);
+        }
+    }
+
+    private static void CheckGalleryLocalization(Gtk.Button incrementButton, Gtk.Button previewButton)
+    {
+        if (incrementButton.GetLabel() != "Increment" ||
+            previewButton.GetLabel() != "Preview" ||
+            Strings.Gallery.Window.Title != "Giral Gallery" ||
+            Strings.Gallery.Status.ActionPreview("Test") != "Action preview: Test" ||
+            Strings.Gallery.Status.Incremented(1) != "Incremented 1 time" ||
+            Strings.Gallery.Status.Incremented(2) != "Incremented 2 times" ||
+            Strings.Contexts.Gallery.Button.Gallery.Action.Preview != "Preview")
+        {
+            throw new InvalidOperationException("Gallery semantic-key localization check failed.");
         }
     }
 

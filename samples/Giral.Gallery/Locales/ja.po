@@ -1,0 +1,23 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: Giral Gallery\n"
+"Language: ja\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "gallery.window.title"
+msgstr "Giral ギャラリー"
+
+msgid "gallery.action.showcase"
+msgstr "ショーケース"
+
+# Intentionally untranslated to verify build-time fallback merging into ja.mo
+msgid "gallery.action.menu"
+msgstr ""
+
+msgid "gallery.status.ready"
+msgstr "Giral ギャラリー · 準備完了"
+
+msgid "gallery.status.incremented"
+msgid_plural "gallery.status.incremented.plural"
+msgstr[0] "{0} 回増加しました"

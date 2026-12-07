@@ -13,7 +13,7 @@ builder.Services.AddSingleton<RecordDetailLoader>();
 builder.Services.AddSingleton<MediaPreviewService>();
 builder.UseMainWindow<MainWindow>()
     .UseMetadata("Giral Gallery")
-    .UseLocalization("giral-gallery")
+    .UseLocalization("giral-gallery", "Locales/en.po", "Locales")
     .UseCss("Assets/gallery.css")
     .UseErrorHandling(static errors => errors
         .OnError(static report => Console.Error.WriteLine($"gallery: {report}"))
@@ -80,7 +80,7 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
     protected override void OnInitialized()
     {
         _ = scope;
-        GalleryStatus.SetLabel("Giral Gallery · Blueprint view ready");
+        GalleryStatus.SetLabel(Strings.Gallery.Status.Ready);
         collection = new GalleryCollectionModel();
         ViewBindings.BindItems(GalleryList)
             .ItemsSource(collection, c => c.Records)
@@ -114,14 +114,14 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
         var query = ViewModel.Query;
         await Task.Delay(TimeSpan.FromMilliseconds(150), cancellationToken);
         if (!cancellationToken.IsCancellationRequested)
-            GalleryStatus.SetLabel($"Action preview: {query}");
+            GalleryStatus.SetLabel(Strings.Gallery.Status.ActionPreview(query));
     }
 
     [Action("view.apply-preset", CanExecute = nameof(CanApplyPreset))]
     private void ApplyPreset(string preset)
     {
         ViewModel.Query = preset;
-        GalleryStatus.SetLabel($"Preset applied: {preset}");
+        GalleryStatus.SetLabel(Strings.Gallery.Status.PresetApplied(preset));
     }
 
     private static bool CanApplyPreset(string preset) =>
@@ -186,7 +186,7 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
     private void OnIncrement()
     {
         incrementCount++;
-        GalleryStatus.SetLabel($"Incremented {incrementCount} times");
+        GalleryStatus.SetLabel(Strings.Gallery.Status.Incremented(incrementCount));
     }
 
     private void OnIncrementAfter(Gtk.Label status, Gtk.Button sender)
