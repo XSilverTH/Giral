@@ -59,7 +59,32 @@ Entry {
 }
 ```
 
-For typed conversions, validation or a combined value, use `Binding.Connect` with typed endpoints. Use the view's `BindingLifetime` in `OnViewModelBound` so `ReplaceViewModelAsync` detaches the old model before wiring the new one.
+### Managed bindings
+
+For conversions, formatting, validation, nested property paths, multi-value expressions, typed selection/enum adapters, immutable view-model replacement, or async values, declare managed bindings inside `OnViewModelBound()` (or `OnInitialized()`):
+
+```csharp
+[View]
+internal sealed partial class PlayerView(PlayerState state) : View<Gtk.Box, PlayerState>(state)
+{
+    protected override void OnViewModelBound()
+    {
+        Bind(TitleLabel, l => l.Label_)
+            .From(vm => vm.CurrentTrack!.Title)
+            .Fallback("No track");
+
+        Bind(SearchEntry, e => e.Text_)
+            .From(vm => vm.Filter)
+            .TwoWay();
+
+        Bind(ThemeRow.AsEnum<AppTheme>())
+            .From(vm => vm.Appearance.Theme)
+            .TwoWay();
+    }
+}
+```
+
+The view supplies its own `ViewModel`, `IUiDispatcher`, and `BindingLifetime` (detached cleanly on `ReplaceViewModelAsync`), while `Giral.Generator` resolves Gir.Core `PropertyDefinition` fields and `INotifyPropertyChanged` dependency paths at compile time for full NativeAOT compatibility. Low-level `BindingEndpoint<T>` and `Binding.Connect` remain available when dynamic endpoints are needed.
 
 ## Verification
 
