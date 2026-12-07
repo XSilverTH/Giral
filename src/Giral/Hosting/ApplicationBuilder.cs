@@ -72,46 +72,75 @@ public sealed class ApplicationBuilder
     public ApplicationBuilder UseMetadata(string applicationName, string? version = null, string? iconId = null) =>
         UseMetadata(new ApplicationMetadata(applicationName, version, iconId));
 
-    public ApplicationBuilder UseLocalization(string domain, string? localeDirectory = null)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(domain);
-        Services.AddSingleton(_ =>
-        {
-            var localization = new NativeLocalization(domain, localeDirectory);
-            localization.BindAsDefaultTextDomain();
-            return localization;
-        });
-        return this;
-    }
-
     public ApplicationBuilder UseLocalization(
-        string domain,
-        string sourcePoFile,
         string translationsDirectory,
+        string sourcePoFile = "en.po",
+        string? domain = null,
         string? localeDirectory = null,
         bool embedTranslations = false)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(domain);
-        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePoFile);
         ArgumentException.ThrowIfNullOrWhiteSpace(translationsDirectory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePoFile);
 
+        var effectiveDomain = string.IsNullOrWhiteSpace(domain) ? ApplicationId : domain;
+        var resolvedSourcePo = ResolveSourcePoPath(translationsDirectory, sourcePoFile);
         var normalizedDir = NormalizeRelativePath(translationsDirectory);
         var resolvedDirectory = localeDirectory ??
             (embedTranslations
                 ? null
                 : Path.IsPathRooted(translationsDirectory)
                     ? translationsDirectory
-                    : Path.Combine(AppContext.BaseDirectory, normalizedDir));
-        var sourceLocale = DeriveSourceLocale(sourcePoFile);
+                    : ResolveStandardLocaleDirectory(effectiveDomain, normalizedDir));
+        var sourceLocale = DeriveSourceLocale(resolvedSourcePo);
 
         Services.AddSingleton(_ =>
         {
             var resourceAssembly = MainWindowAssembly ?? ResourceAssembly ?? Assembly.GetEntryAssembly();
-            var localization = new NativeLocalization(domain, resolvedDirectory, sourceLocale, resourceAssembly, embedTranslations);
+            var localization = new NativeLocalization(effectiveDomain, resolvedDirectory, sourceLocale, resourceAssembly, embedTranslations);
             localization.BindAsDefaultTextDomain();
             return localization;
         });
         return this;
+    }
+
+    private static string ResolveSourcePoPath(string translationsDirectory, string sourcePoFile)
+    {
+        if (Path.IsPathRooted(sourcePoFile) || sourcePoFile.Contains('/') || sourcePoFile.Contains('\\'))
+            return sourcePoFile;
+        return Path.Combine(translationsDirectory, sourcePoFile);
+    }
+
+    private static string ResolveStandardLocaleDirectory(string domain, string normalizedTranslationsDir)
+    {
+        var local = string.IsNullOrEmpty(normalizedTranslationsDir)
+            ? AppContext.BaseDirectory
+            : Path.Combine(AppContext.BaseDirectory, normalizedTranslationsDir);
+
+        string[] candidates =
+        [
+            local,
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "share", "locale")),
+            "/app/share/locale",
+            "/usr/share/locale"
+        ];
+
+        foreach (var candidate in candidates)
+        {
+            if (!Directory.Exists(candidate))
+                continue;
+            try
+            {
+                if (Directory.EnumerateDirectories(candidate).Any(langDir =>
+                        File.Exists(Path.Combine(langDir, "LC_MESSAGES", domain + ".mo"))))
+                {
+                    return candidate;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        return local;
     }
 
     private static string NormalizeRelativePath(string path)

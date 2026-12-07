@@ -13,7 +13,7 @@ builder.Services.AddSingleton<RecordDetailLoader>();
 builder.Services.AddSingleton<MediaPreviewService>();
 builder.UseMainWindow<MainWindow>()
     .UseMetadata("Giral Gallery")
-    .UseLocalization("giral-gallery", "Locales/en.po", "Locales")
+    .UseLocalization("Locales", domain: "giral-gallery")
     .UseCss("Assets/gallery.css")
     .UseErrorHandling(static errors => errors
         .OnError(static report => Console.Error.WriteLine($"gallery: {report}"))

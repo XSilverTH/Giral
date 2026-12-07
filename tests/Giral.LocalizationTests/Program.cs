@@ -10,7 +10,7 @@ if (args is ["--unit"])
 
 var builder = GtkApplication.CreateBuilder("org.giral.LocalizationTests", args)
     .UseMainWindow<LocalizationWindow>()
-    .UseLocalization("giral-l10n-tests", "Locales/en.po", "Locales")
+    .UseLocalization("Locales", domain: "giral-l10n-tests")
     .UseErrorHandler(static report => Console.Error.WriteLine($"l10n-tests: {report}"))
     .UseCommandLine((application, commandArgs) =>
     {

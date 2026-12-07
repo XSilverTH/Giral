@@ -191,7 +191,7 @@ rm -f tests/Giral.LocalizationTests/ArityFailure.cs
 
 # 3c. Invalid UseLocalization config diagnostic (GIRAL051)
 cp tests/Giral.LocalizationTests/Program.cs "$work/Program.cs.bak"
-sed -i 's|"Locales/en.po"|"Locales/does-not-exist.po"|' tests/Giral.LocalizationTests/Program.cs
+sed -i 's|"Locales", domain: "giral-l10n-tests"|"Locales", sourcePoFile: "does-not-exist.po", domain: "giral-l10n-tests"|' tests/Giral.LocalizationTests/Program.cs
 if dotnet build tests/Giral.LocalizationTests/Giral.LocalizationTests.csproj --no-restore >"$work/bad-config.log" 2>&1; then
   echo "missing source PO unexpectedly built" >&2
   exit 1
@@ -222,7 +222,7 @@ grep -Fq "error GIRAL052:" "$work/bad-po.log" || {
 cp "$work/en.po.bak" tests/Giral.LocalizationTests/Locales/en.po
 
 # 4. Embedded translations mode (single self-contained binary, no Locales/ folder)
-sed -i 's|.UseLocalization("giral-l10n-tests", "Locales/en.po", "Locales")|.UseLocalization("giral-l10n-tests", "Locales/en.po", "Locales", embedTranslations: true)|' tests/Giral.LocalizationTests/Program.cs
+sed -i 's|.UseLocalization("Locales", domain: "giral-l10n-tests")|.UseLocalization("Locales", domain: "giral-l10n-tests", embedTranslations: true)|' tests/Giral.LocalizationTests/Program.cs
 embedded_pub="$work/embedded-pub"
 dotnet publish tests/Giral.LocalizationTests/Giral.LocalizationTests.csproj -c Release -r linux-x64 -p:PublishAot=true -o "$embedded_pub"
 [[ ! -d "$embedded_pub/Locales" ]] || {

@@ -51,7 +51,7 @@ using Giral.Adwaita;
 
 return AdwaitaApplication.CreateBuilder("org.example.MyApp", args)
     .UseMetadata("My App", version: "0.1.0", iconId: "org.example.MyApp")
-    .UseLocalization("my-app", sourcePoFile: "Locales/en.po", translationsDirectory: "Locales")
+    .UseLocalization("Locales")
     .UseCss("Assets/app.css")
     .ConfigureActions(actions => actions.Add("quit", (_, app) => app.RequestStop(), shortcut: "<Control>q"))
     .UseMainWindow<MainWindow>()
@@ -211,7 +211,7 @@ Run `dotnet msbuild -t:GiralDescribeBlueprint` from a Blueprint project after bu
 
 ### Semantic-key localization (GNU Gettext)
 
-Opt in explicitly via `ApplicationBuilder.UseLocalization(domain, sourcePoFile, translationsDirectory)` to enable the full compile-time and runtime localization pipeline over GNU Gettext (`.po` / `.mo`) with semantic keys:
+Opt in explicitly via `ApplicationBuilder.UseLocalization(translationsDirectory, ...)` (defaulting `sourcePoFile` to `"en.po"` inside `translationsDirectory` and `domain` to `ApplicationId`) to enable the full compile-time and runtime localization pipeline over GNU Gettext (`.po` / `.mo`) with semantic keys:
 
 ```po
 # Locales/en.po
