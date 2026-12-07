@@ -36,6 +36,14 @@ builder.UseMainWindow<MainWindow>()
         context.Dispatcher.VerifyAccess();
         Console.WriteLine("gallery: shutdown complete");
     })
+    .ConfigureActions(static actions =>
+    {
+        actions.Add("app-ping", static () => Console.WriteLine("app: ping"));
+    })
+    .ConfigureAccelerators(static app =>
+    {
+        app.SetAccelerator("app.app-ping", "<Control><Shift>p");
+    })
     .UseCommandLine(RouteCommand);
 return builder.Build().Run();
 
@@ -69,6 +77,12 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
     private GalleryCollectionModel? collection;
     private GalleryNavigation.Session? navigation;
     private GalleryDesktop? desktop;
+    private readonly System.Collections.ObjectModel.ObservableCollection<string> quickPresets = ["Alpha", "Beta"];
+
+    internal GalleryCollectionModel? CollectionModel => collection;
+    internal Gio.Menu GalleryMenuModel => GalleryMenu;
+    internal Gio.Menu DynamicPresetsMenu => DynamicPresetsSection;
+    internal System.Collections.ObjectModel.ObservableCollection<string> QuickPresets => quickPresets;
 
     protected override void OnInitialized()
     {
@@ -80,7 +94,7 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
             .Key(static r => r.Id)
             .Filter(collection, c => c.EngineeringOnly, static (record, engOnly) => !engOnly || record.Category == "Engineering")
             .SelectedItem(collection, c => c.SelectedRecord)
-            .Action("toggle-pin", collection.TogglePin)
+            .Action("toggle-pin", collection.TogglePinCommand)
             .PreserveScroll()
             .Template<RecordCard>();
         collection.PropertyChanged += (_, e) =>
@@ -92,24 +106,41 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
                 GalleryList.SetTooltipText(filtered ? "Showing Engineering records" : "Showing all records");
             }
         };
+        Actions.AddToggle(
+            "engineering-only",
+            BindingEndpoint<bool>.ForProperty(collection, static c => c.EngineeringOnly, static (c, v) => c.EngineeringOnly = v, nameof(GalleryCollectionModel.EngineeringOnly)),
+            routeLifetime: Lifetime);
+        ViewBindings.BindMenuItems(
+            DynamicPresetsSection,
+            quickPresets,
+            static (menu, preset) => menu.Item($"Quick: {preset}", "view.apply-preset", ActionParameter.String, preset));
         var child = new ChildViewHost(ComposedPanelSlot, Context.With(new CompositionMarker("Context-owned child")));
         Lifetime.Run(async token => { await child.ShowAsync<ChildPanel>(token); });
         navigation = GalleryNavigation.Attach(NavigationStack, Context);
         desktop = new GalleryDesktop(Root, GalleryToasts, Context);
-        var actions = ActionScope.ForWidget(Root, "gallery", Lifetime, Context.Dispatcher);
-        actions.AddAsync("preview", async cancellationToken =>
-        {
-            var query = ViewModel.Query;
-            await Task.Delay(TimeSpan.FromMilliseconds(150), cancellationToken);
-            if (!cancellationToken.IsCancellationRequested)
-                GalleryStatus.SetLabel($"Action preview: {query}");
-        });
-        var shortcuts = new Shortcuts(Root, Lifetime);
-        shortcuts.Set("preview", "<Alt>p", "gallery.preview");
         Console.WriteLine("window: opened");
         if (SmokeChecks.ConsumeQuitWhileRetiringApp() is { } quitApp)
             StartQuitWhileRetiring(quitApp);
     }
+
+    [Action("view.preview", Shortcut = "<Alt>p")]
+    private async Task PreviewAsync(CancellationToken cancellationToken)
+    {
+        var query = ViewModel.Query;
+        await Task.Delay(TimeSpan.FromMilliseconds(150), cancellationToken);
+        if (!cancellationToken.IsCancellationRequested)
+            GalleryStatus.SetLabel($"Action preview: {query}");
+    }
+
+    [Action("view.apply-preset", CanExecute = nameof(CanApplyPreset))]
+    private void ApplyPreset(string preset)
+    {
+        ViewModel.Query = preset;
+        GalleryStatus.SetLabel($"Preset applied: {preset}");
+    }
+
+    private static bool CanApplyPreset(string preset) =>
+        !string.IsNullOrWhiteSpace(preset) && !string.Equals(preset, "Blocked", StringComparison.Ordinal);
 
     protected override void OnViewModelBound()
     {

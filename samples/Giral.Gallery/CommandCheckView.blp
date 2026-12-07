@@ -1,0 +1,47 @@
+using Gtk 4.0;
+
+menu check_menu {
+  section {
+    item ("Run Sync", "view.ping")
+    item ("Grid Visible", "view.show-grid")
+  }
+  section dynamic_items_section {}
+}
+
+Gtk.Box command_check_root {
+  orientation: vertical;
+  spacing: 6;
+
+  Gtk.Entry editor_entry {
+    placeholder-text: "Type here without triggering playback";
+  }
+
+  Gtk.TextView editor_text_view {}
+
+  Gtk.Button ping_button {
+    label: "Ping";
+    action-name: "view.ping";
+  }
+
+  Gtk.Button target_valid_button {
+    label: "Target 5";
+    action-name: "view.pick";
+    action-target: "5";
+  }
+
+  Gtk.Button target_invalid_button {
+    label: "Target 0";
+    action-name: "view.pick";
+    action-target: "0";
+  }
+
+  Gtk.ToggleButton grid_toggle_button {
+    label: "Grid";
+    action-name: "view.show-grid";
+  }
+
+  Gtk.MenuButton menu_button {
+    label: "Menu";
+    menu-model: check_menu;
+  }
+}

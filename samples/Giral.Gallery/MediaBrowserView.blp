@@ -23,6 +23,15 @@ Gtk.Box media_browser_root {
     Gtk.DropDown category_dropdown {}
 
     Gtk.DropDown sort_dropdown {}
+
+    Gtk.ToggleButton favorites_only_button {
+      label: "Favorites";
+      action-name: "view.favorites-only";
+    }
+
+    Gtk.MenuButton media_actions_button {
+      label: "Menu";
+    }
   }
 
   Gtk.ScrolledWindow {
@@ -46,12 +55,12 @@ Gtk.Box media_browser_root {
 
     Gtk.Button select_all_button {
       label: "Select All";
-      clicked => $OnSelectAll();
+      action-name: "view.select-all";
     }
 
     Gtk.Button clear_selection_button {
       label: "Clear Selection";
-      clicked => $OnClearSelection();
+      action-name: "view.clear-selection";
     }
 
     Gtk.Spinner page_spinner {}

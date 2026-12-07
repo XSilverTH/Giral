@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Windows.Input;
+using Giral;
 
 internal sealed class GalleryCollectionModel : INotifyPropertyChanged
 {
@@ -24,7 +26,10 @@ internal sealed class GalleryCollectionModel : INotifyPropertyChanged
                 (id * 37) % 101))
             .ToArray();
         records = initialRecords;
+        TogglePinCommand = new ActionCommand<GalleryRecord>(TogglePin, static record => record is not null);
     }
+
+    public ICommand TogglePinCommand { get; }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

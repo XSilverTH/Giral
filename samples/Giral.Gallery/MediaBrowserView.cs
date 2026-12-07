@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Windows.Input;
 using Giral;
 using Giral.Adwaita;
 
@@ -12,20 +13,30 @@ internal enum MediaSortOption
     FavoritesFirst
 }
 
-internal readonly record struct MediaFilterCriteria(string Query, string Category);
+internal readonly record struct MediaFilterCriteria(string Query, string Category, bool FavoritesOnly);
 
 internal sealed class MediaBrowserViewModel : INotifyPropertyChanged
 {
+    internal static readonly string[] AvailableCategories = ["All", "Video", "Photo", "Document", "Audio"];
     private const int TotalCatalogSize = 3000;
     private string searchQuery = string.Empty;
     private string selectedCategory = "All";
+    private bool favoritesOnly;
     private MediaSortOption sortOption = MediaSortOption.IdAscending;
     private IReadOnlyList<MediaItem> selectedItems = [];
     private IReadOnlyList<string> activeTags = ["All Media"];
     private string lastInspected = string.Empty;
     private bool fullCatalogLoaded;
 
+    public MediaBrowserViewModel()
+    {
+        ToggleFavoriteCommand = new ActionCommand<MediaItem>(ToggleFavorite, static item => item is not null);
+        InspectItemCommand = new ActionCommand<MediaItem>(InspectItem, static item => item is not null);
+    }
+
     public ObservableCollection<MediaItem> Items { get; } = [];
+    public ICommand ToggleFavoriteCommand { get; }
+    public ICommand InspectItemCommand { get; }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -53,7 +64,26 @@ internal sealed class MediaBrowserViewModel : INotifyPropertyChanged
         }
     }
 
-    public MediaFilterCriteria FilterCriteria => new(SearchQuery, SelectedCategory);
+    [Action("view.favorites-only", IsToggle = true, Shortcut = "<Alt>f", ActiveOnly = true)]
+    public bool FavoritesOnly
+    {
+        get => favoritesOnly;
+        set
+        {
+            if (favoritesOnly == value) return;
+            favoritesOnly = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(FilterCriteria));
+        }
+    }
+
+    [Action("view.select-category", CanExecute = nameof(CanSelectCategory))]
+    public void SelectCategory(string category) => SelectedCategory = category;
+
+    public static bool CanSelectCategory(string category) =>
+        !string.IsNullOrEmpty(category) && AvailableCategories.Contains(category, StringComparer.Ordinal);
+
+    public MediaFilterCriteria FilterCriteria => new(SearchQuery, SelectedCategory, FavoritesOnly);
 
     public MediaSortOption SortOption
     {
@@ -190,8 +220,9 @@ internal sealed class MediaBrowserViewModel : INotifyPropertyChanged
 internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
     : View<Gtk.Box, MediaBrowserViewModel>(viewModel)
 {
-    private static readonly string[] Categories = ["All", "Video", "Photo", "Document", "Audio"];
+    private static readonly string[] Categories = MediaBrowserViewModel.AvailableCategories;
     private ItemsBinding<MediaItem>? mediaBinding;
+    private Gio.Menu? dynamicMediaMenu;
 
     internal MediaBrowserViewModel Model => ViewModel;
     internal Gtk.GridView GridControl => MediaGrid;
@@ -199,7 +230,21 @@ internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
     internal Gtk.Label SelectionSummaryControl => SelectionSummaryLabel;
     internal Gtk.Label StatusControl => StatusLabel;
     internal Adw.WrapBox TagsWrapControl => SelectedTagsWrap;
+    internal Gtk.ToggleButton FavoritesToggleControl => FavoritesOnlyButton;
+    internal Gio.Menu? DynamicMenuModel => dynamicMediaMenu;
     internal ItemsBinding<MediaItem>? MediaBinding => mediaBinding;
+
+    protected override void OnInitialized()
+    {
+        dynamicMediaMenu = Gio.Menu.New();
+        MediaActionsButton.SetMenuModel(dynamicMediaMenu);
+    }
+
+    protected override void BindActivationShortcuts()
+    {
+        base.BindActivationShortcuts();
+        ActivationShortcuts.SetPlayback("toggle-favorites-playback", "space", "view.favorites-only", Gtk.ShortcutScope.Managed);
+    }
 
     protected override void OnViewModelBound()
     {
@@ -220,6 +265,7 @@ internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
             .ItemsSource(vm => vm.Items)
             .Key(m => m.Id)
             .Filter(vm => vm.FilterCriteria, static (item, criteria) =>
+                (!criteria.FavoritesOnly || item.IsFavorite) &&
                 (criteria.Category == "All" || item.Category == criteria.Category) &&
                 (string.IsNullOrWhiteSpace(criteria.Query) ||
                  item.Title.Contains(criteria.Query.Trim(), StringComparison.OrdinalIgnoreCase) ||
@@ -227,11 +273,27 @@ internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
             .Sort(vm => vm.SortOption, CompareMedia)
             .SelectedItems(vm => vm.SelectedItems)
             .IncrementalLoading(ViewModel.FetchPageAsync, pageSize: 60, prefetchThreshold: 12)
-            .Action("favorite", item => ViewModel.ToggleFavorite(item))
-            .Action("open", item => ViewModel.InspectItem(item))
+            .Action("favorite", ViewModel.ToggleFavoriteCommand)
+            .Action("open", ViewModel.InspectItemCommand)
             .PreserveScroll()
             .Template<MediaCardView>()
             .Connect();
+
+        if (dynamicMediaMenu is not null)
+        {
+            BindMenu<IReadOnlyList<MediaItem>>(dynamicMediaMenu, (menu, selected) =>
+            {
+                menu.Section("Selection", s => s
+                    .Item($"Select All ({selected.Count} selected)", "view.select-all")
+                    .Item("Clear Selection", "view.clear-selection"))
+                    .Toggle("Favorites Only", "view.favorites-only", accel: "<Alt>f")
+                    .Section("Filter Category", s =>
+                    {
+                        foreach (var category in Categories)
+                            s.Item(category, "view.select-category", ActionParameter.String, category);
+                    });
+            }).From(vm => vm.SelectedItems);
+        }
 
         if (mediaBinding.Incremental is { } inc)
         {
@@ -256,9 +318,13 @@ internal sealed partial class MediaBrowserView(MediaBrowserViewModel viewModel)
 
     private void OnLoadMore() => mediaBinding?.Incremental?.TriggerLoadMore();
 
-    private void OnSelectAll() => mediaBinding?.MultiSelection?.SelectAll();
+    [Action("view.select-all")]
+    private void SelectAll() => mediaBinding?.MultiSelection?.SelectAll();
 
-    private void OnClearSelection() => mediaBinding?.MultiSelection?.UnselectAll();
+    [Action("view.clear-selection", CanExecute = nameof(CanClearSelection))]
+    private void ClearSelection() => mediaBinding?.MultiSelection?.UnselectAll();
+
+    private bool CanClearSelection() => mediaBinding is not null;
 
     private static int CompareMedia(MediaItem left, MediaItem right, MediaSortOption sort) => sort switch
     {

@@ -5,6 +5,18 @@ using GalleryControls 1.0;
 
 GalleryModels.Form model {}
 
+menu gallery_menu {
+  section {
+    item ("Preview Query", "view.preview")
+    item ("Engineering Only", "win.engineering-only")
+  }
+  section {
+    item ("Preset: Core", "view.apply-preset('Core')")
+    item ("Preset: Replacement", "view.apply-preset('Replacement')")
+  }
+  section dynamic_presets_section {}
+}
+
 Adw.ApplicationWindow {
   title: "Giral Gallery";
   default-width: 640;
@@ -17,6 +29,11 @@ Adw.ApplicationWindow {
       Gtk.Button showcase_button {
         label: "Showcase";
         clicked => $OnOpenShowcase();
+      }
+      [end]
+      Gtk.MenuButton actions_menu_button {
+        label: "Actions";
+        menu-model: gallery_menu;
       }
       [end]
       Gtk.MenuButton {
@@ -73,7 +90,7 @@ Adw.ApplicationWindow {
       }
       Gtk.Button preview_button {
         label: "Preview";
-        action-name: "gallery.preview";
+        action-name: "view.preview";
       }
       Gtk.Box {
         orientation: horizontal;

@@ -1,0 +1,39 @@
+using Gtk 4.0;
+
+Gtk.Window mvvm_window {
+  title: "Giral MvvmTests";
+  default-width: 360;
+  default-height: 240;
+
+  child: Gtk.Box {
+    orientation: vertical;
+    spacing: 6;
+
+    Gtk.Button refresh_button {
+      label: "Refresh";
+      action-name: "view.refresh";
+    }
+
+    Gtk.Button delete_valid_button {
+      label: "Delete 5";
+      action-name: "view.delete-item";
+      action-target: "5";
+    }
+
+    Gtk.Button delete_blocked_button {
+      label: "Delete 3";
+      action-name: "view.delete-item";
+      action-target: "3";
+    }
+
+    Gtk.Button fetch_button {
+      label: "Fetch";
+      action-name: "view.fetch";
+    }
+
+    Gtk.Button cancel_fetch_button {
+      label: "Cancel Fetch";
+      action-name: "view.fetch-cancel";
+    }
+  };
+}
