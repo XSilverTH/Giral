@@ -75,9 +75,9 @@ public partial class MainWindow : Window<Adw.ApplicationWindow>
 
 The view may select a Blueprint file and root with `[View("Ui/File.blp", Root = "id")]`. Native property bindings use Blueprint syntax; for example `text: bind model.query bidirectional;`. Native model declarations are ordinary CLR types, not runtime introspection libraries. See [architecture](docs/architecture.md) for the build pipeline, ownership boundaries, and supported scope.
 
-### Managed bindings
+### Managed bindings & async UI
 
-For conversions, formatting, validation, nested property paths, multi-value expressions, typed selection/enum adapters, immutable view-model replacement, or async values, declare managed bindings inside `OnViewModelBound()` (or `OnInitialized()`):
+For conversions, formatting, synchronous or asynchronous validation, nested property paths, multi-value expressions, typed selection/enum adapters, immutable view-model replacement, or async values, declare managed bindings inside `OnViewModelBound()` (or `OnInitialized()`):
 
 ```csharp
 [View]
@@ -91,7 +91,17 @@ internal sealed partial class PlayerView(PlayerState state) : View<Gtk.Box, Play
 
         Bind(SearchEntry, e => e.Text_)
             .From(vm => vm.Filter)
+            .Debounce(TimeSpan.FromMilliseconds(200))
             .TwoWay();
+
+        Bind(ThumbnailPicture, p => p.Paintable)
+            .From(vm => vm.CurrentTrack!.CoverUrl)
+            .FromAsync(LoadCoverAsync)
+            .LatestWins()
+            .Owned()
+            .PendingValue(null)
+            .LoadingTo(CoverSpinner, s => s.Spinning)
+            .ErrorTo(StatusLabel, l => l.Label_);
 
         Bind(ThemeRow.AsEnum<AppTheme>())
             .From(vm => vm.Appearance.Theme)
@@ -100,7 +110,11 @@ internal sealed partial class PlayerView(PlayerState state) : View<Gtk.Box, Play
 }
 ```
 
-The view supplies its own `ViewModel`, `IUiDispatcher`, and `BindingLifetime` (detached cleanly on `ReplaceViewModelAsync`), while `Giral.Generator` resolves Gir.Core `PropertyDefinition` fields and `INotifyPropertyChanged` dependency paths at compile time for full NativeAOT compatibility. Low-level `BindingEndpoint<T>` and `Binding.Connect` remain available when dynamic endpoints are needed.
+`Bind(widget, w => w.Prop).FromAsync(...)` supports `OperationPolicy` (`LatestWins`, `Exclusive`, `Sequential`, `Concurrent`), `Debounce`/`Throttle`, explicit `ResultOwnership` (`Owned` vs `Shared` so superseded/retired owned native objects such as `Gdk.Texture` are disposed while shared cache entries are left untouched), synchronous completion fast paths, and loading/error presentation targets (`LoadingTo`, `LoadingStyle`, `ErrorTo`, `ErrorStyle`, `ErrorVisible`, `OnStateChanged`). Standard bindings also support `.Debounce(...)`, `.Throttle(...)`, and `.ValidateAsync(...)` / `.ValidatingTo(...)`. List-item templates can bind directly via `ItemContext<T>.Bind(...)` and `ItemContext<T>.Async` with automatic recycling cleanup.
+
+For imperative UI orchestration, `Async` (`ViewContext.Async`, `View.Async`, `View.ViewAsync`, `View.ActivationAsync`, and `ItemContext<T>.Async`) provides scoped `LatestWins`, `Exclusive`, `Sequential`, and `Concurrent` operations with observable `INotifyPropertyChanged` state, `Debounce`/`Throttle` coalescers, resettable `ScopedDelay` timers, repeating timers, idle/frame callbacks, and lifetime-guarded `Run`/`Post`/`InvokeAsync`.
+
+The view supplies its own `ViewModel`, `IUiDispatcher`, and `BindingLifetime` (detached cleanly on `ReplaceViewModelAsync` and view recycling/deactivation), while `Giral.Generator` resolves Gir.Core `PropertyDefinition` fields and `INotifyPropertyChanged` dependency paths at compile time for full NativeAOT compatibility. Low-level `BindingEndpoint<T>` and `Binding.Connect` remain available when dynamic endpoints are needed.
 
 Run `dotnet msbuild -t:GiralDescribeBlueprint` from a Blueprint project after building. The target lists source and generated file paths, including directories to add to `GI_TYPELIB_PATH` for native metadata lookup.
 
