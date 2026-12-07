@@ -27,6 +27,7 @@ internal static class ViewRootContexts
 public partial class ViewHost : Gtk.Widget, IAsyncDisposable
 {
     private static readonly int GrabFocusOffset = Marshal.OffsetOf<Gtk.Internal.WidgetClassData>(nameof(Gtk.Internal.WidgetClassData.GrabFocus)).ToInt32();
+    private static readonly int ComputeExpandOffset = Marshal.OffsetOf<Gtk.Internal.WidgetClassData>(nameof(Gtk.Internal.WidgetClassData.ComputeExpand)).ToInt32();
     private static readonly int RootOffset = Marshal.OffsetOf<Gtk.Internal.WidgetClassData>(nameof(Gtk.Internal.WidgetClassData.Root)).ToInt32();
 
     private ViewContext? attachedContext;
@@ -244,6 +245,7 @@ public partial class ViewHost : Gtk.Widget, IAsyncDisposable
             unsafe
             {
                 *(nint*)(cls + GrabFocusOffset) = (nint)(delegate* unmanaged<nint, int>)&OnGrabFocus;
+                *(nint*)(cls + ComputeExpandOffset) = (nint)(delegate* unmanaged<nint, int*, int*, void>)&OnComputeExpand;
                 *(nint*)(cls + RootOffset) = (nint)(delegate* unmanaged<nint, void>)&OnRoot;
             }
         }
@@ -278,7 +280,10 @@ public partial class ViewHost : Gtk.Widget, IAsyncDisposable
                     var parentGrabFocus = *(delegate* unmanaged<nint, int>*)(GetWidgetParentClass() + GrabFocusOffset);
                     return parentGrabFocus != null ? parentGrabFocus(instance) : 0;
                 }
-                return host.GetFirstChild() is { } child && child.GrabFocus() ? 1 : 0;
+                return host.GetFirstChild() is { } child &&
+                    (child.GrabFocus() || child.ChildFocus(Gtk.DirectionType.TabForward))
+                    ? 1
+                    : 0;
             }
         }
         catch (Exception ex)
@@ -286,6 +291,32 @@ public partial class ViewHost : Gtk.Widget, IAsyncDisposable
             ComponentTemplate.Report(ex, "ViewHostGrabFocus", nameof(ViewHost));
         }
         return 0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static unsafe void OnComputeExpand(nint instance, int* hexpand, int* vexpand)
+    {
+        try
+        {
+            var parentComputeExpand = *(delegate* unmanaged<nint, int*, int*, void>*)(GetWidgetParentClass() + ComputeExpandOffset);
+            if (parentComputeExpand != null)
+                parentComputeExpand(instance, hexpand, vexpand);
+
+            if (NativeProjectionInterop.Find<ViewHost>(instance) is { } host)
+            {
+                for (var child = host.GetFirstChild(); child is not null; child = child.GetNextSibling())
+                {
+                    if (!host.GetHexpandSet() && child.ComputeExpand(Gtk.Orientation.Horizontal))
+                        *hexpand = 1;
+                    if (!host.GetVexpandSet() && child.ComputeExpand(Gtk.Orientation.Vertical))
+                        *vexpand = 1;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            ComponentTemplate.Report(ex, "ViewHostComputeExpand", nameof(ViewHost));
+        }
     }
 
     [UnmanagedCallersOnly]

@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -46,7 +47,8 @@ public static class FeatureScope
     }
 }
 
-internal static class FeatureScopeRegistry
+[EditorBrowsable(EditorBrowsableState.Never)]
+public static class FeatureScopeRegistry
 {
     private static readonly ConcurrentDictionary<Type, Action<IServiceCollection>> Configurators = new();
 
@@ -54,10 +56,10 @@ internal static class FeatureScopeRegistry
         where TView : class =>
         Configurators[typeof(TView)] = configure;
 
-    public static bool TryGetConfigurator(Type viewType, [NotNullWhen(true)] out Action<IServiceCollection>? configure) =>
+    internal static bool TryGetConfigurator(Type viewType, [NotNullWhen(true)] out Action<IServiceCollection>? configure) =>
         Configurators.TryGetValue(viewType, out configure);
 
-    public static ViewContext PrepareViewContext(
+    internal static ViewContext PrepareViewContext(
         ViewContext parent,
         Type viewType,
         Action<IServiceCollection>? directConfigurator = null)

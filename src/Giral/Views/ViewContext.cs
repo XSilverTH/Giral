@@ -57,6 +57,12 @@ public sealed class ViewContext
         return new ViewContext(Services, Lifetime, Dispatcher, this, typeof(T), value, activationCoordinator);
     }
 
+    internal ViewContext WithRuntimeFeature(object value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return new ViewContext(Services, Lifetime, Dispatcher, this, value.GetType(), value, activationCoordinator);
+    }
+
     /// <summary>Returns a child context bound to <paramref name="lifetime"/> while preserving services, dispatch, and inherited features.</summary>
     public ViewContext WithLifetime(LifetimeScope lifetime)
     {

@@ -65,7 +65,7 @@ internal sealed class ManagedViewSlot
         var candidate = new HostedView(slotLifetime);
         try
         {
-            var slotContext = ownerContext.WithLifetime(slotLifetime).With(hostMarker);
+            var slotContext = ownerContext.WithLifetime(slotLifetime).WithRuntimeFeature(hostMarker);
             var effectiveContext = viewType is not null
                 ? FeatureScopeRegistry.PrepareViewContext(slotContext, viewType, directFeatureConfigurator)
                 : directFeatureConfigurator is not null
@@ -145,7 +145,7 @@ internal sealed class ManagedViewSlot
             var candidate = new HostedView(slotLifetime);
             try
             {
-                var slotContext = ownerContext.WithLifetime(slotLifetime).With(hostMarker);
+                var slotContext = ownerContext.WithLifetime(slotLifetime).WithRuntimeFeature(hostMarker);
                 var effectiveContext = FeatureScopeRegistry.PrepareViewContext(slotContext, typeof(T), directFeatureConfigurator);
                 var view = factory(effectiveContext.Services)
                     ?? throw new InvalidOperationException("A managed view factory returned null.");

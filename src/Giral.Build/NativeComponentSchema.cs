@@ -339,9 +339,11 @@ internal static class NativeComponentSchema
             sb.AppendLine($"namespace Giral.Generated.{h.Namespace}");
             sb.AppendLine("{");
             sb.AppendLine($"[global::GObject.Subclass<global::Giral.ViewHost>(\"{h.NativeType}\")]");
-            sb.AppendLine($"{vis} sealed partial class {className}");
+            sb.AppendLine($"{vis} sealed partial class {className} : global::Giral.ViewHost");
             sb.AppendLine("{");
             sb.AppendLine($"    public {h.ViewType}? View => MountedView as {h.ViewType};");
+            sb.AppendLine($"    public static new {className} Create(params global::GObject.ConstructArgument[] arguments) =>");
+            sb.AppendLine("        global::Giral.NativeComponentMembers.NormalizeFloating(NewWithProperties(arguments));");
             sb.AppendLine($"    protected override global::System.Type DefaultViewType => typeof({h.ViewType});");
             if (h.ImplementsFeatureScope)
                 sb.AppendLine($"    protected override global::System.Action<global::Microsoft.Extensions.DependencyInjection.IServiceCollection>? DefaultFeatureConfigurator => {h.ViewType}.ConfigureServices;");
