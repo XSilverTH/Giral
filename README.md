@@ -116,6 +116,26 @@ For imperative UI orchestration, `Async` (`ViewContext.Async`, `View.Async`, `Vi
 
 The view supplies its own `ViewModel`, `IUiDispatcher`, and `BindingLifetime` (detached cleanly on `ReplaceViewModelAsync` and view recycling/deactivation), while `Giral.Generator` resolves Gir.Core `PropertyDefinition` fields and `INotifyPropertyChanged` dependency paths at compile time for full NativeAOT compatibility. Low-level `BindingEndpoint<T>` and `Binding.Connect` remain available when dynamic endpoints are needed.
 
+### Collections & data templates
+
+Present observable collections or immutable snapshots over virtualized GTK views (`Gtk.ListView`, `Gtk.GridView`, `Gtk.ColumnView`) or eager containers (`Gtk.Box`, `Gtk.ListBox`, `Gtk.FlowBox`, `Adw.PreferencesGroup`, `Adw.WrapBox`) with Blueprint-backed item views (`[View] class VideoCard : View<Gtk.Box, Video>`):
+
+```csharp
+BindItems(MediaGrid)
+    .ItemsSource(vm => vm.Items)
+    .Key(item => item.Id)
+    .Filter(vm => vm.FilterCriteria, (item, f) => item.Matches(f))
+    .Sort(vm => vm.SortOption, CompareMedia)
+    .SelectedItems(vm => vm.SelectedItems)
+    .IncrementalLoading(ViewModel.FetchPageAsync, pageSize: 60)
+    .Action("favorite", item => ViewModel.ToggleFavorite(item))
+    .PreserveScroll()
+    .Template<MediaCardView>()
+    .Connect();
+```
+
+`BindItems(...)` handles keyed reconciliation, duplicate occurrences with distinct native `CollectionRow` identities, typed single (`SelectedItem`) and multiple (`SelectedItems`) selection, column-specific templates/sorting on `Gtk.ColumnView`, live `ItemContext` metadata (`DisplayIndex`, `Count`, `IsSelected`, per-item `Actions(...)`), programmatic and drag-and-drop reordering (`Move`, `AllowReorder`), and automatic recycling (retiring `BindingLifetime` and cancelling prior `FromAsync`/`Async` work while preserving the pooled view's permanent `Lifetime` and `ViewBindings`). For declarative Blueprint `factory:` markup, annotate a `View<TRoot, TItem>` with `[TemplateFactory("AppModels", "MediaCardFactory")]`. Low-level `CollectionModel<T, TKey>`, `ItemSelection<T>`, `MultiItemSelection<T>`, `ItemFactories`, `CollectionTransforms`, and `PagedItems` remain accessible.
+
 Run `dotnet msbuild -t:GiralDescribeBlueprint` from a Blueprint project after building. The target lists source and generated file paths, including directories to add to `GI_TYPELIB_PATH` for native metadata lookup.
 
 ## Verification
