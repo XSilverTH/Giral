@@ -1,0 +1,41 @@
+using Gtk 4.0;
+
+Gtk.Box player_root {
+  orientation: vertical;
+  spacing: 6;
+
+  Gtk.Label now_playing_label {
+    label: "";
+    xalign: 0;
+  }
+
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 8;
+
+    Gtk.Label track_title_label {
+      label: "";
+    }
+
+    Gtk.Label track_artist_label {
+      label: "";
+    }
+
+    Gtk.Label position_label {
+      label: "";
+    }
+
+    Gtk.Label duration_label {
+      label: "";
+    }
+
+    Gtk.Label playing_badge {
+      label: "LIVE";
+      styles ["accent"]
+    }
+  }
+
+  Gtk.ProgressBar progress_bar {
+    show-text: true;
+  }
+}

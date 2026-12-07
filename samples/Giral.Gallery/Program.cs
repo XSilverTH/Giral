@@ -1,3 +1,4 @@
+using System.Globalization;
 using Giral;
 using Giral.Adwaita;
 using Microsoft.Extensions.DependencyInjection;
@@ -58,7 +59,7 @@ static int RouteCommand(RunningApplication app, string[] arguments)
 }
 
 [View]
-internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, IUiDispatcher dispatcher) : Window<Adw.ApplicationWindow, GalleryForm>(form)
+internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) : Window<Adw.ApplicationWindow, GalleryForm>(form)
 {
     private int incrementCount;
     private GalleryCollection? collection;
@@ -69,12 +70,12 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
     {
         _ = scope;
         GalleryStatus.SetLabel("Giral Gallery · Blueprint view ready");
-        collection = GalleryCollection.Attach(GalleryList, CollectionFilterButton, Lifetime, dispatcher);
+        collection = GalleryCollection.Attach(GalleryList, CollectionFilterButton, Lifetime, Context.Dispatcher);
         var child = new ChildViewHost(ComposedPanelSlot, Context.With(new CompositionMarker("Context-owned child")));
         Lifetime.Run(async token => { await child.ShowAsync<ChildPanel>(token); });
         navigation = GalleryNavigation.Attach(NavigationStack, Context);
         desktop = new GalleryDesktop(Root, GalleryToasts, Context);
-        var actions = ActionScope.ForWidget(Root, "gallery", Lifetime, dispatcher);
+        var actions = ActionScope.ForWidget(Root, "gallery", Lifetime, Context.Dispatcher);
         actions.AddAsync("preview", async cancellationToken =>
         {
             var query = ViewModel.Query;
@@ -91,53 +92,41 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
 
     protected override void OnViewModelBound()
     {
-        Binding.Connect(
-            BindingLifetime,
-            dispatcher,
-            BindingEndpoint<string>.ForProperty(ViewModel, static model => model.Query, propertyName: nameof(GalleryForm.Query)),
-            new BindingEndpoint<string>(() => PresentationLabel.GetLabel() ?? "", value => PresentationLabel.SetLabel(value)),
-            new BindingOptions<string, string>
-            {
-                Mode = BindingMode.OneWay,
-                Convert = query => $"Formatted: {query}"
-            });
+        Bind(PresentationLabel, l => l.Label_)
+            .From(vm => vm.Query)
+            .Format("Formatted: {0}");
 
-        Binding.Connect(
-            BindingLifetime,
-            dispatcher,
-            BindingEndpoint<int>.ForProperty(
-                ViewModel,
-                static model => model.Limit,
-                static (model, value) => model.Limit = value,
-                propertyName: nameof(GalleryForm.Limit)),
-            new BindingEndpoint<string>(
-                () => LimitEntry.GetText() ?? string.Empty,
-                value => LimitEntry.SetText(value),
-                changed =>
-                {
-                    GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs> handler = (_, _) => changed();
-                    GObject.Object.NotifySignal.Connect(LimitEntry, handler, detail: "text");
-                    return new RelaySubscription(() => GObject.Object.NotifySignal.Disconnect(LimitEntry, handler));
-                }),
-            new BindingOptions<int, string>
-            {
-                Mode = BindingMode.TwoWay,
-                Convert = static limit => limit.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                ConvertBack = static text => int.Parse(text, System.Globalization.CultureInfo.InvariantCulture),
-                Validate = static limit => limit <= 0 ? "Limit must be positive" : null,
-                ValidationChanged = error => LimitValidation.SetLabel(error ?? $"Limit: {ViewModel.Limit}")
-            });
+        Bind(LimitEntry, e => e.Text_)
+            .From(vm => vm.Limit)
+            .TwoWay()
+            .Convert(
+                static limit => limit.ToString(CultureInfo.InvariantCulture),
+                static text => int.Parse(text ?? string.Empty, CultureInfo.InvariantCulture))
+            .Validate(static limit => limit > 0, "Limit must be positive")
+            .ValidationStyle(LimitEntry)
+            .ValidationTo(LimitValidation, l => l.Label_, error => error ?? $"Limit: {ViewModel.Limit}");
 
-        AsyncBinding.Connect(
-            BindingLifetime,
-            dispatcher,
-            BindingEndpoint<string>.ForProperty(ViewModel, static model => model.Query, propertyName: nameof(GalleryForm.Query)),
-            new BindingEndpoint<string>(() => AsyncPreview.GetLabel() ?? "", value => AsyncPreview.SetLabel(value)),
-            async (query, cancellationToken) =>
+        Bind(AsyncPreview, l => l.Label_)
+            .FromAsync(vm => vm.Query, async (query, cancellationToken) =>
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(350), cancellationToken);
                 return $"Preview: {query}";
             });
+    }
+
+    private void OnOpenShowcase()
+    {
+        var showcase = new ShowcaseWindow();
+        showcase.AttachContext(Context.CreateChild());
+        var window = showcase.CreateWindow();
+        window.SetTransientFor(Root);
+        showcase.Activate();
+        window.OnCloseRequest += (_, _) =>
+        {
+            showcase.Retire();
+            return false;
+        };
+        window.Present();
     }
 
     private ValueTask OnReplaceForm() =>
@@ -218,11 +207,5 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form, I
             Console.WriteLine("retiring: stop requested");
             app.RequestStop();
         });
-    }
-
-    private sealed class RelaySubscription(Action dispose) : IDisposable
-    {
-        private Action? dispose = dispose;
-        public void Dispose() => Interlocked.Exchange(ref dispose, null)?.Invoke();
     }
 }

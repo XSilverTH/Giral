@@ -1,0 +1,59 @@
+using Gtk 4.0;
+using Adw 1;
+
+Gtk.Box preferences_root {
+  orientation: vertical;
+  spacing: 12;
+
+  Adw.PreferencesGroup {
+    title: "Preferences Form";
+    description: "Managed two-way, nested, enum, validation, and explicit-trigger bindings";
+
+    Adw.EntryRow display_name_row {
+      title: "Display name";
+    }
+
+    Adw.SwitchRow notifications_row {
+      title: "Desktop notifications";
+      subtitle: "Notify when background previews finish";
+    }
+
+    Adw.SpinRow opacity_row {
+      title: "Surface opacity (%)";
+      adjustment: Gtk.Adjustment {
+        lower: 10;
+        upper: 100;
+        step-increment: 5;
+      };
+    }
+
+    Adw.ComboRow theme_row {
+      title: "Color theme";
+    }
+
+    Adw.EntryRow api_key_row {
+      title: "API key (explicit apply)";
+    }
+  }
+
+  Gtk.Box {
+    orientation: horizontal;
+    spacing: 8;
+
+    Gtk.Button apply_api_key_button {
+      label: "Apply API key";
+      clicked => $OnApplyApiKey();
+    }
+
+    Gtk.Label validation_label {
+      label: "";
+      hexpand: true;
+      xalign: 0;
+    }
+  }
+
+  Gtk.Label summary_label {
+    label: "";
+    xalign: 0;
+  }
+}

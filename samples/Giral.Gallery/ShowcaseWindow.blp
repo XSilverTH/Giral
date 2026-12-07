@@ -1,0 +1,70 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.Window showcase_window {
+  title: "Managed Binding Showcase";
+  default-width: 560;
+  default-height: 620;
+
+  content: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {}
+
+    content: Gtk.ScrolledWindow {
+      vexpand: true;
+      child: Gtk.Box showcase_content {
+        orientation: vertical;
+        spacing: 16;
+        margin-top: 16;
+        margin-bottom: 16;
+        margin-start: 16;
+        margin-end: 16;
+
+        Gtk.Box preferences_slot {}
+
+        Gtk.Separator {}
+
+        Gtk.Box {
+          orientation: vertical;
+          spacing: 8;
+          Gtk.Label {
+            label: "Immutable Player Presentation State";
+            xalign: 0;
+            styles ["heading"]
+          }
+          Gtk.Box player_slot {}
+          Gtk.Box {
+            orientation: horizontal;
+            spacing: 8;
+            Gtk.Button {
+              label: "Next Track";
+              clicked => $OnNextTrack();
+            }
+            Gtk.Button {
+              label: "Toggle Play";
+              clicked => $OnTogglePlay();
+            }
+            Gtk.Button {
+              label: "Clear Track";
+              clicked => $OnClearTrack();
+            }
+          }
+        }
+
+        Gtk.Separator {}
+
+        Gtk.Box {
+          orientation: vertical;
+          spacing: 8;
+          Gtk.Label {
+            label: "Reusable View with Replaceable Model";
+            xalign: 0;
+            styles ["heading"]
+          }
+          Gtk.DropDown item_picker {}
+          Gtk.Box inspector_slot {}
+        }
+      };
+    };
+  };
+}

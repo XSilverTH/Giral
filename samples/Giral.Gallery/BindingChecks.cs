@@ -2,6 +2,8 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Giral;
+using Giral.Adwaita;
+using Giral.Controls;
 
 internal static class BindingChecks
 {
@@ -27,6 +29,9 @@ internal static class BindingChecks
         await CheckDisposalAndObsoleteWorkDeterministicAsync();
         await CheckCollectibilityAfterDisposalDeterministicAsync();
         await CheckGtkWidgetBindingsAsync(dispatcher);
+        await CheckFluentScopesAndEndpointsAsync(dispatcher);
+        await CheckSelectionAndEnumBindingsAsync(dispatcher);
+        await CheckShowcaseViewsAsync(dispatcher);
     }
 
     private static async Task CheckOneWayAsync(IUiDispatcher dispatcher)
@@ -849,6 +854,267 @@ internal static class BindingChecks
         projectedBinding.Unbind();
     }
 
+    private static async Task CheckFluentScopesAndEndpointsAsync(IUiDispatcher dispatcher)
+    {
+        await using var lifetime = new LifetimeScope();
+        var rootModel = new PreferencesModel
+        {
+            Account = null!,
+            NotificationsEnabled = true
+        };
+        var scope = new BindingScope(lifetime, dispatcher).For(rootModel);
+
+        var nameLabel = Gtk.Label.New("");
+        var formattedLabel = Gtk.Label.New("");
+        var multiLabel = Gtk.Label.New("");
+        var explicitCombinatorLabel = Gtk.Label.New("");
+        var writeOnlyTarget = Gtk.Entry.New();
+        var oneWayToSourceEntry = Gtk.Entry.New();
+        var badge = Badge.Create(new GObject.ConstructArgument("caption-text", new GObject.Value("Init")));
+        var nativeLabel = Gtk.Label.New("");
+        var asyncLabel = Gtk.Label.New("");
+        var undelivered = new List<string>();
+
+        scope.Bind(nameLabel, l => l.Label_)
+            .From(vm => vm.Account.DisplayName)
+            .Fallback("(missing account)");
+
+        scope.Bind(formattedLabel, l => l.Label_)
+            .From(vm => vm.Appearance.OpacityPercent)
+            .Format("Level: {0}%");
+
+        scope.Bind(multiLabel, l => l.Label_)
+            .From(vm => vm.Account is { } acct
+                ? $"{acct.DisplayName}:{vm.Appearance.OpacityPercent}:{(vm.NotificationsEnabled ? "on" : "off")}"
+                : $"none:{vm.Appearance.OpacityPercent}");
+
+        scope.Bind(explicitCombinatorLabel, l => l.Label_)
+            .From(
+                vm => vm.Appearance.Theme,
+                vm => vm.NotificationsEnabled,
+                (theme, enabled) => $"{theme}/{(enabled ? "on" : "off")}");
+
+        // ReadOnly & WriteOnly endpoints
+        var sourceText = new MutableEndpoint<string>("secret-input");
+        var mirrorText = new MutableEndpoint<string>("");
+        scope.Bind(BindingEndpoint<string>.WriteOnly(v => mirrorText.Set(v)))
+            .From(BindingEndpoint<string>.ReadOnly(() => sourceText.Value, sourceText.Endpoint.Subscribe));
+
+        // OneWayToSource
+        var sinkModel = new GalleryForm { Query = "initial-sink" };
+        scope.Bind(oneWayToSourceEntry, e => e.Text_)
+            .From(sinkModel, m => m.Query)
+            .OneWayToSource();
+
+        // ComponentProperty interception via Badge.CaptionTextPropertyDefinition
+        var badgeModel = new AccountSettings { DisplayName = "Initial Badge" };
+        scope.Bind(badge, b => b.CaptionText)
+            .From(badgeModel, m => m.DisplayName)
+            .TwoWay();
+
+        // Dynamic native property fallback using property name
+        scope.BindProperty(
+                nativeLabel,
+                "label",
+                obj => ((Gtk.Label)obj).GetLabel() ?? string.Empty,
+                (obj, v) => ((Gtk.Label)obj).SetLabel(v ?? string.Empty))
+            .From(badgeModel, m => m.ApiKey);
+
+        // Async fluent binding with pending/fallback/undelivered release
+        var gate1 = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate2 = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        scope.Bind(asyncLabel, l => l.Label_)
+            .FromAsync(badgeModel, m => m.DisplayName, async (input, ct) =>
+            {
+                if (input == "boom")
+                    throw new InvalidOperationException("Async boom");
+                return input == "slow-1"
+                    ? await gate1.Task
+                    : await gate2.Task.WaitAsync(ct);
+            })
+            .PendingValue("Loading...")
+            .Fallback("Failed")
+            .OnReleaseUndelivered(undelivered.Add);
+
+        scope.Commit();
+
+        // Broken nested path initially falls back cleanly without throwing
+        Require(nameLabel.GetLabel() == "(missing account)", $"Expected broken path fallback, got '{nameLabel.GetLabel()}'.");
+        Require(formattedLabel.GetLabel() == "Level: 90%", $"Expected formatted value, got '{formattedLabel.GetLabel()}'.");
+        Require(explicitCombinatorLabel.GetLabel() == "System/on", $"Expected combinator value, got '{explicitCombinatorLabel.GetLabel()}'.");
+        Require(mirrorText.Value == "secret-input", "WriteOnly/ReadOnly binding did not initialize target.");
+        Require(badge.CaptionText == "Initial Badge", $"Expected Badge CaptionText sync, got '{badge.CaptionText}'.");
+        Require(nativeLabel.GetLabel() == "dev-key-001", $"Expected native-name property sync, got '{nativeLabel.GetLabel()}'.");
+
+        // Badge native property notifies back to badgeModel in TwoWay mode
+        badge.CaptionText = "Native TwoWay";
+        await DrainAsync(dispatcher);
+        Require(badgeModel.DisplayName == "Native TwoWay", $"Expected TwoWay Badge update to source, got '{badgeModel.DisplayName}'.");
+
+        // OneWayToSource writes from entry to sinkModel without overwriting sinkModel on init with empty entry
+        oneWayToSourceEntry.SetText("pushed-to-source");
+        await DrainAsync(dispatcher);
+        Require(sinkModel.Query == "pushed-to-source", $"Expected OneWayToSource update, got '{sinkModel.Query}'.");
+
+        // Attaching intermediate Account object updates both single-path and computed multi-dependency labels
+        var liveAccount = new AccountSettings { DisplayName = "Grace" };
+        rootModel.Account = liveAccount;
+        await DrainAsync(dispatcher);
+        Require(nameLabel.GetLabel() == "Grace", $"Expected intermediate attach update, got '{nameLabel.GetLabel()}'.");
+        Require(multiLabel.GetLabel() == "Grace:90:on", $"Expected computed attach update, got '{multiLabel.GetLabel()}'.");
+
+        // Background-thread nested property update marshals safely to UI thread
+        await Task.Run(() => liveAccount.DisplayName = "Worker Thread");
+        await DrainAsync(dispatcher);
+        Require(nameLabel.GetLabel() == "Worker Thread", $"Expected background-thread nested update, got '{nameLabel.GetLabel()}'.");
+        Require(multiLabel.GetLabel() == "Worker Thread:90:on", $"Expected background-thread computed update, got '{multiLabel.GetLabel()}'.");
+
+        // Async pending + latest-wins + fallback on fault
+        badgeModel.DisplayName = "slow-1";
+        await DrainAsync(dispatcher);
+        Require(asyncLabel.GetLabel() == "Loading...", $"Expected pending value, got '{asyncLabel.GetLabel()}'.");
+
+        badgeModel.DisplayName = "slow-2";
+        await DrainAsync(dispatcher);
+        gate2.TrySetResult("Result 2");
+        gate1.TrySetResult("Stale 1");
+        await Task.Delay(30);
+        await DrainAsync(dispatcher);
+        Require(asyncLabel.GetLabel() == "Result 2", $"Expected latest async result, got '{asyncLabel.GetLabel()}'.");
+        Require(undelivered.Contains("Stale 1"), "Expected suppressed async result to be released.");
+
+        badgeModel.DisplayName = "boom";
+        await Task.Delay(30);
+        await DrainAsync(dispatcher);
+        Require(asyncLabel.GetLabel() == "Failed", $"Expected async fallback value on error, got '{asyncLabel.GetLabel()}'.");
+    }
+
+    private static async Task CheckSelectionAndEnumBindingsAsync(IUiDispatcher dispatcher)
+    {
+        await using var lifetime = new LifetimeScope();
+        var model = new PreferencesModel();
+        var scope = new BindingScope(lifetime, dispatcher).For(model);
+
+        var dropDown = Gtk.DropDown.New(null, null);
+        scope.Bind(dropDown.AsEnum<GalleryTheme>())
+            .From(vm => vm.Appearance.Theme)
+            .TwoWay();
+
+        var comboRow = Adw.ComboRow.New();
+        scope.Bind(comboRow.AsEnum<GalleryTheme>(t => $"Theme:{t}"))
+            .From(vm => vm.Appearance.Theme)
+            .TwoWay();
+
+        var items = new InspectorItem[]
+        {
+            new("One", "CatA", 1),
+            new("Two", "CatB", 2),
+            new("Three", "CatC", 3)
+        };
+        var selectionVm = new ShowcaseViewModel { SelectedItem = items[1] };
+        var itemDropDown = Gtk.DropDown.New(null, null);
+        scope.Bind(itemDropDown.AsSelection(items, item => item.Name))
+            .From(selectionVm, vm => vm.SelectedItem)
+            .TwoWay();
+
+        scope.Commit();
+
+        Require(dropDown.GetSelected() == (uint)GalleryTheme.System, "DropDown enum binding did not initialize.");
+        Require(comboRow.GetSelected() == (uint)GalleryTheme.System, "ComboRow enum binding did not initialize.");
+        Require(itemDropDown.GetSelected() == 1, $"Item selection binding did not initialize to index 1 (got {itemDropDown.GetSelected()}).");
+
+        comboRow.SetSelected((uint)GalleryTheme.Dark);
+        await DrainAsync(dispatcher);
+        Require(model.Appearance.Theme == GalleryTheme.Dark, "ComboRow enum edit did not propagate to model.");
+        Require(dropDown.GetSelected() == (uint)GalleryTheme.Dark, "DropDown enum binding did not sync after model change.");
+
+        itemDropDown.SetSelected(2);
+        await DrainAsync(dispatcher);
+        Require(ReferenceEquals(selectionVm.SelectedItem, items[2]), "Typed DropDown selection edit did not update ViewModel.");
+    }
+
+    private static async Task CheckShowcaseViewsAsync(IUiDispatcher dispatcher)
+    {
+        // PreferencesView (nested paths, Adw rows, validation, explicit trigger)
+        await using var owner = new LifetimeScope();
+        var prefModel = new PreferencesModel();
+        await using var prefView = new PreferencesView(prefModel);
+        prefView.AttachContext(new ViewContext(EmptyServices.Instance, owner, dispatcher));
+        _ = prefView.CreateWidget();
+        prefView.Activate();
+
+        Require(prefView.DisplayNameControl.GetText() == "Ada Lovelace", "PreferencesView DisplayName did not initialize.");
+        prefView.DisplayNameControl.SetText("  ");
+        await DrainAsync(dispatcher);
+        Require(prefView.ValidationControl.GetLabel() == "Display name is required", "PreferencesView validation error did not show.");
+        Require(prefView.DisplayNameControl.HasCssClass("error"), "PreferencesView error CSS class was not applied.");
+        Require(prefModel.Account.DisplayName == "Ada Lovelace", "Invalid DisplayName overwrote model.");
+
+        prefView.DisplayNameControl.SetText("Grace Hopper");
+        await DrainAsync(dispatcher);
+        Require(prefView.ValidationControl.GetLabel() == "Preferences valid", "PreferencesView validation recovery message incorrect.");
+        Require(!prefView.DisplayNameControl.HasCssClass("error"), "PreferencesView error CSS class was not cleared.");
+        Require(prefView.SummaryControl.GetLabel().Contains("Grace Hopper", StringComparison.Ordinal), "PreferencesView summary did not update.");
+
+        prefView.ApiKeyControl.SetText("pending-key");
+        await DrainAsync(dispatcher);
+        Require(prefModel.Account.ApiKey == "dev-key-001", "Explicit-trigger ApiKey wrote eagerly before Apply.");
+        prefView.ApplyApiKey();
+        await DrainAsync(dispatcher);
+        Require(prefModel.Account.ApiKey == "pending-key", "Explicit-trigger ApplyApiKey did not update model.");
+
+        // PlayerView (immutable presentation state record + ReplaceViewModelAsync)
+        var initialState = new PlayerPresentationState(
+            new TrackSnapshot("First Light", "Giral Ensemble", TimeSpan.FromSeconds(185)),
+            TimeSpan.FromSeconds(42),
+            IsPlaying: true,
+            Volume: 0.75);
+        await using var playerView = new PlayerView(initialState);
+        playerView.AttachContext(new ViewContext(EmptyServices.Instance, owner, dispatcher));
+        _ = playerView.CreateWidget();
+        playerView.Activate();
+
+        Require(playerView.TitleControl.GetLabel() == "First Light", "PlayerView title did not initialize.");
+        Require(playerView.PositionControl.GetLabel() == "0:42", $"Unexpected formatted position: '{playerView.PositionControl.GetLabel()}'.");
+        Require(playerView.DurationControl.GetLabel() == "3:05", $"Unexpected formatted duration: '{playerView.DurationControl.GetLabel()}'.");
+        Require(playerView.PlayingBadgeControl.GetVisible(), "Playing badge should be visible.");
+
+        await playerView.ReplaceViewModelAsync(initialState with { CurrentTrack = null, IsPlaying = false, Position = TimeSpan.Zero });
+        Require(playerView.TitleControl.GetLabel() == "No track", $"Expected null-track fallback, got '{playerView.TitleControl.GetLabel()}'.");
+        Require(playerView.DurationControl.GetLabel() == "--:--", $"Expected duration fallback, got '{playerView.DurationControl.GetLabel()}'.");
+        Require(!playerView.PlayingBadgeControl.GetVisible(), "Playing badge should hide when paused.");
+
+        // InspectorCardView (reusable view with nullable ViewModel replacement and no stale leaks)
+        await using var inspectorView = new InspectorCardView(null);
+        inspectorView.AttachContext(new ViewContext(EmptyServices.Instance, owner, dispatcher));
+        _ = inspectorView.CreateWidget();
+        inspectorView.Activate();
+
+        Require(inspectorView.TitleControl.GetLabel() == "No item selected", $"Expected null VM fallback, got '{inspectorView.TitleControl.GetLabel()}'.");
+        Require(inspectorView.DetailControl.GetLabel() == "Pick an item to inspect", $"Expected null VM detail, got '{inspectorView.DetailControl.GetLabel()}'.");
+
+        var firstItem = new InspectorItem("Item A", "Alpha", 10);
+        var secondItem = new InspectorItem("Item B", "Beta", 20);
+        await inspectorView.ReplaceViewModelAsync(firstItem);
+        Require(inspectorView.TitleControl.GetLabel() == "Item A", "InspectorCardView did not update to firstItem.");
+        firstItem.Score = 15;
+        await DrainAsync(dispatcher);
+        Require(inspectorView.DetailControl.GetLabel() == "Alpha · score 15", "InspectorCardView did not track firstItem edits.");
+
+        await inspectorView.ReplaceViewModelAsync(secondItem);
+        Require(inspectorView.TitleControl.GetLabel() == "Item B", "InspectorCardView did not update to secondItem.");
+        firstItem.Score = 999;
+        await DrainAsync(dispatcher);
+        Require(inspectorView.DetailControl.GetLabel() == "Beta · score 20", "InspectorCardView leaked notifications from previous ViewModel.");
+
+        // ShowcaseWindow smoke check
+        await using var showcase = new ShowcaseWindow();
+        showcase.AttachContext(new ViewContext(EmptyServices.Instance, owner, dispatcher));
+        var showcaseWidget = showcase.CreateWidget();
+        showcase.Activate();
+        Require(showcaseWidget.GetTitle() == "Managed Binding Showcase", "ShowcaseWindow did not initialize.");
+    }
+
     private static BindingEndpoint<string> EntryTextEndpoint(Gtk.Entry entry) => new(
         () => entry.GetText() ?? string.Empty,
         value => entry.SetText(value),
@@ -1061,5 +1327,11 @@ internal static class BindingChecks
     {
         private Action? dispose = dispose;
         public void Dispose() => Interlocked.Exchange(ref dispose, null)?.Invoke();
+    }
+
+    private sealed class EmptyServices : IServiceProvider
+    {
+        internal static EmptyServices Instance { get; } = new();
+        public object? GetService(Type serviceType) => null;
     }
 }

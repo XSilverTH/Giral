@@ -277,5 +277,34 @@ if dotnet build samples/Giral.Gallery/Giral.Gallery.csproj --no-restore >"$work/
   cat "$work/invalid-contract.log" >&2
   exit 1
 fi
+rm -f samples/Giral.Gallery/UnsupportedNativeContract.cs
+
+cat > samples/Giral.Gallery/InvalidManagedBindings.cs <<'EOF'
+using System;
+using Giral;
+
+internal sealed class InvalidManagedBindings
+{
+    public string ReadOnlyName => "fixed";
+
+    internal static void Register(BindingScope scope, Gtk.Label label, InvalidManagedBindings model)
+    {
+        var scoped = scope.For(model);
+        Func<InvalidManagedBindings, string> dynamicSelector = m => m.ReadOnlyName;
+        scoped.Bind(label, l => l.Label_).From(dynamicSelector);
+        scoped.Bind(label, l => l.GetLabel()).From(m => m.ReadOnlyName);
+        scoped.Bind(label, l => l.Label_).From(m => m.ReadOnlyName).TwoWay();
+    }
+}
+EOF
+if dotnet build samples/Giral.Gallery/Giral.Gallery.csproj --no-restore >"$work/invalid-managed-bindings.log" 2>&1 ||
+   ! grep -Eq 'error GIRAL032:' "$work/invalid-managed-bindings.log" ||
+   ! grep -Eq 'error GIRAL030:' "$work/invalid-managed-bindings.log" ||
+   ! grep -Eq 'error GIRAL033:' "$work/invalid-managed-bindings.log"; then
+  echo 'managed binding analyzer did not report GIRAL030/GIRAL032/GIRAL033 diagnostics' >&2
+  cat "$work/invalid-managed-bindings.log" >&2
+  exit 1
+fi
+rm -f samples/Giral.Gallery/InvalidManagedBindings.cs
 
 echo 'blueprint: smoke ok'

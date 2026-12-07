@@ -13,6 +13,11 @@ Adw.ApplicationWindow {
   content: Adw.ToolbarView {
     [top]
     Adw.HeaderBar {
+      [start]
+      Gtk.Button showcase_button {
+        label: "Showcase";
+        clicked => $OnOpenShowcase();
+      }
       [end]
       Gtk.MenuButton {
         label: "Desktop";
