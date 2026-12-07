@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace Giral;
 
@@ -91,6 +92,22 @@ public class TargetBinding<TTargetValue>
         return CreateBuilder(new BindingEndpoint<TSourceValue>(read)).OneTime();
     }
 
+    [OverloadResolutionPriority(1)]
+    public AsyncBindingBuilder<bool, TResult, TTargetValue> FromAsync<TResult>(
+        Func<CancellationToken, ValueTask<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(execute);
+        return CreateAsyncBuilder(new BindingEndpoint<bool>(static () => true), (_, ct) => execute(ct));
+    }
+
+    public AsyncBindingBuilder<bool, TResult, TTargetValue> FromAsync<TResult>(
+        Func<CancellationToken, Task<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(execute);
+        return CreateAsyncBuilder(new BindingEndpoint<bool>(static () => true), (_, ct) => new ValueTask<TResult>(execute(ct)));
+    }
+
+    [OverloadResolutionPriority(1)]
     public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TSource, TInput, TResult>(
         TSource source,
         Func<TSource, TInput> selector,
@@ -103,6 +120,44 @@ public class TargetBinding<TTargetValue>
             "Pass an inline lambda expression with Giral.Generator enabled, or pass a BindingEndpoint<T>.");
     }
 
+    public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TSource, TInput, TResult>(
+        TSource source,
+        Func<TSource, TInput> selector,
+        Func<TInput, CancellationToken, Task<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(execute);
+        throw new NotSupportedException(
+            $"Async source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression with Giral.Generator enabled, or pass a BindingEndpoint<T>.");
+    }
+
+    [OverloadResolutionPriority(1)]
+    public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TSource, TInput, TResult>(
+        TSource source,
+        Func<TSource, TInput> selector,
+        Func<TInput, ValueTask<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(execute);
+        throw new NotSupportedException(
+            $"Async source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression with Giral.Generator enabled, or pass a BindingEndpoint<T>.");
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TSource, TInput, TResult>(
+        TSource source,
+        Func<TSource, TInput> selector,
+        Func<TInput, Task<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(execute);
+        throw new NotSupportedException(
+            $"Async source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression with Giral.Generator enabled, or pass a BindingEndpoint<T>.");
+    }
+
+    [OverloadResolutionPriority(1)]
     public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TInput, TResult>(
         BindingEndpoint<TInput> source,
         Func<TInput, CancellationToken, ValueTask<TResult>> execute)
@@ -110,6 +165,15 @@ public class TargetBinding<TTargetValue>
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(execute);
         return CreateAsyncBuilder(source, execute);
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TInput, TResult>(
+        BindingEndpoint<TInput> source,
+        Func<TInput, CancellationToken, Task<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(execute);
+        return CreateAsyncBuilder(source, (input, ct) => new ValueTask<TResult>(execute(input, ct)));
     }
 
     [EditorBrowsable(EditorBrowsableState.Never)]
@@ -172,6 +236,7 @@ public sealed class TargetBinding<TSource, TTargetValue> : TargetBinding<TTarget
             "Pass inline lambda expressions with Giral.Generator enabled, or use BindingEndpoint<T>.Combine.");
     }
 
+    [OverloadResolutionPriority(1)]
     public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TInput, TResult>(
         Func<TSource, TInput> selector,
         Func<TInput, CancellationToken, ValueTask<TResult>> execute)
@@ -182,9 +247,43 @@ public sealed class TargetBinding<TSource, TTargetValue> : TargetBinding<TTarget
             $"Async source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
             "Pass an inline lambda expression with Giral.Generator enabled, or pass a BindingEndpoint<T>.");
     }
+
+    public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TInput, TResult>(
+        Func<TSource, TInput> selector,
+        Func<TInput, CancellationToken, Task<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(execute);
+        throw new NotSupportedException(
+            $"Async source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression with Giral.Generator enabled, or pass a BindingEndpoint<T>.");
+    }
+
+    [OverloadResolutionPriority(1)]
+    public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TInput, TResult>(
+        Func<TSource, TInput> selector,
+        Func<TInput, ValueTask<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(execute);
+        throw new NotSupportedException(
+            $"Async source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression with Giral.Generator enabled, or pass a BindingEndpoint<T>.");
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTargetValue> FromAsync<TInput, TResult>(
+        Func<TSource, TInput> selector,
+        Func<TInput, Task<TResult>> execute)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(execute);
+        throw new NotSupportedException(
+            $"Async source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression with Giral.Generator enabled, or pass a BindingEndpoint<T>.");
+    }
 }
 
-/// <summary>Configures and activates a managed synchronous binding.</summary>
+/// <summary>Configures and activates a managed synchronous (or async-validated) binding.</summary>
 public sealed class BindingBuilder<TSource, TTarget> : IPendingBinding
 {
     private readonly BindingScope scope;
@@ -242,6 +341,26 @@ public sealed class BindingBuilder<TSource, TTarget> : IPendingBinding
     public BindingBuilder<TSource, TTarget> OnExplicitUpdate() =>
         Trigger(BindingUpdateSourceTrigger.Explicit);
 
+    public BindingBuilder<TSource, TTarget> Debounce(TimeSpan delay)
+    {
+        EnsureConfigurable();
+        if (delay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(delay));
+        options.SourceDebounce = delay;
+        options.SourceThrottle = TimeSpan.Zero;
+        return this;
+    }
+
+    public BindingBuilder<TSource, TTarget> Throttle(TimeSpan interval)
+    {
+        EnsureConfigurable();
+        if (interval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(interval));
+        options.SourceThrottle = interval;
+        options.SourceDebounce = TimeSpan.Zero;
+        return this;
+    }
+
     public BindingBuilder<TSource, TTarget> Convert(Func<TSource, TTarget> convert)
     {
         EnsureConfigurable();
@@ -295,12 +414,81 @@ public sealed class BindingBuilder<TSource, TTarget> : IPendingBinding
         return Validate(value => isValid(value) ? null : errorMessage);
     }
 
+    [OverloadResolutionPriority(1)]
+    public BindingBuilder<TSource, TTarget> ValidateAsync(
+        Func<TSource, CancellationToken, ValueTask<string?>> validate,
+        TimeSpan debounce = default)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(validate);
+        if (debounce < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(debounce));
+        options.ValidateAsync = validate;
+        if (debounce > TimeSpan.Zero)
+            options.ValidationDebounce = debounce;
+        return this;
+    }
+
+    public BindingBuilder<TSource, TTarget> ValidateAsync(
+        Func<TSource, CancellationToken, Task<string?>> validate,
+        TimeSpan debounce = default)
+    {
+        ArgumentNullException.ThrowIfNull(validate);
+        return ValidateAsync((value, ct) => new ValueTask<string?>(validate(value, ct)), debounce);
+    }
+
+    public BindingBuilder<TSource, TTarget> ValidationDebounce(TimeSpan delay)
+    {
+        EnsureConfigurable();
+        if (delay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(delay));
+        options.ValidationDebounce = delay;
+        return this;
+    }
+
     public BindingBuilder<TSource, TTarget> OnValidationChanged(Action<string?> handler)
     {
         EnsureConfigurable();
         ArgumentNullException.ThrowIfNull(handler);
         options.ValidationChanged += handler;
         return this;
+    }
+
+    public BindingBuilder<TSource, TTarget> OnValidatingChanged(Action<bool> handler)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(handler);
+        options.ValidatingChanged += handler;
+        return this;
+    }
+
+    public BindingBuilder<TSource, TTarget> ValidatingTo(Gtk.Widget widget)
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        return OnValidatingChanged(widget.SetVisible);
+    }
+
+    public BindingBuilder<TSource, TTarget> ValidatingTo<TTargetWidget, TOwner>(
+        TTargetWidget widget,
+        GObject.Property<bool, TOwner> property)
+        where TTargetWidget : GObject.Object, TOwner
+        where TOwner : class
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        return OnValidatingChanged(validating => property.Set(widget, validating));
+    }
+
+    public BindingBuilder<TSource, TTarget> ValidatingTo<TTargetWidget>(
+        TTargetWidget widget,
+        Func<TTargetWidget, bool> property)
+        where TTargetWidget : GObject.Object
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        throw new NotSupportedException(
+            $"Validating target property selector for '{typeof(TTargetWidget).Name}' was not intercepted at compile time. " +
+            "Pass a GObject.Property<bool, TOwner> definition or use OnValidatingChanged.");
     }
 
     public BindingBuilder<TSource, TTarget> ValidationTo(Gtk.Label label, Func<string?, string>? format = null)
@@ -379,19 +567,14 @@ public sealed class BindingBuilder<TSource, TTarget> : IPendingBinding
     }
 }
 
-/// <summary>Configures and activates a latest-wins asynchronous binding.</summary>
+/// <summary>Configures and activates an asynchronous binding.</summary>
 public sealed class AsyncBindingBuilder<TInput, TResult, TTarget> : IPendingBinding
 {
     private readonly BindingScope scope;
     private readonly BindingEndpoint<TInput> source;
     private readonly BindingEndpoint<TTarget> target;
     private readonly Func<TInput, CancellationToken, ValueTask<TResult>> execute;
-    private Func<TResult, TTarget>? convert;
-    private Action<TResult>? releaseUndelivered;
-    private bool hasPendingValue;
-    private TTarget? pendingValue;
-    private bool hasFallbackValue;
-    private TTarget? fallbackValue;
+    private readonly AsyncBindingOptions<TInput, TResult, TTarget> options = new();
     private IDisposable? handle;
     private bool cancelled;
 
@@ -412,33 +595,212 @@ public sealed class AsyncBindingBuilder<TInput, TResult, TTarget> : IPendingBind
 
     bool IPendingBinding.IsCommitted => handle is not null || cancelled;
 
-    public AsyncBindingBuilder<TInput, TResult, TTarget> PendingValue(TTarget value)
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Policy(OperationPolicy policy)
     {
         EnsureConfigurable();
-        hasPendingValue = true;
-        pendingValue = value;
+        options.Policy = policy;
         return this;
     }
 
-    public AsyncBindingBuilder<TInput, TResult, TTarget> Fallback(TTarget value)
+    public AsyncBindingBuilder<TInput, TResult, TTarget> LatestWins() => Policy(OperationPolicy.LatestWins);
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Exclusive() => Policy(OperationPolicy.Exclusive);
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Sequential() => Policy(OperationPolicy.Sequential);
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Concurrent() => Policy(OperationPolicy.Concurrent);
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Debounce(TimeSpan delay, bool debounceInitial = false)
     {
         EnsureConfigurable();
-        hasFallbackValue = true;
-        fallbackValue = value;
+        if (delay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(delay));
+        options.Debounce = delay;
+        options.Throttle = TimeSpan.Zero;
+        options.CoalesceInitial = debounceInitial;
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Throttle(TimeSpan interval, bool throttleInitial = false)
+    {
+        EnsureConfigurable();
+        if (interval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(interval));
+        options.Throttle = interval;
+        options.Debounce = TimeSpan.Zero;
+        options.CoalesceInitial = throttleInitial;
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Ownership(ResultOwnership ownership)
+    {
+        EnsureConfigurable();
+        options.Ownership = ownership;
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Owned() => Ownership(ResultOwnership.Owned);
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Shared() => Ownership(ResultOwnership.Shared);
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> PendingValue(TTarget? value)
+    {
+        EnsureConfigurable();
+        options.HasPendingValue = true;
+        options.PendingValue = value;
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> Fallback(TTarget? value)
+    {
+        EnsureConfigurable();
+        options.HasFallbackValue = true;
+        options.FallbackValue = value;
         return this;
     }
 
     public AsyncBindingBuilder<TInput, TResult, TTarget> Convert(Func<TResult, TTarget> convert)
     {
         EnsureConfigurable();
-        this.convert = convert ?? throw new ArgumentNullException(nameof(convert));
+        options.Convert = convert ?? throw new ArgumentNullException(nameof(convert));
         return this;
     }
 
     public AsyncBindingBuilder<TInput, TResult, TTarget> OnReleaseUndelivered(Action<TResult> release)
     {
         EnsureConfigurable();
-        releaseUndelivered = release ?? throw new ArgumentNullException(nameof(release));
+        options.ReleaseUndelivered = release ?? throw new ArgumentNullException(nameof(release));
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> OnReleaseResult(Action<TResult> release)
+    {
+        EnsureConfigurable();
+        options.ReleaseResult = release ?? throw new ArgumentNullException(nameof(release));
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> OnLoadingChanged(Action<bool> handler)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(handler);
+        options.LoadingChanged += handler;
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> LoadingTo(Gtk.Widget widget)
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        return OnLoadingChanged(widget.SetVisible);
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> LoadingTo<TTargetWidget, TOwner>(
+        TTargetWidget widget,
+        GObject.Property<bool, TOwner> property)
+        where TTargetWidget : GObject.Object, TOwner
+        where TOwner : class
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        return OnLoadingChanged(loading => property.Set(widget, loading));
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> LoadingTo<TTargetWidget>(
+        TTargetWidget widget,
+        Func<TTargetWidget, bool> property)
+        where TTargetWidget : GObject.Object
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        throw new NotSupportedException(
+            $"Loading target property selector for '{typeof(TTargetWidget).Name}' was not intercepted at compile time. " +
+            "Pass a GObject.Property<bool, TOwner> definition or use OnLoadingChanged.");
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> LoadingStyle(Gtk.Widget widget, string cssClass = "loading")
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentException.ThrowIfNullOrWhiteSpace(cssClass);
+        return OnLoadingChanged(loading =>
+        {
+            if (loading)
+                widget.AddCssClass(cssClass);
+            else
+                widget.RemoveCssClass(cssClass);
+        });
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> OnSuccess(Action<TResult> handler)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(handler);
+        options.Succeeded += handler;
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> OnError(Action<Exception?> handler)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(handler);
+        options.ErrorChanged += handler;
+        return this;
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorTo(Gtk.Label label, Func<Exception?, string>? format = null)
+    {
+        ArgumentNullException.ThrowIfNull(label);
+        return OnError(error => label.SetLabel(format is null ? error?.Message ?? string.Empty : format(error)));
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorTo<TTargetWidget, TOwner>(
+        TTargetWidget widget,
+        GObject.Property<string?, TOwner> property,
+        Func<Exception?, string>? format = null)
+        where TTargetWidget : GObject.Object, TOwner
+        where TOwner : class
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        return OnError(error => property.Set(widget, format is null ? error?.Message ?? string.Empty : format(error)));
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorTo<TTargetWidget>(
+        TTargetWidget widget,
+        Func<TTargetWidget, string?> property,
+        Func<Exception?, string>? format = null)
+        where TTargetWidget : GObject.Object
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        throw new NotSupportedException(
+            $"Error target property selector for '{typeof(TTargetWidget).Name}' was not intercepted at compile time. " +
+            "Pass a GObject.Property<string?, TOwner> definition or use OnError.");
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorStyle(Gtk.Widget widget, string cssClass = "error")
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentException.ThrowIfNullOrWhiteSpace(cssClass);
+        return OnError(error =>
+        {
+            if (error is null)
+                widget.RemoveCssClass(cssClass);
+            else
+                widget.AddCssClass(cssClass);
+        });
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> ErrorVisible(Gtk.Widget widget)
+    {
+        ArgumentNullException.ThrowIfNull(widget);
+        return OnError(error => widget.SetVisible(error is not null));
+    }
+
+    public AsyncBindingBuilder<TInput, TResult, TTarget> OnStateChanged(Action<AsyncOperationSnapshot> handler)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(handler);
+        options.StateChanged += handler;
         return this;
     }
 
@@ -449,84 +811,17 @@ public sealed class AsyncBindingBuilder<TInput, TResult, TTarget> : IPendingBind
             return handle;
         if (cancelled)
             throw new ObjectDisposedException(nameof(LifetimeScope));
-        if (convert is null && typeof(TResult) != typeof(TTarget))
+        if (options.Convert is null &&
+            typeof(TResult) != typeof(TTarget) &&
+            !typeof(TTarget).IsAssignableFrom(typeof(TResult)))
+        {
             throw new InvalidOperationException(
                 $"A converter is required to convert async result {typeof(TResult)} to target {typeof(TTarget)}.");
+        }
 
         scope.RemovePending(this);
-
-        if (hasPendingValue)
-            target.Write!(pendingValue!);
-
-        var asyncTarget = new BindingEndpoint<AsyncExecutionOutcome>(
-            static () => throw new InvalidOperationException("Async target is write-only."),
-            outcome =>
-            {
-                if (!outcome.Succeeded)
-                {
-                    target.Write!(fallbackValue!);
-                    return;
-                }
-
-                var result = outcome.Value;
-                if (hasFallbackValue && result is null)
-                {
-                    target.Write!(fallbackValue!);
-                    return;
-                }
-
-                TTarget finalValue;
-                if (convert is not null)
-                {
-                    try
-                    {
-                        finalValue = convert(result);
-                    }
-                    catch (Exception) when (hasFallbackValue)
-                    {
-                        target.Write!(fallbackValue!);
-                        return;
-                    }
-                }
-                else
-                {
-                    finalValue = System.Runtime.CompilerServices.Unsafe.As<TResult, TTarget>(ref result);
-                }
-
-                target.Write!(finalValue);
-            });
-
-        Func<TInput, CancellationToken, ValueTask<AsyncExecutionOutcome>> run = async (input, cancellationToken) =>
-        {
-            if (hasPendingValue && scope.Dispatcher.CheckAccess())
-                target.Write!(pendingValue!);
-
-            try
-            {
-                return new AsyncExecutionOutcome(true, await execute(input, cancellationToken));
-            }
-            catch (Exception error) when (hasFallbackValue && error is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
-            {
-                return new AsyncExecutionOutcome(false, default!);
-            }
-        };
-
-        Action<AsyncExecutionOutcome>? releaseOutcome = releaseUndelivered is null
-            ? null
-            : outcome =>
-            {
-                if (outcome.Succeeded)
-                    releaseUndelivered(outcome.Value);
-            };
-
-        handle = AsyncBinding.Connect(scope.Lifetime, scope.Dispatcher, source, asyncTarget, run, releaseOutcome);
+        handle = AsyncBinding.Connect(scope.Lifetime, scope.Dispatcher, source, target, execute, options);
         return handle;
-    }
-
-    private readonly struct AsyncExecutionOutcome(bool succeeded, TResult value)
-    {
-        public bool Succeeded { get; } = succeeded;
-        public TResult Value { get; } = value;
     }
 
     void IPendingBinding.Commit() => Connect();

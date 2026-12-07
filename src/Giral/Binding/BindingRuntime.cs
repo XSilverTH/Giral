@@ -202,6 +202,47 @@ public static class BindingRuntime
             property.Set(widget, (TString)(object)(format is null ? error ?? string.Empty : format(error))));
     }
 
+    public static BindingBuilder<TSource, TTarget> ValidatingToProperty<TSource, TTarget, TTargetWidget, TOwner>(
+        BindingBuilder<TSource, TTarget> builder,
+        TTargetWidget widget,
+        GObject.Property<bool, TOwner> property)
+        where TTargetWidget : GObject.Object, TOwner
+        where TOwner : class
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        return builder.OnValidatingChanged(validating => property.Set(widget, validating));
+    }
+
+    public static AsyncBindingBuilder<TInput, TResult, TTarget> LoadingToProperty<TInput, TResult, TTarget, TTargetWidget, TOwner>(
+        AsyncBindingBuilder<TInput, TResult, TTarget> builder,
+        TTargetWidget widget,
+        GObject.Property<bool, TOwner> property)
+        where TTargetWidget : GObject.Object, TOwner
+        where TOwner : class
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        return builder.OnLoadingChanged(loading => property.Set(widget, loading));
+    }
+
+    public static AsyncBindingBuilder<TInput, TResult, TTarget> ErrorToProperty<TInput, TResult, TTarget, TTargetWidget, TOwner, TString>(
+        AsyncBindingBuilder<TInput, TResult, TTarget> builder,
+        TTargetWidget widget,
+        GObject.Property<TString, TOwner> property,
+        Func<Exception?, string>? format)
+        where TTargetWidget : GObject.Object, TOwner
+        where TOwner : class
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(widget);
+        ArgumentNullException.ThrowIfNull(property);
+        return builder.OnError(error =>
+            property.Set(widget, (TString)(object)(format is null ? error?.Message ?? string.Empty : format(error))));
+    }
+
     private sealed class CompositeObserver(List<IDisposable> subscriptions) : IDisposable
     {
         private List<IDisposable>? subscriptions = subscriptions;

@@ -108,7 +108,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
             _ => null
         };
 
-        return name is "Bind" or "From" or "FromAsync" or "ValidationTo";
+        return name is "Bind" or "From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo";
     }
 
     private static SiteItem? Transform(
@@ -158,8 +158,11 @@ public sealed class BindingGenerator : IIncrementalGenerator
 
         return kind switch
         {
-            InvocationKind.BindTarget => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isValidation: false, ct),
-            InvocationKind.ValidationTo => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isValidation: true, ct),
+            InvocationKind.BindTarget => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, TargetFeedbackKind.None, ct),
+            InvocationKind.ValidationTo => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, TargetFeedbackKind.ValidationTo, ct),
+            InvocationKind.ValidatingTo => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, TargetFeedbackKind.ValidatingTo, ct),
+            InvocationKind.LoadingTo => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, TargetFeedbackKind.LoadingTo, ct),
+            InvocationKind.ErrorTo => BuildTargetSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, TargetFeedbackKind.ErrorTo, ct),
             InvocationKind.SourceSingle => BuildSingleSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isAsync: false, ct),
             InvocationKind.SourceAsync => BuildSingleSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct),
             InvocationKind.SourceMulti2 => BuildMultiSourceSite(invocation, method, model, blueprintLookup, attrSyntax, diagLocation, 2, ct),
@@ -184,7 +187,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
             _ => null
         };
 
-        if (methodName is not ("From" or "FromAsync" or "ValidationTo"))
+        if (methodName is not ("From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo"))
             return null;
 
         var compilation = model.Compilation;
@@ -196,22 +199,34 @@ public sealed class BindingGenerator : IIncrementalGenerator
         var diagLocation = invocation.GetLocation();
         var args = invocation.ArgumentList.Arguments;
 
-        if (methodName == "ValidationTo")
+        if (methodName is "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo")
         {
-            if (args.Count is not (2 or 3))
+            var feedbackKind = methodName switch
+            {
+                "ValidationTo" => TargetFeedbackKind.ValidationTo,
+                "ValidatingTo" => TargetFeedbackKind.ValidatingTo,
+                "LoadingTo" => TargetFeedbackKind.LoadingTo,
+                _ => TargetFeedbackKind.ErrorTo
+            };
+            var validArgCount = feedbackKind is TargetFeedbackKind.ValidatingTo or TargetFeedbackKind.LoadingTo
+                ? args.Count == 2
+                : args.Count is (2 or 3);
+            if (!validArgCount)
                 return null;
+
             var builderType = ResolveFluentBuilderType(member.Expression, model, blueprintLookup, ct);
             if (builderType is null)
                 return null;
             var widgetType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
             if (widgetType is null)
                 return null;
-            var valMethodDef = builderType.GetMembers("ValidationTo").OfType<IMethodSymbol>()
-                .FirstOrDefault(m => m.Parameters.Length == 3 && IsFunc2(m.Parameters[1].Type));
-            if (valMethodDef is null)
+            var expectedParamCount = feedbackKind is TargetFeedbackKind.ValidatingTo or TargetFeedbackKind.LoadingTo ? 2 : 3;
+            var feedbackDef = builderType.GetMembers(methodName).OfType<IMethodSymbol>()
+                .FirstOrDefault(m => m.Parameters.Length == expectedParamCount && IsFunc2(m.Parameters[1].Type));
+            if (feedbackDef is null)
                 return null;
-            var constructed = valMethodDef.Construct(widgetType);
-            return BuildTargetSite(invocation, constructed, model, blueprintLookup, attrSyntax, diagLocation, isValidation: true, ct);
+            var constructed = feedbackDef.Construct(widgetType);
+            return BuildTargetSite(invocation, constructed, model, blueprintLookup, attrSyntax, diagLocation, feedbackKind, ct);
         }
 
         // From or FromAsync
@@ -279,15 +294,16 @@ public sealed class BindingGenerator : IIncrementalGenerator
         {
             if (args.Count == 2 && implicitSourceType is not null)
             {
-                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, implicitSourceType, model, ct, out _, out _, out _, out var inputType) ||
-                    !TryInferAsyncResultType(invocation, args[1].Expression, inputType!, model, ct, out var asyncResType))
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, implicitSourceType, model, ct, out _, out _, out _, out var inputType))
+                    return null;
+                var execInfo = TryInferAsyncExecuteInfo(invocation, args[1].Expression, inputType!, model, ct);
+                if (execInfo is null)
                     return null;
                 var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`2")!.Construct(implicitSourceType, targetValType);
-                var fromAsyncDef = tb.GetMembers("FromAsync").OfType<IMethodSymbol>()
-                    .FirstOrDefault(m => m.Parameters.Length == 2 && IsFunc2(m.Parameters[0].Type));
+                var fromAsyncDef = FindMatchingFromAsyncMethod(tb, 2, execInfo.Value.HasCancellationToken, execInfo.Value.ReturnsTask);
                 if (fromAsyncDef is null)
                     return null;
-                return BuildSingleSourceSite(invocation, fromAsyncDef.Construct(inputType!, asyncResType!), model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct);
+                return BuildSingleSourceSite(invocation, fromAsyncDef.Construct(inputType!, execInfo.Value.ResultType), model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct, execInfo);
             }
 
             if (args.Count == 3)
@@ -295,15 +311,16 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 var explicitSrcType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
                 if (explicitSrcType is null)
                     return null;
-                if (!TryBindLambdaSpeculatively(invocation, args[1].Expression, explicitSrcType, model, ct, out _, out _, out _, out var inputType) ||
-                    !TryInferAsyncResultType(invocation, args[2].Expression, inputType!, model, ct, out var asyncResType))
+                if (!TryBindLambdaSpeculatively(invocation, args[1].Expression, explicitSrcType, model, ct, out _, out _, out _, out var inputType))
+                    return null;
+                var execInfo = TryInferAsyncExecuteInfo(invocation, args[2].Expression, inputType!, model, ct);
+                if (execInfo is null)
                     return null;
                 var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`1")!.Construct(targetValType);
-                var fromAsyncDef = tb.GetMembers("FromAsync").OfType<IMethodSymbol>()
-                    .FirstOrDefault(m => m.Parameters.Length == 3 && IsFunc2(m.Parameters[1].Type));
+                var fromAsyncDef = FindMatchingFromAsyncMethod(tb, 3, execInfo.Value.HasCancellationToken, execInfo.Value.ReturnsTask);
                 if (fromAsyncDef is null)
                     return null;
-                return BuildSingleSourceSite(invocation, fromAsyncDef.Construct(explicitSrcType, inputType!, asyncResType!), model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct);
+                return BuildSingleSourceSite(invocation, fromAsyncDef.Construct(explicitSrcType, inputType!, execInfo.Value.ResultType), model, blueprintLookup, attrSyntax, diagLocation, isAsync: true, ct, execInfo);
             }
         }
 
@@ -362,7 +379,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 continue;
             if ((def.Name == "View" || def.Name == "Window") && def.TypeParameters.Length == 2)
                 return current.TypeArguments[1];
-            if (def.Name == "BindingScope" && def.TypeParameters.Length == 1)
+            if ((def.Name == "BindingScope" || def.Name == "ItemContext") && def.TypeParameters.Length == 1)
                 return current.TypeArguments[0];
         }
         return null;
@@ -400,6 +417,38 @@ public sealed class BindingGenerator : IIncrementalGenerator
                     return null;
                 return model.Compilation.GetTypeByMetadataName("Giral.BindingBuilder`2")!
                     .Construct(srcValType, bindInfo.Value.TargetValueType);
+            }
+            if (name == "FromAsync")
+            {
+                var bindInfo = ResolveRootBindInfo(member.Expression, model, blueprintLookup, ct);
+                if (bindInfo is null)
+                    return null;
+                var args = inv.ArgumentList.Arguments;
+                ITypeSymbol? inputType = null;
+                AsyncExecuteInfo? execInfo = null;
+                if (args.Count == 1)
+                {
+                    inputType = model.Compilation.GetSpecialType(SpecialType.System_Boolean);
+                    execInfo = TryInferParameterlessAsyncExecuteInfo(inv, args[0].Expression, model, ct);
+                }
+                else if (args.Count == 2 && bindInfo.Value.ImplicitSourceType is { } impSrc)
+                {
+                    if (TryBindLambdaSpeculatively(inv, args[0].Expression, impSrc, model, ct, out _, out _, out _, out inputType))
+                        execInfo = TryInferAsyncExecuteInfo(inv, args[1].Expression, inputType!, model, ct);
+                }
+                else if (args.Count == 3)
+                {
+                    var expSrc = ResolveExpressionType(args[0].Expression, inv, model, blueprintLookup, ct);
+                    if (expSrc is not null &&
+                        TryBindLambdaSpeculatively(inv, args[1].Expression, expSrc, model, ct, out _, out _, out _, out inputType))
+                    {
+                        execInfo = TryInferAsyncExecuteInfo(inv, args[2].Expression, inputType!, model, ct);
+                    }
+                }
+                if (inputType is null || execInfo is null)
+                    return null;
+                return model.Compilation.GetTypeByMetadataName("Giral.AsyncBindingBuilder`3")!
+                    .Construct(inputType, execInfo.Value.ResultType, bindInfo.Value.TargetValueType);
             }
             current = UnwrapParentheses(member.Expression);
         }
@@ -513,45 +562,169 @@ public sealed class BindingGenerator : IIncrementalGenerator
         return resultType is not null && !ContainsUnresolvedType(resultType);
     }
 
-    private static bool TryInferAsyncResultType(
+    private static IMethodSymbol? FindMatchingFromAsyncMethod(
+        INamedTypeSymbol targetBinding,
+        int paramCount,
+        bool hasCancellationToken,
+        bool returnsTask)
+    {
+        var selectorIndex = paramCount - 2;
+        var expectedTaskName = returnsTask ? "Task" : "ValueTask";
+        var expectedDelegateArity = hasCancellationToken ? 3 : 2;
+        return targetBinding.GetMembers("FromAsync").OfType<IMethodSymbol>()
+            .FirstOrDefault(m =>
+                m.Parameters.Length == paramCount &&
+                IsFunc2(m.Parameters[selectorIndex].Type) &&
+                m.Parameters[selectorIndex + 1].Type is INamedTypeSymbol { Name: "Func" } fn &&
+                fn.Arity == expectedDelegateArity &&
+                fn.TypeArguments[fn.Arity - 1] is INamedTypeSymbol ret &&
+                ret.Name == expectedTaskName);
+    }
+
+    private static AsyncExecuteInfo? TryInferParameterlessAsyncExecuteInfo(
+        SyntaxNode contextNode,
+        ExpressionSyntax executeExpr,
+        SemanticModel model,
+        CancellationToken ct)
+    {
+        var stmt = contextNode.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
+        if (stmt is null)
+            return null;
+
+        if (executeExpr is ParenthesizedLambdaExpressionSyntax paren && paren.ParameterList.Parameters.Count == 1)
+        {
+            var p0 = paren.ParameterList.Parameters[0].Identifier.ValueText;
+            var isAsyncLambda = paren.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword);
+            var asyncMod = isAsyncLambda ? "async " : "";
+            return InferLambdaTaskInfo(stmt, $"{asyncMod}(global::System.Threading.CancellationToken {p0}) => {paren.Body.ToFullString()}", hasCt: true, isAsyncLambda, model, ct);
+        }
+        if (executeExpr is SimpleLambdaExpressionSyntax simple)
+        {
+            var p0 = simple.Parameter.Identifier.ValueText;
+            var isAsyncLambda = simple.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword);
+            var asyncMod = isAsyncLambda ? "async " : "";
+            return InferLambdaTaskInfo(stmt, $"{asyncMod}(global::System.Threading.CancellationToken {p0}) => {simple.Body.ToFullString()}", hasCt: true, isAsyncLambda, model, ct);
+        }
+        if (executeExpr is not LambdaExpressionSyntax)
+        {
+            var specStmt = SyntaxFactory.ParseStatement($"var _giral_call = {executeExpr.ToFullString()}(default(global::System.Threading.CancellationToken));");
+            return InferCallTaskInfo(stmt, specStmt, hasCt: true, model, ct);
+        }
+        return null;
+    }
+
+    private static AsyncExecuteInfo? TryInferAsyncExecuteInfo(
         SyntaxNode contextNode,
         ExpressionSyntax executeExpr,
         ITypeSymbol inputType,
         SemanticModel model,
-        CancellationToken ct,
-        out ITypeSymbol? resultType)
+        CancellationToken ct)
     {
-        resultType = null;
-        if (executeExpr is not ParenthesizedLambdaExpressionSyntax paren ||
-            paren.ParameterList.Parameters.Count != 2)
-            return false;
-
         var stmt = contextNode.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
         if (stmt is null)
-            return false;
+            return null;
 
-        var p0 = paren.ParameterList.Parameters[0].Identifier.ValueText;
-        var p1 = paren.ParameterList.Parameters[1].Identifier.ValueText;
         var inputFull = inputType.ToDisplayString(FullTypeFormat);
-        var asyncModifier = paren.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword) ? "async " : "";
-        var bodyText = paren.Body.ToFullString();
-        var specStmt = SyntaxFactory.ParseStatement($"var _giral_spec = {asyncModifier}({inputFull} {p0}, global::System.Threading.CancellationToken {p1}) => {bodyText};");
+        if (executeExpr is ParenthesizedLambdaExpressionSyntax paren)
+        {
+            var isAsyncLambda = paren.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword);
+            var asyncMod = isAsyncLambda ? "async " : "";
+            var bodyText = paren.Body.ToFullString();
+            if (paren.ParameterList.Parameters.Count == 2)
+            {
+                var p0 = paren.ParameterList.Parameters[0].Identifier.ValueText;
+                var p1 = paren.ParameterList.Parameters[1].Identifier.ValueText;
+                return InferLambdaTaskInfo(stmt, $"{asyncMod}({inputFull} {p0}, global::System.Threading.CancellationToken {p1}) => {bodyText}", hasCt: true, isAsyncLambda, model, ct);
+            }
+            if (paren.ParameterList.Parameters.Count == 1)
+            {
+                var p0 = paren.ParameterList.Parameters[0].Identifier.ValueText;
+                return InferLambdaTaskInfo(stmt, $"{asyncMod}({inputFull} {p0}) => {bodyText}", hasCt: false, isAsyncLambda, model, ct);
+            }
+            return null;
+        }
+
+        if (executeExpr is SimpleLambdaExpressionSyntax simple)
+        {
+            var isAsyncLambda = simple.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword);
+            var asyncMod = isAsyncLambda ? "async " : "";
+            var p0 = simple.Parameter.Identifier.ValueText;
+            return InferLambdaTaskInfo(stmt, $"{asyncMod}({inputFull} {p0}) => {simple.Body.ToFullString()}", hasCt: false, isAsyncLambda, model, ct);
+        }
+
+        var exprText = executeExpr.ToFullString();
+        var twoArgStmt = SyntaxFactory.ParseStatement($"var _giral_call = {exprText}(default({inputFull})!, default(global::System.Threading.CancellationToken));");
+        if (InferCallTaskInfo(stmt, twoArgStmt, hasCt: true, model, ct) is { } twoArgInfo)
+            return twoArgInfo;
+
+        var oneArgStmt = SyntaxFactory.ParseStatement($"var _giral_call = {exprText}(default({inputFull})!);");
+        return InferCallTaskInfo(stmt, oneArgStmt, hasCt: false, model, ct);
+    }
+
+    private static AsyncExecuteInfo? InferLambdaTaskInfo(
+        StatementSyntax stmt,
+        string lambdaText,
+        bool hasCt,
+        bool isAsyncLambda,
+        SemanticModel model,
+        CancellationToken ct)
+    {
+        var specStmt = SyntaxFactory.ParseStatement($"var _giral_spec = {lambdaText};");
         if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) || specModel is null)
-            return false;
+            return null;
 
         var specLambda = specStmt.DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().FirstOrDefault();
         if (specLambda is null)
-            return false;
+            return null;
 
         var typeInfo = specModel.GetTypeInfo(specLambda, ct);
         if ((typeInfo.Type ?? typeInfo.ConvertedType) is INamedTypeSymbol { DelegateInvokeMethod.ReturnType: INamedTypeSymbol taskType } &&
-            taskType.TypeArguments.Length == 1)
+            IsGenericTaskType(taskType, out var resultType, out var returnsTask))
         {
-            resultType = taskType.TypeArguments[0];
-            return !ContainsUnresolvedType(resultType);
+            return new AsyncExecuteInfo(resultType!, hasCt, isAsyncLambda ? false : returnsTask);
         }
 
-        return false;
+        return null;
+    }
+
+    private static AsyncExecuteInfo? InferCallTaskInfo(
+        StatementSyntax stmt,
+        StatementSyntax specStmt,
+        bool hasCt,
+        SemanticModel model,
+        CancellationToken ct)
+    {
+        if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) || specModel is null)
+            return null;
+        if (specStmt is not LocalDeclarationStatementSyntax localDecl)
+            return null;
+        var initExpr = localDecl.Declaration.Variables[0].Initializer?.Value;
+        if (initExpr is null)
+            return null;
+        var typeInfo = specModel.GetTypeInfo(initExpr, ct);
+        if ((typeInfo.Type ?? typeInfo.ConvertedType) is INamedTypeSymbol taskType &&
+            IsGenericTaskType(taskType, out var resultType, out var returnsTask))
+        {
+            return new AsyncExecuteInfo(resultType!, hasCt, returnsTask);
+        }
+        return null;
+    }
+
+    private static bool IsGenericTaskType(INamedTypeSymbol type, out ITypeSymbol? resultType, out bool returnsTask)
+    {
+        resultType = null;
+        returnsTask = false;
+        if (type.Arity != 1)
+            return false;
+        var ns = type.ContainingNamespace?.ToDisplayString();
+        if (ns != "System.Threading.Tasks")
+            return false;
+        if (type.Name == "Task")
+            returnsTask = true;
+        else if (type.Name != "ValueTask")
+            return false;
+        resultType = type.TypeArguments[0];
+        return !ContainsUnresolvedType(resultType);
     }
 
     private static InvocationKind ClassifyMethod(IMethodSymbol original)
@@ -563,8 +736,12 @@ public sealed class BindingGenerator : IIncrementalGenerator
             ("BindingScope`1", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
             ("View`1", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
             ("View`2", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
+            ("ItemContext`1", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
 
             ("BindingBuilder`2", "ValidationTo", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ValidationTo,
+            ("BindingBuilder`2", "ValidatingTo", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ValidatingTo,
+            ("AsyncBindingBuilder`3", "LoadingTo", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.LoadingTo,
+            ("AsyncBindingBuilder`3", "ErrorTo", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ErrorTo,
 
             ("TargetBinding`1", "From", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.SourceSingle,
             ("TargetBinding`2", "From", 1) when IsFunc2(original.Parameters[0].Type) => InvocationKind.SourceSingle,
@@ -593,7 +770,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
         BlueprintMetadataLookup blueprintLookup,
         string attrSyntax,
         Location diagLocation,
-        bool isValidation,
+        TargetFeedbackKind feedbackKind,
         CancellationToken ct)
     {
         var args = invocation.ArgumentList.Arguments;
@@ -619,14 +796,24 @@ public sealed class BindingGenerator : IIncrementalGenerator
                        !property.SetMethod.IsInitOnly &&
                        model.Compilation.IsSymbolAccessibleWithin(property.SetMethod, model.Compilation.Assembly);
 
-        if (isValidation)
+        if (feedbackKind is TargetFeedbackKind.ValidationTo or TargetFeedbackKind.ErrorTo)
         {
             if (property.Type.SpecialType != SpecialType.System_String || !canWrite)
             {
                 return SiteItem.Error(
                     InvalidBindingDirection,
                     diagLocation,
-                    $"Validation target property '{property.ContainingType.Name}.{property.Name}' must be a writable string property.");
+                    $"Target property '{property.ContainingType.Name}.{property.Name}' must be a writable string property.");
+            }
+        }
+        else if (feedbackKind is TargetFeedbackKind.ValidatingTo or TargetFeedbackKind.LoadingTo)
+        {
+            if (property.Type.SpecialType != SpecialType.System_Boolean || !canWrite)
+            {
+                return SiteItem.Error(
+                    InvalidBindingDirection,
+                    diagLocation,
+                    $"Target property '{property.ContainingType.Name}.{property.Name}' must be a writable boolean property.");
             }
         }
         else
@@ -669,13 +856,14 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 $"Property owner type '{ownerType.ToDisplayString()}' must be internal or public for compile-time binding generation.");
         }
 
+        var isFeedback = feedbackKind != TargetFeedbackKind.None;
         var useGeneric = !IsAccessible(ownerType, compilation);
         if (!useGeneric)
         {
             var receiverAccessible = IsAccessible(method.ContainingType, compilation);
             if (!receiverAccessible)
             {
-                if (isValidation)
+                if (isFeedback)
                 {
                     var inferredBuilder = ResolveValidationReceiverBuilderType(invocation, model, blueprintLookup, ct);
                     useGeneric = inferredBuilder is null || !IsAccessible(inferredBuilder, compilation);
@@ -689,24 +877,68 @@ public sealed class BindingGenerator : IIncrementalGenerator
         var sb = new StringBuilder();
         sb.AppendLine($"        {attrSyntax}");
 
-        if (isValidation)
+        if (isFeedback)
         {
             var targetWidgetType = resolvedTargetType ?? method.TypeArguments[0];
             var builderType = IsAccessible(method.ContainingType, compilation) && !ContainsUnresolvedType(method.ContainingType)
                 ? (INamedTypeSymbol)method.ContainingType
                 : ResolveValidationReceiverBuilderType(invocation, model, blueprintLookup, ct);
 
+            var isBoolFeedback = feedbackKind is TargetFeedbackKind.ValidatingTo or TargetFeedbackKind.LoadingTo;
+            var isAsyncBuilder = feedbackKind is TargetFeedbackKind.LoadingTo or TargetFeedbackKind.ErrorTo;
+            var runtimeHelper = feedbackKind switch
+            {
+                TargetFeedbackKind.ValidationTo => "ValidationToProperty",
+                TargetFeedbackKind.ValidatingTo => "ValidatingToProperty",
+                TargetFeedbackKind.LoadingTo => "LoadingToProperty",
+                _ => "ErrorToProperty"
+            };
+
             if (!useGeneric && builderType is not null && IsAccessible(targetWidgetType, compilation))
             {
                 var builderFull = builderType.ToDisplayString(FullTypeFormat);
                 var widgetFull = targetWidgetType.ToDisplayString(FullTypeFormat);
-                sb.AppendLine($"        internal static {builderFull} Intercept_{SitePlaceholder}(this {builderFull} builder, {widgetFull} widget, global::System.Func<{widgetFull}, string?> property, global::System.Func<string?, string>? format = null)");
-                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.ValidationToProperty(builder, widget, {ownerFull}.{propDefName}, format);");
+                if (isBoolFeedback)
+                {
+                    sb.AppendLine($"        internal static {builderFull} Intercept_{SitePlaceholder}(this {builderFull} builder, {widgetFull} widget, global::System.Func<{widgetFull}, bool> property)");
+                    sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.{runtimeHelper}(builder, widget, {ownerFull}.{propDefName});");
+                }
+                else if (feedbackKind == TargetFeedbackKind.ErrorTo)
+                {
+                    sb.AppendLine($"        internal static {builderFull} Intercept_{SitePlaceholder}(this {builderFull} builder, {widgetFull} widget, global::System.Func<{widgetFull}, string?> property, global::System.Func<global::System.Exception?, string>? format = null)");
+                    sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.{runtimeHelper}(builder, widget, {ownerFull}.{propDefName}, format);");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static {builderFull} Intercept_{SitePlaceholder}(this {builderFull} builder, {widgetFull} widget, global::System.Func<{widgetFull}, string?> property, global::System.Func<string?, string>? format = null)");
+                    sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.{runtimeHelper}(builder, widget, {ownerFull}.{propDefName}, format);");
+                }
+            }
+            else if (isAsyncBuilder)
+            {
+                if (feedbackKind == TargetFeedbackKind.LoadingTo)
+                {
+                    sb.AppendLine($"        internal static global::Giral.AsyncBindingBuilder<T0, T1, T2> Intercept_{SitePlaceholder}<T0, T1, T2, TTargetWidget>(this global::Giral.AsyncBindingBuilder<T0, T1, T2> builder, TTargetWidget widget, global::System.Func<TTargetWidget, bool> property) where TTargetWidget : global::GObject.Object");
+                    sb.AppendLine($"            => builder.OnLoadingChanged(loading => {ownerFull}.{propDefName}.Set(({ownerFull})(object)widget, loading));");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static global::Giral.AsyncBindingBuilder<T0, T1, T2> Intercept_{SitePlaceholder}<T0, T1, T2, TTargetWidget>(this global::Giral.AsyncBindingBuilder<T0, T1, T2> builder, TTargetWidget widget, global::System.Func<TTargetWidget, string?> property, global::System.Func<global::System.Exception?, string>? format = null) where TTargetWidget : global::GObject.Object");
+                    sb.AppendLine($"            => builder.OnError(error => {ownerFull}.{propDefName}.Set(({ownerFull})(object)widget, format is null ? error?.Message ?? string.Empty : format(error)));");
+                }
             }
             else
             {
-                sb.AppendLine($"        internal static global::Giral.BindingBuilder<T0, T1> Intercept_{SitePlaceholder}<T0, T1, TTargetWidget>(this global::Giral.BindingBuilder<T0, T1> builder, TTargetWidget widget, global::System.Func<TTargetWidget, string?> property, global::System.Func<string?, string>? format = null) where TTargetWidget : global::GObject.Object");
-                sb.AppendLine($"            => builder.OnValidationChanged(error => {ownerFull}.{propDefName}.Set(({ownerFull})(object)widget, format is null ? error ?? string.Empty : format(error)));");
+                if (feedbackKind == TargetFeedbackKind.ValidatingTo)
+                {
+                    sb.AppendLine($"        internal static global::Giral.BindingBuilder<T0, T1> Intercept_{SitePlaceholder}<T0, T1, TTargetWidget>(this global::Giral.BindingBuilder<T0, T1> builder, TTargetWidget widget, global::System.Func<TTargetWidget, bool> property) where TTargetWidget : global::GObject.Object");
+                    sb.AppendLine($"            => builder.OnValidatingChanged(validating => {ownerFull}.{propDefName}.Set(({ownerFull})(object)widget, validating));");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static global::Giral.BindingBuilder<T0, T1> Intercept_{SitePlaceholder}<T0, T1, TTargetWidget>(this global::Giral.BindingBuilder<T0, T1> builder, TTargetWidget widget, global::System.Func<TTargetWidget, string?> property, global::System.Func<string?, string>? format = null) where TTargetWidget : global::GObject.Object");
+                    sb.AppendLine($"            => builder.OnValidationChanged(error => {ownerFull}.{propDefName}.Set(({ownerFull})(object)widget, format is null ? error ?? string.Empty : format(error)));");
+                }
             }
 
             return SiteItem.Code(sb.ToString());
@@ -716,6 +948,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
         var isView2 = containingMeta == "View`2";
         var isView1 = containingMeta == "View`1";
         var isScope1 = containingMeta == "BindingScope`1";
+        var isItemContext1 = containingMeta == "ItemContext`1";
 
         var finalTargetType = resolvedTargetType ?? method.TypeArguments[0];
         var finalTargetValType = property!.Type;
@@ -730,18 +963,15 @@ public sealed class BindingGenerator : IIncrementalGenerator
             var retFull = ComputeTargetBindingReturnType(method, finalTargetValType, compilation).ToDisplayString(FullTypeFormat);
 
             sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} host, {targetTypeFull} target, global::System.Func<{targetTypeFull}, {targetValFull}> property)");
-            if (isView2)
+            if (isView2 || isItemContext1)
             {
-                var vmFull = method.ContainingType.TypeArguments[1].ToDisplayString(FullTypeFormat);
+                var vmIdx = isView2 ? 1 : 0;
+                var vmFull = method.ContainingType.TypeArguments[vmIdx].ToDisplayString(FullTypeFormat);
                 sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindProperty(((global::Giral.IBindingHost<{vmFull}>)host).ViewModelBindingScope, target, {ownerFull}.{propDefName}, {BoolLiteral(canRead)}, {BoolLiteral(canWrite)});");
             }
             else if (isView1)
             {
                 sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindProperty(((global::Giral.IBindingHost)host).BindingScope, target, {ownerFull}.{propDefName}, {BoolLiteral(canRead)}, {BoolLiteral(canWrite)});");
-            }
-            else if (isScope1)
-            {
-                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindProperty(host, target, {ownerFull}.{propDefName}, {BoolLiteral(canRead)}, {BoolLiteral(canWrite)});");
             }
             else
             {
@@ -753,6 +983,11 @@ public sealed class BindingGenerator : IIncrementalGenerator
             if (isView2)
             {
                 sb.AppendLine($"        internal static global::Giral.TargetBinding<TVm, TVal> Intercept_{SitePlaceholder}<TRoot, TVm, TTarget, TVal>(this global::Giral.View<TRoot, TVm> host, TTarget target, global::System.Func<TTarget, TVal> property) where TRoot : global::Gtk.Widget where TTarget : global::GObject.Object");
+                sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindEndpoint(((global::Giral.IBindingHost<TVm>)host).ViewModelBindingScope, (global::Giral.BindingEndpoint<TVal>)(object)global::Giral.BindingEndpoint<{propValueFull}>.ForNativeProperty(({ownerFull})(object)target, {ownerFull}.{propDefName}, readOnly: {BoolLiteral(!canWrite)}, writeOnly: {BoolLiteral(!canRead)}));");
+            }
+            else if (isItemContext1)
+            {
+                sb.AppendLine($"        internal static global::Giral.TargetBinding<TVm, TVal> Intercept_{SitePlaceholder}<TVm, TTarget, TVal>(this global::Giral.ItemContext<TVm> host, TTarget target, global::System.Func<TTarget, TVal> property) where TVm : class where TTarget : global::GObject.Object");
                 sb.AppendLine($"            => global::Giral.Internal.BindingRuntime.BindEndpoint(((global::Giral.IBindingHost<TVm>)host).ViewModelBindingScope, (global::Giral.BindingEndpoint<TVal>)(object)global::Giral.BindingEndpoint<{propValueFull}>.ForNativeProperty(({ownerFull})(object)target, {ownerFull}.{propDefName}, readOnly: {BoolLiteral(!canWrite)}, writeOnly: {BoolLiteral(!canRead)}));");
             }
             else if (isView1)
@@ -783,7 +1018,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
         string attrSyntax,
         Location diagLocation,
         bool isAsync,
-        CancellationToken ct)
+        CancellationToken ct,
+        AsyncExecuteInfo? inferredExecute = null)
     {
         var isImplicitSource = method.ContainingType.OriginalDefinition.MetadataName == "TargetBinding`2";
         var selectorArgIndex = isImplicitSource ? 0 : 1;
@@ -837,6 +1073,25 @@ public sealed class BindingGenerator : IIncrementalGenerator
             }
         }
 
+        var asyncHasCt = true;
+        var asyncReturnsTask = false;
+        var asyncResultType = isAsync ? method.TypeArguments[isImplicitSource ? 1 : 2] : null;
+        if (isAsync)
+        {
+            if (inferredExecute is { } info)
+            {
+                asyncHasCt = info.HasCancellationToken;
+                asyncReturnsTask = info.ReturnsTask;
+                asyncResultType = info.ResultType;
+            }
+            else if (method.Parameters[selectorArgIndex + 1].Type is INamedTypeSymbol execDelegate)
+            {
+                asyncHasCt = execDelegate.Arity == 3;
+                if (execDelegate.TypeArguments[execDelegate.Arity - 1] is INamedTypeSymbol retTask)
+                    asyncReturnsTask = retTask.Name == "Task";
+            }
+        }
+
         var targetBindingType = ConstructTargetBindingType(method, sourceType, resolvedTargetValType, isImplicitSource, compilation);
         var useGeneric = !IsAccessible(sourceType, compilation) ||
                          !IsAccessible(resultType, compilation) ||
@@ -844,7 +1099,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
                          ContainsUnresolvedType(sourceType) ||
                          ContainsUnresolvedType(resultType) ||
                          ContainsUnresolvedType(resolvedTargetValType) ||
-                         (isAsync && (!IsAccessible(method.TypeArguments[isImplicitSource ? 1 : 2], compilation) || ContainsUnresolvedType(method.TypeArguments[isImplicitSource ? 1 : 2])));
+                         (isAsync && (!IsAccessible(asyncResultType!, compilation) || ContainsUnresolvedType(asyncResultType!)));
 
         if (analysis.RequiresConcreteTypes && !IsAccessible(sourceType, compilation))
         {
@@ -874,18 +1129,29 @@ public sealed class BindingGenerator : IIncrementalGenerator
 
             if (isAsync)
             {
-                var asyncResultType = method.TypeArguments[isImplicitSource ? 1 : 2];
-                var asyncResultFull = asyncResultType.ToDisplayString(FullTypeFormat);
+                var asyncResultFull = asyncResultType!.ToDisplayString(FullTypeFormat);
                 var retFull = $"global::Giral.AsyncBindingBuilder<{resultFull}, {asyncResultFull}, {targetValFull}>";
+                var taskWrapper = asyncReturnsTask ? "Task" : "ValueTask";
+                var executeParamType = asyncHasCt
+                    ? $"global::System.Func<{resultFull}, global::System.Threading.CancellationToken, global::System.Threading.Tasks.{taskWrapper}<{asyncResultFull}>>"
+                    : $"global::System.Func<{resultFull}, global::System.Threading.Tasks.{taskWrapper}<{asyncResultFull}>>";
+                var executeArg = (asyncHasCt, asyncReturnsTask) switch
+                {
+                    (true, false) => "execute",
+                    (true, true) => $"(input, ct) => new global::System.Threading.Tasks.ValueTask<{asyncResultFull}>(execute(input, ct))",
+                    (false, false) => "(input, _) => execute(input)",
+                    (false, true) => $"(input, _) => new global::System.Threading.Tasks.ValueTask<{asyncResultFull}>(execute(input))"
+                };
+
                 if (isImplicitSource)
                 {
-                    sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {resultFull}> selector, global::System.Func<{resultFull}, global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<{asyncResultFull}>> execute)");
-                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitEndpointExpression("target.Scope", "target.Source", "selector", sourceType, resultType, analysis, chain.ExplicitOneTime, compilation)}, execute);");
+                    sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {resultFull}> selector, {executeParamType} execute)");
+                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitEndpointExpression("target.Scope", "target.Source", "selector", sourceType, resultType, analysis, chain.ExplicitOneTime, compilation)}, {executeArg});");
                 }
                 else
                 {
-                    sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {resultFull}> selector, global::System.Func<{resultFull}, global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<{asyncResultFull}>> execute)");
-                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitEndpointExpression("target.Scope", "source", "selector", sourceType, resultType, analysis, chain.ExplicitOneTime, compilation)}, execute);");
+                    sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {resultFull}> selector, {executeParamType} execute)");
+                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitEndpointExpression("target.Scope", "source", "selector", sourceType, resultType, analysis, chain.ExplicitOneTime, compilation)}, {executeArg});");
                 }
             }
             else
@@ -923,15 +1189,27 @@ public sealed class BindingGenerator : IIncrementalGenerator
 
             if (isAsync)
             {
+                var taskWrapper = asyncReturnsTask ? "Task" : "ValueTask";
+                var executeParamType = asyncHasCt
+                    ? $"global::System.Func<TInput, global::System.Threading.CancellationToken, global::System.Threading.Tasks.{taskWrapper}<TAsyncResult>>"
+                    : $"global::System.Func<TInput, global::System.Threading.Tasks.{taskWrapper}<TAsyncResult>>";
+                var executeArg = (asyncHasCt, asyncReturnsTask) switch
+                {
+                    (true, false) => "execute",
+                    (true, true) => "(input, ct) => new global::System.Threading.Tasks.ValueTask<TAsyncResult>(execute(input, ct))",
+                    (false, false) => "(input, _) => execute(input)",
+                    (false, true) => "(input, _) => new global::System.Threading.Tasks.ValueTask<TAsyncResult>(execute(input))"
+                };
+
                 if (isImplicitSource)
                 {
-                    sb.AppendLine($"        internal static global::Giral.AsyncBindingBuilder<TInput, TAsyncResult, TTargetVal> Intercept_{SitePlaceholder}<TSrc, TTargetVal, TInput, TAsyncResult>(this global::Giral.TargetBinding<TSrc, TTargetVal> target, global::System.Func<TSrc, TInput> selector, global::System.Func<TInput, global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<TAsyncResult>> execute)");
-                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitGenericSingleHopEndpoint("target.Source", "selector", analysis)}, execute);");
+                    sb.AppendLine($"        internal static global::Giral.AsyncBindingBuilder<TInput, TAsyncResult, TTargetVal> Intercept_{SitePlaceholder}<TSrc, TTargetVal, TInput, TAsyncResult>(this global::Giral.TargetBinding<TSrc, TTargetVal> target, global::System.Func<TSrc, TInput> selector, {executeParamType} execute)");
+                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitGenericSingleHopEndpoint("target.Source", "selector", analysis)}, {executeArg});");
                 }
                 else
                 {
-                    sb.AppendLine($"        internal static global::Giral.AsyncBindingBuilder<TInput, TAsyncResult, TTargetVal> Intercept_{SitePlaceholder}<TTargetVal, TSrc, TInput, TAsyncResult>(this global::Giral.TargetBinding<TTargetVal> target, TSrc source, global::System.Func<TSrc, TInput> selector, global::System.Func<TInput, global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<TAsyncResult>> execute)");
-                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitGenericSingleHopEndpoint("source", "selector", analysis)}, execute);");
+                    sb.AppendLine($"        internal static global::Giral.AsyncBindingBuilder<TInput, TAsyncResult, TTargetVal> Intercept_{SitePlaceholder}<TTargetVal, TSrc, TInput, TAsyncResult>(this global::Giral.TargetBinding<TTargetVal> target, TSrc source, global::System.Func<TSrc, TInput> selector, {executeParamType} execute)");
+                    sb.AppendLine($"            => target.CreateAsyncBuilder({EmitGenericSingleHopEndpoint("source", "selector", analysis)}, {executeArg});");
                 }
             }
             else
@@ -1152,6 +1430,16 @@ public sealed class BindingGenerator : IIncrementalGenerator
             var chain = analysis.Chains[0];
             if (chain.Steps.Count == 1)
             {
+                if (analysis.NativeProperty is { } nativeProp && IsAccessible(nativeProp.OwnerType, compilation))
+                {
+                    var ownerFull = nativeProp.OwnerType.ToDisplayString(FullTypeFormat);
+                    var propValFull = nativeProp.ValueType.ToDisplayString(FullTypeFormat);
+                    var endpointExpr = $"global::Giral.BindingEndpoint<{propValFull}>.ForNativeProperty(({ownerFull})(object){sourceExpr}, {ownerFull}.{nativeProp.FieldName}, readOnly: {BoolLiteral(!nativeProp.CanWrite)}, writeOnly: {BoolLiteral(!nativeProp.CanRead)})";
+                    if (!SymbolEqualityComparer.Default.Equals(nativeProp.ValueType, resultType))
+                        endpointExpr = $"(global::Giral.BindingEndpoint<{resultFull}>)(object){endpointExpr}";
+                    return endpointExpr;
+                }
+
                 var step = chain.Steps[0];
                 var propLiteral = Literal(step.Property.Name);
                 var rootGuard = sourceType.IsReferenceType
@@ -1369,6 +1657,28 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 }
             }
 
+            PropertyDefinitionInfo? nativeProp = null;
+            if (singleChain.Steps.Count == 1)
+            {
+                nativeProp = FindPropertyDefinition(leaf, compilation);
+            }
+
+            NativeSourcePropertyInfo? nativeSourceInfo = null;
+            if (nativeProp is { } propInfo)
+            {
+                var nativeCanRead = leaf.GetMethod is not null &&
+                                    compilation.IsSymbolAccessibleWithin(leaf.GetMethod, compilation.Assembly);
+                var nativeCanWrite = leaf.SetMethod is not null &&
+                                     !leaf.SetMethod.IsInitOnly &&
+                                     compilation.IsSymbolAccessibleWithin(leaf.SetMethod, compilation.Assembly);
+                nativeSourceInfo = new NativeSourcePropertyInfo(
+                    propInfo.OwnerType,
+                    propInfo.FieldName,
+                    propInfo.ValueType,
+                    nativeCanRead,
+                    nativeCanWrite);
+            }
+
             return new SourceAnalysis(
                 IsSinglePath: true,
                 IsSingleHop: singleChain.Steps.Count == 1,
@@ -1377,7 +1687,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 RequiresConcreteTypes: singleChain.Steps.Count > 1 || writable,
                 InaccessibleType: inaccessible,
                 ObserveWholeRoot: false,
-                Chains: [singleChain]);
+                Chains: [singleChain],
+                NativeProperty: nativeSourceInfo);
         }
 
         // General computed / multi-property expression: collect all chains rooted at paramSymbol or pattern aliases
@@ -1399,7 +1710,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
             RequiresConcreteTypes: chains.Count > 0,
             InaccessibleType: computedInaccessible,
             ObserveWholeRoot: observeWholeRoot,
-            Chains: chains);
+            Chains: chains,
+            NativeProperty: null);
     }
 
     private static void CollectPatternAliases(
@@ -1802,31 +2114,54 @@ public sealed class BindingGenerator : IIncrementalGenerator
             var unwrapped = UnwrapParentheses(recvExpr);
             var recvType = model.GetTypeInfo(unwrapped, ct).Type as INamedTypeSymbol;
             if (recvType is not null && !ContainsUnresolvedType(recvType) &&
-                recvType.OriginalDefinition.MetadataName == "BindingBuilder`2")
+                recvType.OriginalDefinition.MetadataName is "BindingBuilder`2" or "AsyncBindingBuilder`3")
                 return recvType;
 
             if (unwrapped is InvocationExpressionSyntax inner &&
                 inner.Expression is MemberAccessExpressionSyntax { Name: IdentifierNameSyntax id } &&
-                id.Identifier.ValueText == "From")
+                id.Identifier.ValueText is "From" or "FromAsync")
             {
                 var innerInfo = model.GetSymbolInfo(inner, ct);
                 var innerMethod = innerInfo.Symbol as IMethodSymbol ??
                                   innerInfo.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault(m =>
                                       m.OriginalDefinition.ContainingNamespace?.ToDisplayString() == "Giral" &&
-                                      m.Name == "From");
+                                      m.Name is "From" or "FromAsync");
                 if (innerMethod is not null)
                 {
                     var isImplicit = innerMethod.ContainingType.OriginalDefinition.MetadataName == "TargetBinding`2";
-                    var srcVal = innerMethod.TypeArguments[isImplicit ? 0 : 1];
                     var tgtVal = ResolveTargetBindingValueType(inner, innerMethod, model, blueprintLookup, ct);
-                    var builderDef = model.Compilation.GetTypeByMetadataName("Giral.BindingBuilder`2");
-                    if (builderDef is not null && !ContainsUnresolvedType(srcVal) && !ContainsUnresolvedType(tgtVal))
-                        return builderDef.Construct(srcVal, tgtVal);
+                    if (id.Identifier.ValueText == "From")
+                    {
+                        var srcVal = innerMethod.TypeArguments[isImplicit ? 0 : 1];
+                        var builderDef = model.Compilation.GetTypeByMetadataName("Giral.BindingBuilder`2");
+                        if (builderDef is not null && !ContainsUnresolvedType(srcVal) && !ContainsUnresolvedType(tgtVal))
+                            return builderDef.Construct(srcVal, tgtVal);
+                    }
+                    else
+                    {
+                        ITypeSymbol srcVal;
+                        ITypeSymbol resVal;
+                        if (innerMethod.Parameters.Length == 1)
+                        {
+                            srcVal = model.Compilation.GetSpecialType(SpecialType.System_Boolean);
+                            resVal = innerMethod.TypeArguments[0];
+                        }
+                        else
+                        {
+                            srcVal = innerMethod.TypeArguments[isImplicit ? 0 : 1];
+                            resVal = innerMethod.TypeArguments[isImplicit ? 1 : 2];
+                        }
+                        var builderDef = model.Compilation.GetTypeByMetadataName("Giral.AsyncBindingBuilder`3");
+                        if (builderDef is not null && !ContainsUnresolvedType(srcVal) && !ContainsUnresolvedType(resVal) && !ContainsUnresolvedType(tgtVal))
+                            return builderDef.Construct(srcVal, resVal, tgtVal);
+                    }
                 }
             }
             current = unwrapped;
         }
-        return null;
+        return validationInvocation.Expression is MemberAccessExpressionSyntax ma
+            ? ResolveFluentBuilderType(ma.Expression, model, blueprintLookup, ct)
+            : null;
     }
 
     private static INamedTypeSymbol ComputeTargetBindingReturnType(
@@ -1835,7 +2170,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
         Compilation compilation)
     {
         var containingMeta = bindMethod.ContainingType.OriginalDefinition.MetadataName;
-        if (containingMeta is "View`2" or "BindingScope`1")
+        if (containingMeta is "View`2" or "BindingScope`1" or "ItemContext`1")
         {
             var vmType = bindMethod.ContainingType.TypeArguments[containingMeta == "View`2" ? 1 : 0];
             return compilation.GetTypeByMetadataName("Giral.TargetBinding`2")!.Construct(vmType, targetValType);
@@ -2084,10 +2419,54 @@ public sealed class BindingGenerator : IIncrementalGenerator
         None,
         BindTarget,
         ValidationTo,
+        ValidatingTo,
+        LoadingTo,
+        ErrorTo,
         SourceSingle,
         SourceAsync,
         SourceMulti2,
         SourceMulti3
+    }
+
+    private enum TargetFeedbackKind
+    {
+        None,
+        ValidationTo,
+        ValidatingTo,
+        LoadingTo,
+        ErrorTo
+    }
+
+    private readonly struct AsyncExecuteInfo
+    {
+        public AsyncExecuteInfo(ITypeSymbol resultType, bool hasCancellationToken, bool returnsTask)
+        {
+            ResultType = resultType;
+            HasCancellationToken = hasCancellationToken;
+            ReturnsTask = returnsTask;
+        }
+
+        public ITypeSymbol ResultType { get; }
+        public bool HasCancellationToken { get; }
+        public bool ReturnsTask { get; }
+    }
+
+    private readonly struct NativeSourcePropertyInfo
+    {
+        public NativeSourcePropertyInfo(INamedTypeSymbol ownerType, string fieldName, ITypeSymbol valueType, bool canRead, bool canWrite)
+        {
+            OwnerType = ownerType;
+            FieldName = fieldName;
+            ValueType = valueType;
+            CanRead = canRead;
+            CanWrite = canWrite;
+        }
+
+        public INamedTypeSymbol OwnerType { get; }
+        public string FieldName { get; }
+        public ITypeSymbol ValueType { get; }
+        public bool CanRead { get; }
+        public bool CanWrite { get; }
     }
 
     private readonly struct PropertyDefinitionInfo
@@ -2156,7 +2535,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
             bool RequiresConcreteTypes,
             ITypeSymbol? InaccessibleType,
             bool ObserveWholeRoot,
-            List<PropertyChain> Chains)
+            List<PropertyChain> Chains,
+            NativeSourcePropertyInfo? NativeProperty)
         {
             this.IsSinglePath = IsSinglePath;
             this.IsSingleHop = IsSingleHop;
@@ -2166,6 +2546,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
             this.InaccessibleType = InaccessibleType;
             this.ObserveWholeRoot = ObserveWholeRoot;
             this.Chains = Chains;
+            this.NativeProperty = NativeProperty;
         }
 
         public bool IsSinglePath { get; }
@@ -2176,6 +2557,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
         public ITypeSymbol? InaccessibleType { get; }
         public bool ObserveWholeRoot { get; }
         public List<PropertyChain> Chains { get; }
+        public NativeSourcePropertyInfo? NativeProperty { get; }
     }
 
     private sealed class SiteItem

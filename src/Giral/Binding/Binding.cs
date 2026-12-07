@@ -72,6 +72,14 @@ public static class Binding
             throw new ArgumentException("Two-way and one-way-to-source bindings require a writable source and a reverse converter unless the endpoint types are identical.", nameof(options));
         if (options.Mode is BindingMode.OneWay or BindingMode.TwoWay or BindingMode.OneTime && target.Write is null)
             throw new ArgumentException("The selected binding mode requires a writable target.", nameof(target));
+        if (options.SourceDebounce < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "SourceDebounce cannot be negative.");
+        if (options.SourceThrottle < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "SourceThrottle cannot be negative.");
+        if (options.SourceDebounce > TimeSpan.Zero && options.SourceThrottle > TimeSpan.Zero)
+            throw new ArgumentException("SourceDebounce and SourceThrottle cannot both be enabled.", nameof(options));
+        if (options.ValidationDebounce < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "ValidationDebounce cannot be negative.");
 
         var handle = new BindingHandle<TSource, TTarget>(lifetime, dispatcher, source, target, options);
         handle.Start();
@@ -115,6 +123,8 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
     private IDisposable? sourceSubscription;
     private IDisposable? targetSubscription;
     private IDisposable? lifetimeRegistration;
+    private ScopedCoalescer<long>? sourceCoalescer;
+    private ScopedOperation<AsyncValidationRequest, AsyncValidationOutcome>? asyncValidation;
     private long generation = 1;
     private long nextSequence;
     private long latestEventSeq;
@@ -130,6 +140,17 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
     private TTarget? lastWrittenTarget;
     private bool suppressTargetNotify;
     private int executionDepth;
+    private bool isValidating;
+
+    private readonly record struct AsyncValidationRequest(
+        TSource Value,
+        long Sequence,
+        long Token,
+        bool CommitToSource);
+
+    private readonly record struct AsyncValidationOutcome(
+        AsyncValidationRequest Request,
+        string? Error);
 
     internal BindingHandle(LifetimeScope lifetime, IUiDispatcher dispatcher, BindingEndpoint<TSource> source,
         BindingEndpoint<TTarget> target, BindingOptions<TSource, TTarget> options)
@@ -146,7 +167,28 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
         try
         {
             lifetimeRegistration = lifetime!.OnRetire(Dispose);
-            switch (options!.Mode)
+            if (options!.SourceDebounce > TimeSpan.Zero)
+                sourceCoalescer = ScopedScheduler.Debounce<long>(lifetime, dispatcher, options.SourceDebounce, OnCoalescedSource);
+            else if (options.SourceThrottle > TimeSpan.Zero)
+                sourceCoalescer = ScopedScheduler.Throttle<long>(lifetime, dispatcher, options.SourceThrottle, OnCoalescedSource);
+
+            if (options.ValidateAsync is not null)
+            {
+                asyncValidation = new ScopedOperation<AsyncValidationRequest, AsyncValidationOutcome>(
+                    lifetime,
+                    dispatcher,
+                    ExecuteAsyncValidationAsync,
+                    PublishAsyncValidation,
+                    OperationPolicy.LatestWins,
+                    ResultOwnership.Shared,
+                    null,
+                    options.ValidationDebounce,
+                    TimeSpan.Zero,
+                    null,
+                    ErrorSubsystem.Binding);
+            }
+
+            switch (options.Mode)
             {
                 case BindingMode.OneWay:
                     sourceSubscription = source!.Subscribe?.Invoke(NotifySourceChanged);
@@ -238,33 +280,57 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
         }
 
         long token;
+        long seq = 0;
         var schedulePump = false;
+        ScopedCoalescer<long>? coalescer = null;
         LifetimeScope? currentLifetime;
         lock (gate)
         {
             if (disposed || lifetime?.IsActive != true || options is null) return;
             if (options.Mode is not (BindingMode.OneWay or BindingMode.TwoWay)) return;
 
-            var seq = ++nextSequence;
+            seq = ++nextSequence;
             latestEventSeq = seq;
             latestSourceEventSeq = seq;
-
-            // Replace an immediately preceding un-interleaved ToTarget entry so bursty
-            // background updates stay O(1) while preserving order relative to target edits.
-            if (!TryReplaceTrailingToTarget(seq))
-                pending.Add(new PendingOperation(OperationKind.ToTarget, seq, false, default, null));
-
-            if (!pumpScheduled)
-            {
-                pumpScheduled = true;
-                schedulePump = true;
-            }
+            coalescer = sourceCoalescer;
             token = generation;
             currentLifetime = lifetime;
+
+            if (coalescer is null)
+            {
+                // Replace an immediately preceding un-interleaved ToTarget entry so bursty
+                // background updates stay O(1) while preserving order relative to target edits.
+                if (!TryReplaceTrailingToTarget(seq))
+                    pending.Add(new PendingOperation(OperationKind.ToTarget, seq, false, default, null));
+
+                if (!pumpScheduled)
+                {
+                    pumpScheduled = true;
+                    schedulePump = true;
+                }
+            }
+        }
+
+        if (coalescer is not null)
+        {
+            coalescer.Publish(seq);
+            return;
         }
 
         if (schedulePump)
             PostPump(token, currentLifetime);
+    }
+
+    private void OnCoalescedSource(long seq)
+    {
+        long token;
+        lock (gate)
+        {
+            if (disposed || lifetime?.IsActive != true || options is null) return;
+            if (latestEventSeq > seq) return;
+            token = generation;
+        }
+        ExecuteToTarget(seq, token, fromQueue: true, throwOnError: false);
     }
 
     private bool TryReplaceTrailingToTarget(long seq)
@@ -485,26 +551,40 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
 
             if (conversionError is not null)
             {
+                CancelAsyncValidation(currentOptions, currentLifetime);
                 InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(conversionError));
-            }
-            else if (currentOptions.Validate is not null)
-            {
-                string? validationError;
-                try
-                {
-                    validationError = currentOptions.Validate(input);
-                }
-                catch (Exception ex)
-                {
-                    if (throwOnError) throw;
-                    HandleTargetFailure(currentOptions, currentLifetime, ex, throwOnError: false);
-                    return;
-                }
-                InvokeValidationChanged(currentOptions, currentLifetime, validationError);
             }
             else
             {
-                InvokeValidationChanged(currentOptions, currentLifetime, null);
+                string? validationError = null;
+                if (currentOptions.Validate is not null)
+                {
+                    try
+                    {
+                        validationError = currentOptions.Validate(input);
+                    }
+                    catch (Exception ex)
+                    {
+                        CancelAsyncValidation(currentOptions, currentLifetime);
+                        if (throwOnError) throw;
+                        HandleTargetFailure(currentOptions, currentLifetime, ex, throwOnError: false);
+                        return;
+                    }
+                }
+
+                if (validationError is not null)
+                {
+                    CancelAsyncValidation(currentOptions, currentLifetime);
+                    InvokeValidationChanged(currentOptions, currentLifetime, validationError);
+                }
+                else if (currentOptions.ValidateAsync is not null)
+                {
+                    StartAsyncValidation(new AsyncValidationRequest(input, seq, token, CommitToSource: false), currentOptions, currentLifetime, throwOnError);
+                }
+                else
+                {
+                    InvokeValidationChanged(currentOptions, currentLifetime, null);
+                }
             }
         }
         finally
@@ -573,6 +653,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
             }
             catch (Exception ex)
             {
+                CancelAsyncValidation(currentOptions, currentLifetime);
                 HandleSourceRejection(currentOptions, currentLifetime, ex, throwOnErrorWhenUnhandled);
                 return;
             }
@@ -588,119 +669,296 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
                 }
                 catch (Exception ex)
                 {
+                    CancelAsyncValidation(currentOptions, currentLifetime);
                     HandleSourceRejection(currentOptions, currentLifetime, ex, throwOnErrorWhenUnhandled);
                     return;
                 }
 
-                InvokeValidationChanged(currentOptions, currentLifetime, validationError);
-                if (validationError is not null || !IsCurrent(token) || IsSourceSuperseded(op.Sequence))
+                if (validationError is not null)
+                {
+                    CancelAsyncValidation(currentOptions, currentLifetime);
+                    InvokeValidationChanged(currentOptions, currentLifetime, validationError);
                     return;
-            }
-
-            var previousWriteThread = activeSourceWriteThreadId;
-            activeSourceWriteThreadId = Environment.CurrentManagedThreadId;
-            try
-            {
-                currentSource.Write!(converted);
-            }
-            catch (Exception ex)
-            {
-                HandleSourceRejection(currentOptions, currentLifetime, ex, throwOnErrorWhenUnhandled);
-                return;
-            }
-            finally
-            {
-                activeSourceWriteThreadId = previousWriteThread;
-            }
-
-            if (!IsCurrent(token)) return;
-
-            if (currentOptions.Validate is null)
-                InvokeValidationChanged(currentOptions, currentLifetime, null);
-
-            if (currentOptions.Mode != BindingMode.TwoWay || IsSuperseded(op.Sequence))
-                return;
-
-            TSource canonical;
-            bool hasCanonical;
-            try
-            {
-                if (currentSource.TryRead is { } tryRead)
-                    hasCanonical = tryRead(out canonical);
-                else
-                {
-                    canonical = currentSource.Read();
-                    hasCanonical = true;
                 }
+
+                if (currentOptions.ValidateAsync is null)
+                    InvokeValidationChanged(currentOptions, currentLifetime, null);
             }
-            catch (Exception ex)
+
+            if (!IsCurrent(token) || IsSourceSuperseded(op.Sequence))
+                return;
+
+            if (currentOptions.ValidateAsync is not null)
             {
-                ReportUnhandled(currentLifetime, ex, "UpdateSource");
+                StartAsyncValidation(
+                    new AsyncValidationRequest(converted, op.Sequence, token, CommitToSource: true),
+                    currentOptions,
+                    currentLifetime,
+                    throwOnErrorWhenUnhandled);
                 return;
             }
 
-            if (!IsCurrent(token) || IsSuperseded(op.Sequence)) return;
-
-            if (!EqualityComparer<TSource>.Default.Equals(canonical, converted) && currentOptions.Validate is not null)
-            {
-                try
-                {
-                    InvokeValidationChanged(currentOptions, currentLifetime, currentOptions.Validate(canonical));
-                }
-                catch (Exception ex)
-                {
-                    if (currentOptions.ValidationChanged is not null)
-                        InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(ex));
-                    else
-                        ReportUnhandled(currentLifetime, ex, "Validate");
-                }
-                if (!IsCurrent(token) || IsSuperseded(op.Sequence)) return;
-            }
-
-            if (!TryConvertToTarget(currentOptions, canonical, hasCanonical, out var canonicalTarget, out var reconcileError))
-            {
-                HandleTargetFailure(currentOptions, currentLifetime, reconcileError!, throwOnError: false);
-                return;
-            }
-
-            if (reconcileError is not null)
-                InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(reconcileError));
-
-            TTarget currentTargetValue;
-            try
-            {
-                currentTargetValue = currentTarget.Read();
-            }
-            catch (Exception ex)
-            {
-                ReportUnhandled(currentLifetime, ex, "UpdateSource");
-                return;
-            }
-
-            if (!IsCurrent(token) || IsSuperseded(op.Sequence)) return;
-
-            if (!EqualityComparer<TTarget>.Default.Equals(canonicalTarget, currentTargetValue))
-            {
-                var previousSuppress = suppressTargetNotify;
-                suppressTargetNotify = true;
-                try
-                {
-                    currentTarget.Write!(canonicalTarget);
-                }
-                catch (Exception ex)
-                {
-                    ReportUnhandled(currentLifetime, ex, "UpdateSource");
-                }
-                finally
-                {
-                    suppressTargetNotify = previousSuppress;
-                }
-            }
+            CommitAndReconcileSource(converted, op.Sequence, token, currentSource, currentTarget, currentOptions, currentLifetime, throwOnErrorWhenUnhandled);
         }
         finally
         {
             executionDepth--;
         }
+    }
+
+    private void CommitAndReconcileSource(
+        TSource converted,
+        long sequence,
+        long token,
+        BindingEndpoint<TSource> currentSource,
+        BindingEndpoint<TTarget> currentTarget,
+        BindingOptions<TSource, TTarget> currentOptions,
+        LifetimeScope currentLifetime,
+        bool throwOnErrorWhenUnhandled)
+    {
+        var previousWriteThread = activeSourceWriteThreadId;
+        activeSourceWriteThreadId = Environment.CurrentManagedThreadId;
+        try
+        {
+            currentSource.Write!(converted);
+        }
+        catch (Exception ex)
+        {
+            HandleSourceRejection(currentOptions, currentLifetime, ex, throwOnErrorWhenUnhandled);
+            return;
+        }
+        finally
+        {
+            activeSourceWriteThreadId = previousWriteThread;
+        }
+
+        if (!IsCurrent(token)) return;
+
+        if (currentOptions.Validate is null && currentOptions.ValidateAsync is null)
+            InvokeValidationChanged(currentOptions, currentLifetime, null);
+
+        if (currentOptions.Mode != BindingMode.TwoWay || IsSuperseded(sequence))
+            return;
+
+        TSource canonical;
+        bool hasCanonical;
+        try
+        {
+            if (currentSource.TryRead is { } tryRead)
+                hasCanonical = tryRead(out canonical);
+            else
+            {
+                canonical = currentSource.Read();
+                hasCanonical = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            ReportUnhandled(currentLifetime, ex, "UpdateSource");
+            return;
+        }
+
+        if (!IsCurrent(token) || IsSuperseded(sequence)) return;
+
+        if (!EqualityComparer<TSource>.Default.Equals(canonical, converted) && currentOptions.Validate is not null)
+        {
+            try
+            {
+                InvokeValidationChanged(currentOptions, currentLifetime, currentOptions.Validate(canonical));
+            }
+            catch (Exception ex)
+            {
+                if (currentOptions.ValidationChanged is not null)
+                    InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(ex));
+                else
+                    ReportUnhandled(currentLifetime, ex, "Validate");
+            }
+            if (!IsCurrent(token) || IsSuperseded(sequence)) return;
+        }
+
+        if (!TryConvertToTarget(currentOptions, canonical, hasCanonical, out var canonicalTarget, out var reconcileError))
+        {
+            HandleTargetFailure(currentOptions, currentLifetime, reconcileError!, throwOnError: false);
+            return;
+        }
+
+        if (reconcileError is not null)
+            InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(reconcileError));
+
+        TTarget currentTargetValue;
+        try
+        {
+            currentTargetValue = currentTarget.Read();
+        }
+        catch (Exception ex)
+        {
+            ReportUnhandled(currentLifetime, ex, "UpdateSource");
+            return;
+        }
+
+        if (!IsCurrent(token) || IsSuperseded(sequence)) return;
+
+        if (!EqualityComparer<TTarget>.Default.Equals(canonicalTarget, currentTargetValue))
+        {
+            var previousSuppress = suppressTargetNotify;
+            suppressTargetNotify = true;
+            try
+            {
+                currentTarget.Write!(canonicalTarget);
+            }
+            catch (Exception ex)
+            {
+                ReportUnhandled(currentLifetime, ex, "UpdateSource");
+            }
+            finally
+            {
+                suppressTargetNotify = previousSuppress;
+            }
+        }
+    }
+
+    private void StartAsyncValidation(
+        AsyncValidationRequest request,
+        BindingOptions<TSource, TTarget> currentOptions,
+        LifetimeScope currentLifetime,
+        bool throwOnError)
+    {
+        if (asyncValidation is null)
+            return;
+
+        if (currentOptions.ValidationDebounce > TimeSpan.Zero)
+            asyncValidation.Cancel();
+
+        var runTask = asyncValidation.RunAsync(request);
+        if (runTask.IsCompletedSuccessfully)
+            return;
+
+        if (runTask.IsFaulted)
+        {
+            SetValidating(currentOptions, currentLifetime, false);
+            var error = runTask.Exception?.InnerException ?? runTask.Exception!;
+            if (throwOnError && currentOptions.ValidationChanged is null)
+                throw error;
+            HandleAsyncValidationError(currentOptions, currentLifetime, error);
+            return;
+        }
+
+        SetValidating(currentOptions, currentLifetime, true);
+        _ = ObserveAsyncValidationAsync(runTask, request, currentOptions, currentLifetime);
+    }
+
+    private async ValueTask<AsyncValidationOutcome> ExecuteAsyncValidationAsync(AsyncValidationRequest request, CancellationToken ct)
+    {
+        BindingOptions<TSource, TTarget>? currentOptions;
+        lock (gate)
+        {
+            if (disposed || request.Token != generation || lifetime?.IsActive != true)
+                return new AsyncValidationOutcome(request, null);
+            currentOptions = options;
+        }
+
+        if (currentOptions?.ValidateAsync is not { } validateAsync)
+            return new AsyncValidationOutcome(request, null);
+
+        var error = await validateAsync(request.Value, ct);
+        return new AsyncValidationOutcome(request, error);
+    }
+
+    private void PublishAsyncValidation(AsyncValidationOutcome outcome) =>
+        CompleteAsyncValidation(outcome.Request, outcome.Error);
+
+    private void CompleteAsyncValidation(AsyncValidationRequest request, string? error)
+    {
+        BindingEndpoint<TSource>? currentSource;
+        BindingEndpoint<TTarget>? currentTarget;
+        BindingOptions<TSource, TTarget>? currentOptions;
+        LifetimeScope? currentLifetime;
+        lock (gate)
+        {
+            if (disposed || request.Token != generation || lifetime?.IsActive != true || options is null)
+                return;
+            if (latestEventSeq > request.Sequence)
+                return;
+            currentSource = source;
+            currentTarget = target;
+            currentOptions = options;
+            currentLifetime = lifetime;
+        }
+
+        if (currentSource is null || currentTarget is null)
+            return;
+
+        SetValidating(currentOptions, currentLifetime, false);
+        InvokeValidationChanged(currentOptions, currentLifetime, error);
+        if (error is not null || !request.CommitToSource)
+            return;
+
+        if (!IsCurrent(request.Token) || IsSuperseded(request.Sequence))
+            return;
+
+        CommitAndReconcileSource(
+            request.Value,
+            request.Sequence,
+            request.Token,
+            currentSource,
+            currentTarget,
+            currentOptions,
+            currentLifetime,
+            throwOnErrorWhenUnhandled: false);
+    }
+
+    private async Task ObserveAsyncValidationAsync(
+        Task<OperationDisposition> runTask,
+        AsyncValidationRequest request,
+        BindingOptions<TSource, TTarget> currentOptions,
+        LifetimeScope currentLifetime)
+    {
+        try
+        {
+            var disposition = await runTask.ConfigureAwait(true);
+            if (disposition == OperationDisposition.Cancelled &&
+                IsCurrent(request.Token) &&
+                asyncValidation?.ActiveCount == 0)
+            {
+                SetValidating(currentOptions, currentLifetime, false);
+            }
+        }
+        catch (Exception error)
+        {
+            if (IsCurrent(request.Token))
+            {
+                SetValidating(currentOptions, currentLifetime, false);
+                HandleAsyncValidationError(currentOptions, currentLifetime, error);
+            }
+        }
+    }
+
+    private void HandleAsyncValidationError(
+        BindingOptions<TSource, TTarget> currentOptions,
+        LifetimeScope currentLifetime,
+        Exception error)
+    {
+        if (currentOptions.ValidationChanged is not null)
+            InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(error));
+        else
+            ReportUnhandled(currentLifetime, error, "ValidateAsync");
+    }
+
+    private void CancelAsyncValidation(BindingOptions<TSource, TTarget> currentOptions, LifetimeScope currentLifetime)
+    {
+        asyncValidation?.Cancel();
+        SetValidating(currentOptions, currentLifetime, false);
+    }
+
+    private void SetValidating(BindingOptions<TSource, TTarget> currentOptions, LifetimeScope currentLifetime, bool value)
+    {
+        if (isValidating == value)
+            return;
+        isValidating = value;
+        if (currentOptions.ValidatingChanged is not { } handler)
+            return;
+        try { handler(value); }
+        catch (Exception ex) { ReportUnhandled(currentLifetime, ex, "ValidatingChanged"); }
     }
 
     private static bool TryConvertToTarget(
@@ -824,6 +1082,8 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
         IDisposable? sourceToken;
         IDisposable? targetToken;
         IDisposable? ownerToken;
+        ScopedCoalescer<long>? coalescer;
+        ScopedOperation<AsyncValidationRequest, AsyncValidationOutcome>? validationOp;
         lock (gate)
         {
             if (disposed) return;
@@ -839,11 +1099,22 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
             sourceToken = sourceSubscription;
             targetToken = targetSubscription;
             ownerToken = lifetimeRegistration;
+            coalescer = sourceCoalescer;
+            validationOp = asyncValidation;
             sourceSubscription = targetSubscription = lifetimeRegistration = null;
+            sourceCoalescer = null;
+            asyncValidation = null;
         }
+        isValidating = false;
         hasLastWrittenTarget = false;
         lastWrittenTarget = default;
         List<Exception>? errors = null;
+        if (validationOp is not null)
+        {
+            try { validationOp.Cancel(); }
+            catch (Exception error) { (errors ??= []).Add(error); }
+        }
+        DisposeOne(coalescer, ref errors);
         DisposeOne(sourceToken, ref errors);
         DisposeOne(targetToken, ref errors);
         DisposeOne(ownerToken, ref errors);
