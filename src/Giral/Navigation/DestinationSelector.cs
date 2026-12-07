@@ -153,7 +153,7 @@ public sealed class DestinationSelector : IAsyncDisposable
                         ownerContext.Dispatcher.VerifyAccess();
                     }
                 }
-                catch (Exception cleanupFailure) { hostLifetime.Report(cleanupFailure); }
+                catch (Exception cleanupFailure) { hostLifetime.Report(cleanupFailure, ErrorSubsystem.Navigation, "SelectCleanup", ErrorPhase.Teardown); }
                 if (previous is not null && !retired && hostLifetime.IsActive)
                 {
                     try
@@ -170,7 +170,7 @@ public sealed class DestinationSelector : IAsyncDisposable
                     }
                     catch (Exception restoreFailure)
                     {
-                        hostLifetime.Report(restoreFailure);
+                        hostLifetime.Report(restoreFailure, ErrorSubsystem.Navigation, "Restore", ErrorPhase.Execution);
                     }
                 }
                 current = previous;
@@ -271,19 +271,14 @@ public sealed class DestinationSelector : IAsyncDisposable
             if (activationAttempted && view is not null)
             {
                 try { view.Deactivate(); }
-                catch (Exception cleanupFailure) { hostLifetime.Report(cleanupFailure); }
+                catch (Exception cleanupFailure) { hostLifetime.Report(cleanupFailure, ErrorSubsystem.View, "Deactivate", ErrorPhase.Teardown); }
             }
             if (root is not null && ReferenceEquals(root.Parent, destination.Page.Slot))
                 destination.Page.Slot.Remove(root);
-            lifetime.Retire();
+            lifetime.RetireSupervised();
             if (!lifetime.IsExecutingWithin())
             {
-                try { await lifetime.DisposeAsync(); }
-                finally
-                {
-                    if (view is not null)
-                        await view.DisposeAsync();
-                }
+                await DrainRetiredViewAsync(view, lifetime);
             }
             else
             {
@@ -308,17 +303,17 @@ public sealed class DestinationSelector : IAsyncDisposable
         {
             destination.Activated = false;
             try { view.Deactivate(); }
-            catch (Exception ex) { hostLifetime.Report(ex); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.View, "Deactivate", ErrorPhase.Teardown); }
         }
         if (root is not null && ReferenceEquals(root.Parent, destination.Page.Slot))
         {
             try { destination.Page.Slot.Remove(root); }
-            catch (Exception ex) { hostLifetime.Report(ex); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Navigation, "DetachDestination", ErrorPhase.Teardown); }
         }
         if (lifetime is not null)
         {
-            try { lifetime.Retire(); }
-            catch (Exception ex) { hostLifetime.Report(ex); }
+            try { lifetime.RetireSupervised(); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Lifetime, "RetireDestination", ErrorPhase.Teardown); }
         }
 
         TrackRetirement(DrainRetiredViewAsync(view, lifetime));
@@ -335,6 +330,7 @@ public sealed class DestinationSelector : IAsyncDisposable
         var lifetime = destination.Lifetime;
         destination.Lifetime = null;
         List<Exception>? failures = null;
+        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
         if (destination.Activated)
         {
             destination.Activated = false;
@@ -343,12 +339,20 @@ public sealed class DestinationSelector : IAsyncDisposable
                 view.Deactivate();
                 ownerContext.Dispatcher.VerifyAccess();
             }
-            catch (Exception ex) { (failures ??= []).Add(ex); }
+            catch (Exception ex)
+            {
+                if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                    (failures ??= []).Add(novel);
+            }
         }
         if (root is not null && ReferenceEquals(root.Parent, destination.Page.Slot))
         {
             try { destination.Page.Slot.Remove(root); }
-            catch (Exception ex) { (failures ??= []).Add(ex); }
+            catch (Exception ex)
+            {
+                if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                    (failures ??= []).Add(novel);
+            }
         }
         if (lifetime is not null)
         {
@@ -357,14 +361,22 @@ public sealed class DestinationSelector : IAsyncDisposable
                 await lifetime.WaitForCompletionAsync();
                 ownerContext.Dispatcher.VerifyAccess();
             }
-            catch (Exception ex) { (failures ??= []).Add(ex); }
+            catch (Exception ex)
+            {
+                if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                    (failures ??= []).Add(novel);
+            }
         }
         try
         {
             await view.DisposeAsync();
             ownerContext.Dispatcher.VerifyAccess();
         }
-        catch (Exception ex) { (failures ??= []).Add(ex); }
+        catch (Exception ex)
+        {
+            if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                (failures ??= []).Add(novel);
+        }
         if (failures is { Count: 1 }) throw failures[0];
         if (failures is { Count: > 1 }) throw new AggregateException(failures);
     }
@@ -372,6 +384,7 @@ public sealed class DestinationSelector : IAsyncDisposable
     private async Task DrainRetiredViewAsync(IManagedView? view, LifetimeScope? lifetime)
     {
         List<Exception>? failures = null;
+        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
         if (lifetime is not null)
         {
             try
@@ -379,7 +392,11 @@ public sealed class DestinationSelector : IAsyncDisposable
                 await lifetime.WaitForCompletionAsync();
                 ownerContext.Dispatcher.VerifyAccess();
             }
-            catch (Exception ex) { (failures ??= []).Add(ex); }
+            catch (Exception ex)
+            {
+                if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                    (failures ??= []).Add(novel);
+            }
         }
         if (view is not null)
         {
@@ -388,7 +405,11 @@ public sealed class DestinationSelector : IAsyncDisposable
                 await view.DisposeAsync();
                 ownerContext.Dispatcher.VerifyAccess();
             }
-            catch (Exception ex) { (failures ??= []).Add(ex); }
+            catch (Exception ex)
+            {
+                if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                    (failures ??= []).Add(novel);
+            }
         }
         if (failures is { Count: 1 }) throw failures[0];
         if (failures is { Count: > 1 }) throw new AggregateException(failures);
@@ -399,7 +420,7 @@ public sealed class DestinationSelector : IAsyncDisposable
         retiringWork.RemoveAll(static t => t.IsCompletedSuccessfully);
         if (task.IsCompletedSuccessfully)
             return;
-        retiringWork.Add(ObserveRetirementAsync(task));
+        retiringWork.Add(hostLifetime.IsActive ? ObserveRetirementAsync(task) : task);
     }
 
     private async Task ObserveRetirementAsync(Task task)
@@ -412,7 +433,7 @@ public sealed class DestinationSelector : IAsyncDisposable
         {
             if (releasingHost)
                 throw;
-            hostLifetime.Report(ex);
+            hostLifetime.Report(ex, ErrorSubsystem.Navigation, "RetireDestination", ErrorPhase.Teardown);
         }
     }
 
@@ -427,8 +448,7 @@ public sealed class DestinationSelector : IAsyncDisposable
                 return;
             try { await SelectAsync(id, cancellationToken); }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-            catch (Exception ex) { hostLifetime.Report(ex); }
-        });
+        }, ErrorSubsystem.Navigation, "NativeSelect");
     }
 
     private void RestoreCurrentPage(Destination previous)

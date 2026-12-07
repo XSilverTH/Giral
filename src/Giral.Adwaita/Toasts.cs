@@ -47,15 +47,19 @@ public sealed class Toasts : IDisposable
             return;
         context.Dispatcher.VerifyAccess();
         disposed = true;
-        release.Dispose();
+        List<Exception>? errors = null;
+        try { release.Dispose(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
 
         foreach (var (toast, relay) in outstanding.ToArray())
         {
             relay.Detach();
-            toast.OnDismissed -= relay.Dismissed;
-            toast.Dismiss();
+            try { toast.OnDismissed -= relay.Dismissed; } catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { toast.Dismiss(); } catch (Exception ex) { (errors ??= []).Add(ex); }
         }
         outstanding.Clear();
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
     private void OnDismissed(Adw.Toast toast) => outstanding.Remove(toast);
@@ -68,10 +72,23 @@ public sealed class Toasts : IDisposable
         internal void Dismissed(Adw.Toast sender, EventArgs args)
         {
             var currentOwner = Volatile.Read(ref owner);
-            if (currentOwner is not null && ReferenceEquals(sender, toast))
-                currentOwner.OnDismissed(sender);
-            sender.OnDismissed -= Dismissed;
-            Detach();
+            try
+            {
+                if (currentOwner is not null && ReferenceEquals(sender, toast))
+                    currentOwner.OnDismissed(sender);
+                sender.OnDismissed -= Dismissed;
+            }
+            catch (Exception ex)
+            {
+                if (currentOwner is not null)
+                    currentOwner.context.Lifetime.Report(ex, ErrorSubsystem.Desktop, "ToastDismissed");
+                else
+                    ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Desktop, "ToastDismissed");
+            }
+            finally
+            {
+                Detach();
+            }
         }
 
 

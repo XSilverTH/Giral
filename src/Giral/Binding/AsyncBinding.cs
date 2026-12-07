@@ -33,7 +33,11 @@ public static class AsyncBinding
         }
         catch
         {
-            binding?.Dispose();
+            try { binding?.Dispose(); }
+            catch (Exception cleanupError)
+            {
+                scope.Report(cleanupError, ErrorSubsystem.Binding, "Cleanup", ErrorPhase.Teardown);
+            }
             if (scope.IsActive)
                 scope.Retire();
             throw;
@@ -67,7 +71,7 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
         this.releaseUndelivered = releaseUndelivered;
         operation = new(scope, dispatcher,
             async (request, token) => (await execute(request.Input, token), request.Revision),
-            Publish, OperationPolicy.LatestWins, response => releaseUndelivered?.Invoke(response.Result));
+            Publish, OperationPolicy.LatestWins, response => releaseUndelivered?.Invoke(response.Result), ErrorSubsystem.Binding);
     }
 
     internal void Start()
@@ -83,7 +87,7 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
             }
             subscription = token;
         }
-        Refresh();
+        Refresh(throwOnReadError: true);
     }
 
     private void QueueRefresh()
@@ -102,8 +106,14 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
         }
         catch (Exception error)
         {
-            lock (gate) queued = false;
-            scope.Report(error);
+            var shouldReport = false;
+            lock (gate)
+            {
+                queued = false;
+                shouldReport = !disposed && scope.IsActive;
+            }
+            if (shouldReport)
+                scope.Report(error, ErrorSubsystem.Binding, "QueueRefresh");
         }
     }
 
@@ -114,10 +124,10 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
             queued = false;
             if (disposed || !scope.IsActive) return;
         }
-        Refresh();
+        Refresh(throwOnReadError: false);
     }
 
-    private void Refresh()
+    private void Refresh(bool throwOnReadError)
     {
         if (!dispatcher.CheckAccess())
         {
@@ -135,17 +145,29 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
         }
         if (current is null) return;
 
+        TInput input;
         try
         {
-            var input = current.Read();
-            scope.Run(async cancellationToken =>
-            {
-                await operation.RunAsync((input, version), cancellationToken);
-            });
+            input = current.Read();
         }
         catch (Exception error)
         {
-            scope.Report(error);
+            if (throwOnReadError) throw;
+            scope.Report(error, ErrorSubsystem.Binding, "Read");
+            return;
+        }
+
+        try
+        {
+            scope.Run(async cancellationToken =>
+            {
+                await operation.RunAsync((input, version), cancellationToken);
+            }, ErrorSubsystem.Binding, "Refresh");
+        }
+        catch (Exception error)
+        {
+            if (throwOnReadError) throw;
+            scope.Report(error, ErrorSubsystem.Binding, "Refresh");
         }
     }
 
@@ -160,7 +182,7 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
         else
         {
             try { releaseUndelivered?.Invoke(response.Result); }
-            catch (Exception error) { scope.Report(error); }
+            catch (Exception error) { scope.Report(error, ErrorSubsystem.Binding, "ReleaseUndelivered", ErrorPhase.Teardown); }
         }
     }
 
@@ -182,12 +204,19 @@ internal sealed class AsyncBindingHandle<TInput, TResult> : IDisposable
             releaseRegistration = null;
         }
 
-        operation.Cancel();
+        List<Exception>? errors = null;
+        try { operation.Cancel(); }
+        catch (Exception error) { (errors ??= []).Add(error); }
         try { sourceToken?.Dispose(); }
-        catch (Exception error) { scope.Report(error); }
+        catch (Exception error) { (errors ??= []).Add(error); }
         try { ownerToken?.Dispose(); }
-        catch (Exception error) { scope.Report(error); }
+        catch (Exception error) { (errors ??= []).Add(error); }
         if (scope.IsActive)
-            scope.Retire();
+        {
+            try { scope.Retire(); }
+            catch (Exception error) { (errors ??= []).Add(error); }
+        }
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 }

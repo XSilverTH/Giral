@@ -24,6 +24,20 @@ public sealed class ProjectionAttachment<TModel> where TModel : class
         get { lock (gate) return model; }
     }
 
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public void ReportError(Exception error, string operation)
+    {
+        ArgumentNullException.ThrowIfNull(error);
+        LifetimeScope? currentLifetime;
+        lock (gate)
+            currentLifetime = lifetime;
+
+        if (currentLifetime is not null)
+            currentLifetime.Report(error, ErrorSubsystem.Interop, operation);
+        else
+            ErrorReporter.ReportUnhandled(error, ErrorSubsystem.Interop, operation);
+    }
+
     public void Attach(
         GObject.Object owner,
         TModel model,
@@ -84,12 +98,17 @@ public sealed class ProjectionAttachment<TModel> where TModel : class
 
     private void OnPropertyChanged(long token, string? propertyName)
     {
+        LifetimeScope? currentLifetime;
+        GObject.Object? currentOwner;
+        string[] nativeNames;
+        SynchronizationContext? context;
+        bool runInline;
+
         lock (gate)
         {
             if (!attached || lifetime?.IsActive != true || token != generation || model is null || owner is null || propertyNames is null)
                 return;
 
-            string[] nativeNames;
             if (string.IsNullOrEmpty(propertyName))
                 nativeNames = propertyNames.Values.Distinct(StringComparer.Ordinal).ToArray();
             else if (propertyNames.TryGetValue(propertyName, out var nativeName))
@@ -97,40 +116,69 @@ public sealed class ProjectionAttachment<TModel> where TModel : class
             else
                 return;
 
-            if (Environment.CurrentManagedThreadId == ownerThreadId)
-            {
-                Notify(owner, nativeNames);
-                return;
-            }
+            currentLifetime = lifetime;
+            currentOwner = owner;
+            context = synchronizationContext;
+            runInline = Environment.CurrentManagedThreadId == ownerThreadId;
+        }
 
-            void Deliver()
+        if (runInline)
+        {
+            Notify(currentLifetime, currentOwner, nativeNames);
+            return;
+        }
+
+        void Deliver()
+        {
+            GObject.Object? targetOwner;
+            LifetimeScope? targetLifetime;
+            lock (gate)
             {
-                lock (gate)
+                if (!attached || lifetime?.IsActive != true || token != generation || model is null || owner is null)
+                    return;
+                targetOwner = owner;
+                targetLifetime = lifetime;
+            }
+            Notify(targetLifetime, targetOwner, nativeNames);
+        }
+
+        try
+        {
+            if (context is not null)
+            {
+                context.Post(static state => ((Action)state!).Invoke(), (Action)Deliver);
+            }
+            else
+            {
+                GLib.Functions.IdleAdd(GLib.Constants.PRIORITY_DEFAULT_IDLE, () =>
                 {
-                    if (!attached || lifetime?.IsActive != true || token != generation || model is null || owner is null)
-                        return;
-                    Notify(owner, nativeNames);
-                }
+                    try { Deliver(); }
+                    catch (Exception error) { Report(currentLifetime, error, "NativeProjectionNotify"); }
+                    return false;
+                });
             }
-
-            try
-            {
-                if (synchronizationContext is not null)
-                    synchronizationContext.Post(static state => ((Action)state!).Invoke(), (Action)Deliver);
-                else
-                    GLib.Functions.IdleAdd(GLib.Constants.PRIORITY_DEFAULT_IDLE, () => { Deliver(); return false; });
-            }
-            catch (Exception error) { NativeProjectionInterop.Report(error); }
+        }
+        catch (Exception error)
+        {
+            Report(currentLifetime, error, "NativeProjectionDispatch");
         }
     }
 
-    private static void Notify(GObject.Object target, IEnumerable<string> nativeNames)
+    private static void Notify(LifetimeScope? lifetime, GObject.Object target, IEnumerable<string> nativeNames)
     {
         foreach (var name in nativeNames)
         {
             try { target.Notify(name); }
-            catch (Exception error) { NativeProjectionInterop.Report(error); }
+            catch (Exception error) { Report(lifetime, error, "NativeProjectionNotify"); }
         }
+    }
+
+    private static void Report(LifetimeScope? lifetime, Exception error, string operation)
+    {
+        if (lifetime is not null)
+            lifetime.Report(error, ErrorSubsystem.Binding, operation);
+        else
+            ErrorReporter.ReportUnhandled(error, ErrorSubsystem.Binding, operation);
     }
 
     private void Release(object? token)

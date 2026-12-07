@@ -323,17 +323,29 @@ public sealed class CollectionModel<T, TKey> : IDisposable
         if (splicing)
             throw new InvalidOperationException("Collection cannot be disposed during a store splice.");
         disposed = true;
-        DetachSource();
-        retireRelease?.Dispose();
+        List<Exception>? errors = null;
+        try { DetachSource(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
+        try { retireRelease?.Dispose(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
         retireRelease = null;
-        release?.Dispose();
+        try { release?.Dispose(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
         release = null;
         int count = rows.Count;
         if (count != 0)
-            Splice(0, (uint)count, [], 0);
+        {
+            try { Splice(0, (uint)count, [], 0); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
+        }
         foreach (var row in rows)
-            row.Clear();
+        {
+            try { row.Clear(); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
+        }
         rows.Clear();
         keys.Clear();
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 }

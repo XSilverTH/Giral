@@ -70,7 +70,7 @@ public sealed class NavigationController : IAsyncDisposable
             catch
             {
                 try { RetireEntry(entry, completeWithoutResult: true, awaitImmediateIfExternal: true); }
-                catch (Exception failure) { hostLifetime.Report(failure); }
+                catch (Exception failure) { hostLifetime.Report(failure, ErrorSubsystem.Navigation, "PushCleanup", ErrorPhase.Teardown); }
                 if (previous is not null && hostLifetime.IsActive && !retired)
                     Restore(previous);
                 throw;
@@ -183,7 +183,7 @@ public sealed class NavigationController : IAsyncDisposable
             if (hostLifetime.IsActive && !retired)
             {
                 try { DeactivateEntry(target, saveState: false); }
-                catch (Exception failure) { hostLifetime.Report(failure); }
+                catch (Exception failure) { hostLifetime.Report(failure, ErrorSubsystem.Navigation, "BackCleanup", ErrorPhase.Teardown); }
                 Restore(current);
             }
             throw;
@@ -226,7 +226,7 @@ public sealed class NavigationController : IAsyncDisposable
             ActivateEntry(entry, CancellationToken.None);
             Show(entry);
         }
-        catch (Exception failure) { hostLifetime.Report(failure); }
+        catch (Exception failure) { hostLifetime.Report(failure, ErrorSubsystem.Navigation, "Restore", ErrorPhase.Execution); }
     }
 
     private void Show(Entry entry)
@@ -288,7 +288,7 @@ public sealed class NavigationController : IAsyncDisposable
         {
             entry.Activated = false;
             try { entry.View.Deactivate(); }
-            catch (Exception ex) { hostLifetime.Report(ex); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.View, "Deactivate", ErrorPhase.Teardown); }
             context.Dispatcher.VerifyAccess();
         }
         if (entry.View is not null && entry.Cache == NavigationCachePolicy.Recreate)
@@ -321,11 +321,17 @@ public sealed class NavigationController : IAsyncDisposable
     private void RetireEntry(Entry entry, bool completeWithoutResult, bool awaitImmediateIfExternal = false)
     {
         if (entry.View is not null)
-            DeactivateEntry(entry, saveState: false);
+        {
+            try { DeactivateEntry(entry, saveState: false); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Navigation, "DeactivatePage", ErrorPhase.Teardown); }
+        }
         if (entry.Root is { } root && ReferenceEquals(root.Parent, entry.Slot))
-            entry.Slot.Remove(root);
+        {
+            try { entry.Slot.Remove(root); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Navigation, "DetachPage", ErrorPhase.Teardown); }
+        }
         try { host.Remove(entry.Page); }
-        catch (Exception ex) { hostLifetime.Report(ex); }
+        catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Navigation, "RemovePage", ErrorPhase.Teardown); }
 
         if (entry.View is not null)
         {
@@ -341,7 +347,7 @@ public sealed class NavigationController : IAsyncDisposable
         else if (entry.Lifetime is { } unusedLifetime)
         {
             entry.Lifetime = null;
-            unusedLifetime.Retire();
+            unusedLifetime.RetireSupervised();
             TrackRetirement(unusedLifetime.WaitForCompletionAsync().AsTask());
         }
 
@@ -359,7 +365,10 @@ public sealed class NavigationController : IAsyncDisposable
             catch (Exception ex) { failure = ex; }
         }
         if (entry.Root is { } root && ReferenceEquals(root.Parent, entry.Slot))
-            entry.Slot.Remove(root);
+        {
+            try { entry.Slot.Remove(root); }
+            catch (Exception ex) { failure = Combine(failure, ex); }
+        }
         try { host.Remove(entry.Page); }
         catch (Exception ex) { failure = Combine(failure, ex); }
 
@@ -394,30 +403,42 @@ public sealed class NavigationController : IAsyncDisposable
         if (activated)
         {
             try { view.Deactivate(); }
-            catch (Exception ex) { hostLifetime.Report(ex); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.View, "Deactivate", ErrorPhase.Teardown); }
         }
         if (root?.Parent is Gtk.Box parent)
-            parent.Remove(root);
-        try { viewLifetime.Retire(); }
-        catch (Exception ex) { hostLifetime.Report(ex); }
+        {
+            try { parent.Remove(root); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Navigation, "DetachPage", ErrorPhase.Teardown); }
+        }
+        try { viewLifetime.RetireSupervised(); }
+        catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Lifetime, "RetirePage", ErrorPhase.Teardown); }
     }
 
     private async Task DrainRetiredViewAsync(IManagedView view, LifetimeScope viewLifetime)
     {
         Exception? failure = null;
+        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
         try
         {
             await viewLifetime.WaitForCompletionAsync();
             context.Dispatcher.VerifyAccess();
         }
-        catch (Exception ex) { failure = ex; }
+        catch (Exception ex)
+        {
+            if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                failure = novel;
+        }
 
         try
         {
             await view.DisposeAsync();
             context.Dispatcher.VerifyAccess();
         }
-        catch (Exception ex) { failure = Combine(failure, ex); }
+        catch (Exception ex)
+        {
+            if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                failure = Combine(failure, novel);
+        }
 
         if (failure is not null)
             throw failure;
@@ -428,7 +449,7 @@ public sealed class NavigationController : IAsyncDisposable
         retiringWork.RemoveAll(static t => t.IsCompletedSuccessfully);
         if (task.IsCompletedSuccessfully)
             return;
-        retiringWork.Add(ObserveRetirementAsync(task));
+        retiringWork.Add(hostLifetime.IsActive ? ObserveRetirementAsync(task) : task);
     }
 
     private async Task ObserveRetirementAsync(Task task)
@@ -441,7 +462,7 @@ public sealed class NavigationController : IAsyncDisposable
         {
             if (releasingHost)
                 throw;
-            hostLifetime.Report(ex);
+            hostLifetime.Report(ex, ErrorSubsystem.Navigation, "RetirePage", ErrorPhase.Teardown);
         }
     }
 
@@ -463,7 +484,7 @@ public sealed class NavigationController : IAsyncDisposable
             await Task.Yield();
             try { await SelectAsync(id, token); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        });
+        }, ErrorSubsystem.Navigation, "NativeSelect");
     }
 
     private async Task SelectAsync(string id, CancellationToken cancellationToken)

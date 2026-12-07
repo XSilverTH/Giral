@@ -99,15 +99,19 @@ public sealed class AdwaitaTabHost : INavigationHost
             return;
 
         _disposed = true;
-        GObject.Object.NotifySignal.Disconnect(_view, _relay.Select);
-        _view.OnPageDetached -= _relay.Detached;
+        List<Exception>? errors = null;
+        try { GObject.Object.NotifySignal.Disconnect(_view, _relay.Select); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
+        try { _view.OnPageDetached -= _relay.Detached; }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
         _changingSelection = true;
         try
         {
             foreach (var entry in _tabs.Values)
             {
                 _removingPage = entry.Native;
-                _view.ClosePage(entry.Native);
+                try { _view.ClosePage(entry.Native); }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
             }
             _tabs.Clear();
             _idsByTab.Clear();
@@ -117,31 +121,55 @@ public sealed class AdwaitaTabHost : INavigationHost
             _removingPage = null;
             _changingSelection = false;
             _relay.Owner = null;
-            _view.OnClosePage -= _relay.Close;
+            try { _view.OnClosePage -= _relay.Close; }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
             Selected = null;
         }
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
     private bool OnClosePage(Adw.TabView sender, Adw.TabView.ClosePageSignalArgs args)
     {
-        if (args.Page is { } page)
-            _view.ClosePageFinish(page, ReferenceEquals(page, _removingPage));
+        try
+        {
+            if (args.Page is { } page)
+                _view.ClosePageFinish(page, ReferenceEquals(page, _removingPage));
+        }
+        catch (Exception ex)
+        {
+            ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Navigation, "ClosePage");
+        }
         return true;
     }
 
     private void OnPageDetached(Adw.TabView sender, Adw.TabView.PageDetachedSignalArgs args)
     {
-        if (!_idsByTab.Remove(args.Page, out var id))
-            return;
-        _tabs.Remove(id);
+        try
+        {
+            if (!_idsByTab.Remove(args.Page, out var id))
+                return;
+            _tabs.Remove(id);
+        }
+        catch (Exception ex)
+        {
+            ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Navigation, "PageDetached");
+        }
     }
 
     private void OnSelectionChanged()
     {
-        if (_disposed || _changingSelection || _view.SelectedPage is not { } selected)
-            return;
+        try
+        {
+            if (_disposed || _changingSelection || _view.SelectedPage is not { } selected)
+                return;
 
-        if (_idsByTab.TryGetValue(selected, out var id))
-            Selected?.Invoke(id);
+            if (_idsByTab.TryGetValue(selected, out var id))
+                Selected?.Invoke(id);
+        }
+        catch (Exception ex)
+        {
+            ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Navigation, "NativeSelect");
+        }
     }
 }

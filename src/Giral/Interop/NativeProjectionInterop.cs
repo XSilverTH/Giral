@@ -97,11 +97,12 @@ public static unsafe class NativeProjectionInterop
     public static void SetUInt32(nint value, uint content) => g_value_set_uint(value, content);
     public static void SetDouble(nint value, double content) => g_value_set_double(value, content);
 
-    public static void Report(Exception error)
+    public static void Report(Exception error) => Report(error, "NativeCallback");
+
+    public static void Report(Exception error, string operation, string? context = null)
     {
         ArgumentNullException.ThrowIfNull(error);
-        try { Console.Error.WriteLine(error); }
-        catch { }
+        ErrorReporter.ReportUnhandled(error, ErrorSubsystem.Interop, operation, ErrorPhase.Execution, context);
     }
 
 

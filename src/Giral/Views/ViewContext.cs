@@ -90,19 +90,19 @@ public interface IManagedView : IAsyncDisposable
     void AttachContext(ViewContext context);
 
     /// <summary>Synchronously retires the current activation without blocking on outstanding operations.</summary>
-    void Deactivate() => Observe(DeactivateAsync());
+    void Deactivate() => Observe(DeactivateAsync(), "Deactivate");
 
     /// <summary>Synchronously retires the view without blocking on outstanding operations.</summary>
-    void Retire() => Observe(DisposeAsync());
+    void Retire() => Observe(DisposeAsync(), "Retire");
 
-    private static void Observe(ValueTask task)
+    private static void Observe(ValueTask task, string operation)
     {
         if (task.IsCompletedSuccessfully)
             return;
-        _ = ObserveAsync(task);
+        _ = ObserveAsync(task, operation);
     }
 
-    private static async Task ObserveAsync(ValueTask task)
+    private static async Task ObserveAsync(ValueTask task, string operation)
     {
         try
         {
@@ -110,8 +110,7 @@ public interface IManagedView : IAsyncDisposable
         }
         catch (Exception error)
         {
-            try { Console.Error.WriteLine(error); }
-            catch { }
+            ErrorReporter.ReportUnhandled(error, ErrorSubsystem.View, operation, ErrorPhase.Teardown);
         }
     }
 }

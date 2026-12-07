@@ -81,7 +81,7 @@ public sealed class ScopedCoalescer<T> : IDisposable
             deliver = callback;
         }
         try { deliver?.Invoke(value); }
-        catch (Exception ex) { owner.Report(ex); }
+        catch (Exception ex) { owner.Report(ex, ErrorSubsystem.Dispatcher, debounce ? "Debounce" : "Throttle"); }
     }
 
     public void Dispose()

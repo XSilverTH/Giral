@@ -104,14 +104,18 @@ public sealed class AdwaitaNavigationHost : INavigationHost
 
         _disposed = true;
         _relay.Owner = null;
-        GObject.Object.NotifySignal.Disconnect(_view, _relay.Notify);
+        List<Exception>? errors = null;
+        try { GObject.Object.NotifySignal.Disconnect(_view, _relay.Notify); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
         _changing = true;
         try
         {
-            _view.ReplaceWithTags([]);
+            try { _view.ReplaceWithTags([]); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
             foreach (var entry in _pages.Values)
             {
-                _view.Remove(entry.Native);
+                try { _view.Remove(entry.Native); }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
             }
             _pages.Clear();
         }
@@ -120,15 +124,24 @@ public sealed class AdwaitaNavigationHost : INavigationHost
             _changing = false;
             Selected = null;
         }
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
     private void HandleSelection()
     {
-        if (_disposed || _changing)
-            return;
+        try
+        {
+            if (_disposed || _changing)
+                return;
 
-        var visible = _view.GetVisiblePage();
-        if (visible?.Tag is { } id && _pages.ContainsKey(id))
-            Selected?.Invoke(id);
+            var visible = _view.GetVisiblePage();
+            if (visible?.Tag is { } id && _pages.ContainsKey(id))
+                Selected?.Invoke(id);
+        }
+        catch (Exception ex)
+        {
+            ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Navigation, "NativeSelect");
+        }
     }
 }

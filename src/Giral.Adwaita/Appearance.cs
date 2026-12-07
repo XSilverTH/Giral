@@ -84,15 +84,28 @@ public sealed class Appearance
 
         private void Notify()
         {
-            if (context is not { } owner || changed is null || !owner.Lifetime.IsActive)
+            var owner = context;
+            if (owner is null || changed is null || !owner.Lifetime.IsActive)
                 return;
 
-            owner.Dispatcher.Post(() =>
+            try
             {
-                var current = Volatile.Read(ref changed);
-                if (current is not null && owner.Lifetime.IsActive)
-                    current();
-            });
+                owner.Dispatcher.Post(() =>
+                {
+                    var current = Volatile.Read(ref changed);
+                    if (current is null || !owner.Lifetime.IsActive)
+                        return;
+                    try { current(); }
+                    catch (Exception ex) { owner.Lifetime.Report(ex, ErrorSubsystem.Desktop, "AppearanceChanged"); }
+                });
+            }
+            catch (InvalidOperationException) when (!owner.Lifetime.IsActive)
+            {
+            }
+            catch (Exception ex)
+            {
+                owner.Lifetime.Report(ex, ErrorSubsystem.Desktop, "AppearanceNotify");
+            }
         }
 
 
@@ -106,11 +119,14 @@ public sealed class Appearance
             changed = null;
             var native = manager!;
             manager = null;
-            GObject.Object.NotifySignal.Disconnect(native, NotifyScheme);
-            GObject.Object.NotifySignal.Disconnect(native, NotifyDark);
-            GObject.Object.NotifySignal.Disconnect(native, NotifyHighContrast);
-            release?.Dispose();
+            List<Exception>? errors = null;
+            try { GObject.Object.NotifySignal.Disconnect(native, NotifyScheme); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { GObject.Object.NotifySignal.Disconnect(native, NotifyDark); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { GObject.Object.NotifySignal.Disconnect(native, NotifyHighContrast); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { release?.Dispose(); } catch (Exception ex) { (errors ??= []).Add(ex); }
             release = null;
+            if (errors is { Count: 1 }) throw errors[0];
+            if (errors is { Count: > 1 }) throw new AggregateException(errors);
         }
     }
 }

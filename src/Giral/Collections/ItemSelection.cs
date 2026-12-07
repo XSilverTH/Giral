@@ -88,8 +88,15 @@ public sealed class ItemSelection<T> : IDisposable where T : class
     private void NativeSelectionChanged(Gtk.SelectionModel sender, Gtk.SelectionModel.SelectionChangedSignalArgs args)
     {
         if (disposed) return;
-        relay.TrackSelectedRow(Native.GetSelectedItem() as CollectionRow);
-        RaiseChanged();
+        try
+        {
+            relay.TrackSelectedRow(Native.GetSelectedItem() as CollectionRow);
+            RaiseChanged();
+        }
+        catch (Exception error)
+        {
+            owner.Report(error, ErrorSubsystem.Collection, "SelectionChanged");
+        }
     }
 
     private void SelectedRowChanged()
@@ -104,7 +111,7 @@ public sealed class ItemSelection<T> : IDisposable where T : class
         foreach (Action handler in handlers.GetInvocationList())
         {
             try { handler(); }
-            catch (Exception error) { owner.Report(error); }
+            catch (Exception error) { owner.Report(error, ErrorSubsystem.Collection, "SelectionChanged"); }
         }
     }
 
@@ -119,11 +126,18 @@ public sealed class ItemSelection<T> : IDisposable where T : class
         owner.VerifyAccess();
         disposed = true;
         model = null;
-        Native.OnSelectionChanged -= relay.OnSelectionChanged;
-        relay.Clear();
+        List<Exception>? errors = null;
+        try { Native.OnSelectionChanged -= relay.OnSelectionChanged; }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
+        try { relay.Clear(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
         Changed = null;
-        Native.SetModel(null);
-        release.Dispose();
+        try { Native.SetModel(null); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
+        try { release.Dispose(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
     private sealed class SelectionRelay(ItemSelection<T> selection)

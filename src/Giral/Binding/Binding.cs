@@ -355,7 +355,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
                 }
             }
             if (report)
-                currentLifetime?.Report(ex);
+                currentLifetime?.Report(ex, ErrorSubsystem.Binding, "PostPump");
         }
     }
 
@@ -421,7 +421,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
 
         if (executionDepth >= MaxReentrantDepth)
         {
-            ReportOrThrow(currentLifetime, new InvalidOperationException("Binding update exceeded maximum reentrancy depth."), throwOnError);
+            ReportOrThrow(currentLifetime, new InvalidOperationException("Binding update exceeded maximum reentrancy depth."), "UpdateTarget", throwOnError);
             return;
         }
 
@@ -464,7 +464,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
             catch (Exception ex)
             {
                 if (throwOnError) throw;
-                ReportUnhandled(currentLifetime, ex);
+                ReportUnhandled(currentLifetime, ex, "UpdateTarget");
                 return;
             }
             finally
@@ -490,7 +490,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
                 catch (Exception ex)
                 {
                     if (throwOnError) throw;
-                    InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(ex));
+                    HandleTargetFailure(currentOptions, currentLifetime, ex, throwOnError: false);
                     return;
                 }
                 InvokeValidationChanged(currentOptions, currentLifetime, validationError);
@@ -526,7 +526,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
 
         if (executionDepth >= MaxReentrantDepth)
         {
-            ReportOrThrow(currentLifetime, new InvalidOperationException("Binding update exceeded maximum reentrancy depth."), throwOnErrorWhenUnhandled);
+            ReportOrThrow(currentLifetime, new InvalidOperationException("Binding update exceeded maximum reentrancy depth."), "UpdateSource", throwOnErrorWhenUnhandled);
             return;
         }
 
@@ -536,7 +536,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
             TTarget read;
             if (op.ReadError is not null)
             {
-                ReportOrThrow(currentLifetime, op.ReadError, throwOnErrorWhenUnhandled);
+                ReportOrThrow(currentLifetime, op.ReadError, "UpdateSource", throwOnErrorWhenUnhandled);
                 return;
             }
             if (op.HasCapturedTarget)
@@ -551,7 +551,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
                 }
                 catch (Exception ex)
                 {
-                    ReportOrThrow(currentLifetime, ex, throwOnErrorWhenUnhandled);
+                    ReportOrThrow(currentLifetime, ex, "UpdateSource", throwOnErrorWhenUnhandled);
                     return;
                 }
             }
@@ -621,7 +621,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
             }
             catch (Exception ex)
             {
-                ReportUnhandled(currentLifetime, ex);
+                ReportUnhandled(currentLifetime, ex, "UpdateSource");
                 return;
             }
 
@@ -635,7 +635,10 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
                 }
                 catch (Exception ex)
                 {
-                    InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(ex));
+                    if (currentOptions.ValidationChanged is not null)
+                        InvokeValidationChanged(currentOptions, currentLifetime, GetErrorMessage(ex));
+                    else
+                        ReportUnhandled(currentLifetime, ex, "Validate");
                 }
                 if (!IsCurrent(token) || IsSuperseded(op.Sequence)) return;
             }
@@ -656,7 +659,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
             }
             catch (Exception ex)
             {
-                ReportUnhandled(currentLifetime, ex);
+                ReportUnhandled(currentLifetime, ex, "UpdateSource");
                 return;
             }
 
@@ -672,7 +675,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
                 }
                 catch (Exception ex)
                 {
-                    ReportUnhandled(currentLifetime, ex);
+                    ReportUnhandled(currentLifetime, ex, "UpdateSource");
                 }
                 finally
                 {
@@ -729,7 +732,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
         if (options.ValidationChanged is not null)
             InvokeValidationChanged(options, lifetime, GetErrorMessage(error));
         else
-            ReportUnhandled(lifetime, error);
+            ReportUnhandled(lifetime, error, "UpdateTarget");
     }
 
     private static void HandleSourceRejection(
@@ -747,7 +750,7 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
         if (throwOnErrorWhenUnhandled)
             throw error;
 
-        ReportUnhandled(lifetime, error);
+        ReportUnhandled(lifetime, error, "UpdateSource");
     }
 
     private static void InvokeValidationChanged(
@@ -762,25 +765,24 @@ internal sealed class BindingHandle<TSource, TTarget> : BindingHandle
         }
         catch (Exception ex)
         {
-            ReportUnhandled(lifetime, ex);
+            ReportUnhandled(lifetime, ex, "ValidationChanged");
         }
     }
 
-    private static void ReportOrThrow(LifetimeScope? lifetime, Exception ex, bool throwOnError)
+    private static void ReportOrThrow(LifetimeScope? lifetime, Exception ex, string operation, bool throwOnError)
     {
         if (throwOnError) throw ex;
-        ReportUnhandled(lifetime, ex);
+        ReportUnhandled(lifetime, ex, operation);
     }
 
-    private static void ReportUnhandled(LifetimeScope? lifetime, Exception ex)
+    private static void ReportUnhandled(LifetimeScope? lifetime, Exception ex, string operation)
     {
         if (lifetime is not null)
         {
-            lifetime.Report(ex);
+            lifetime.Report(ex, ErrorSubsystem.Binding, operation);
             return;
         }
-        try { Console.Error.WriteLine(ex); }
-        catch { }
+        ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Binding, operation);
     }
 
     private static string GetErrorMessage(Exception ex) =>

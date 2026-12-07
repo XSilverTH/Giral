@@ -36,7 +36,7 @@ internal static class NativeModelEmitter
                 output.AppendLine($"            new global::Giral.NativeProjectionProperty(\"{EscapeString(property.NativeName)}\", global::Giral.NativeValueKind.{property.Kind}, {(property.Writable ? "true" : "false")}, {(property.Nullable ? "true" : "false")}),");
             }
             output.AppendLine("        ]); }");
-            output.AppendLine("        catch (global::System.Exception exception) { global::Giral.NativeProjectionInterop.Report(exception); }");
+            output.AppendLine("        catch (global::System.Exception exception) { global::Giral.NativeProjectionInterop.Report(exception, \"ProjectionClassInit\"); }");
             output.AppendLine("    }");
             output.AppendLine();
             output.AppendLine($"    public void Attach({modelType} model, global::Giral.LifetimeScope lifetime) =>");
@@ -45,9 +45,10 @@ internal static class NativeModelEmitter
             output.AppendLine("    [System.Runtime.InteropServices.UnmanagedCallersOnly]");
             output.AppendLine("    private static void GetNativeProperty(nint instance, uint propertyId, nint value, nint spec)");
             output.AppendLine("    {");
+            output.AppendLine($"        {typeName}? self = null;");
             output.AppendLine("        try");
             output.AppendLine("        {");
-            output.AppendLine($"            var self = global::Giral.NativeProjectionInterop.Find<{typeName}>(instance);");
+            output.AppendLine($"            self = global::Giral.NativeProjectionInterop.Find<{typeName}>(instance);");
             output.AppendLine("            var model = self?.state.Model;");
             output.AppendLine("            if (model is null)");
             output.AppendLine("            {");
@@ -64,15 +65,20 @@ internal static class NativeModelEmitter
             output.AppendLine("                default: return;");
             output.AppendLine("            }");
             output.AppendLine("        }");
-            output.AppendLine("        catch (global::System.Exception exception) { global::Giral.NativeProjectionInterop.Report(exception); }");
+            output.AppendLine("        catch (global::System.Exception exception)");
+            output.AppendLine("        {");
+            output.AppendLine("            if (self is not null) self.state.ReportError(exception, \"GetProperty\");");
+            output.AppendLine("            else global::Giral.NativeProjectionInterop.Report(exception, \"GetProperty\");");
+            output.AppendLine("        }");
             output.AppendLine("    }");
             output.AppendLine();
             output.AppendLine("    [System.Runtime.InteropServices.UnmanagedCallersOnly]");
             output.AppendLine("    private static void SetNativeProperty(nint instance, uint propertyId, nint value, nint spec)");
             output.AppendLine("    {");
+            output.AppendLine($"        {typeName}? self = null;");
             output.AppendLine("        try");
             output.AppendLine("        {");
-            output.AppendLine($"            var self = global::Giral.NativeProjectionInterop.Find<{typeName}>(instance);");
+            output.AppendLine($"            self = global::Giral.NativeProjectionInterop.Find<{typeName}>(instance);");
             output.AppendLine("            var model = self?.state.Model;");
             output.AppendLine("            if (model is null) return;");
             output.AppendLine("            switch (propertyId)");
@@ -95,7 +101,11 @@ internal static class NativeModelEmitter
             output.AppendLine("                default: return;");
             output.AppendLine("            }");
             output.AppendLine("        }");
-            output.AppendLine("        catch (global::System.Exception exception) { global::Giral.NativeProjectionInterop.Report(exception); }");
+            output.AppendLine("        catch (global::System.Exception exception)");
+            output.AppendLine("        {");
+            output.AppendLine("            if (self is not null) self.state.ReportError(exception, \"SetProperty\");");
+            output.AppendLine("            else global::Giral.NativeProjectionInterop.Report(exception, \"SetProperty\");");
+            output.AppendLine("        }");
             output.AppendLine("    }");
             output.AppendLine("}");
             output.AppendLine("}");

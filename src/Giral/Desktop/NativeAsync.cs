@@ -34,19 +34,28 @@ internal static class DesktopAsync
             {
                 error = ex;
             }
+            finally
+            {
+                try { cancellationRegistration.Dispose(); } catch (Exception ex) { error ??= ex; }
+                try { linkedCancellation.Dispose(); } catch (Exception ex) { error ??= ex; }
+                try { nativeCancellation.Dispose(); } catch (Exception ex) { error ??= ex; }
+            }
 
-            cancellationRegistration.Dispose();
-            linkedCancellation.Dispose();
-            nativeCancellation.Dispose();
-
-            if (cancellationToken.IsCancellationRequested)
-                completion.TrySetCanceled(cancellationToken);
-            else if (lifetime.CancellationToken.IsCancellationRequested)
-                completion.TrySetCanceled(lifetime.CancellationToken);
-            else if (error is not null)
-                completion.TrySetException(error);
-            else
-                completion.TrySetResult(value!);
+            try
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    completion.TrySetCanceled(cancellationToken);
+                else if (lifetime.CancellationToken.IsCancellationRequested)
+                    completion.TrySetCanceled(lifetime.CancellationToken);
+                else if (error is not null)
+                    completion.TrySetException(error);
+                else
+                    completion.TrySetResult(value!);
+            }
+            catch (Exception callbackError)
+            {
+                lifetime.Report(callbackError, ErrorSubsystem.Desktop, "AsyncReadyCallback");
+            }
         };
 
         try

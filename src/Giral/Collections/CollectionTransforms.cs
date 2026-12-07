@@ -20,8 +20,11 @@ public static class CollectionTransforms
         lifetime.OnRetire(() =>
         {
             relay.Detach();
-            model.SetFilter(null);
-            model.SetModel(null);
+            List<Exception>? errors = null;
+            try { model.SetFilter(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { model.SetModel(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            if (errors is { Count: 1 }) throw errors[0];
+            if (errors is { Count: > 1 }) throw new AggregateException(errors);
         });
         return model;
     }
@@ -43,8 +46,11 @@ public static class CollectionTransforms
         lifetime.OnRetire(() =>
         {
             relay.Detach();
-            model.SetSorter(null);
-            model.SetModel(null);
+            List<Exception>? errors = null;
+            try { model.SetSorter(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { model.SetModel(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
+            if (errors is { Count: 1 }) throw errors[0];
+            if (errors is { Count: > 1 }) throw new AggregateException(errors);
         });
         return model;
     }
@@ -59,12 +65,18 @@ public static class CollectionTransforms
         {
             var activeOwner = owner;
             var activePredicate = predicate;
-            if (activeOwner is null || activePredicate is null || item is not CollectionRow row || row.Item is not T value)
-                return false;
-            try { return activePredicate(value); }
+            try
+            {
+                if (activeOwner is null || activePredicate is null || item is not CollectionRow row || row.Item is not T value)
+                    return false;
+                return activePredicate(value);
+            }
             catch (Exception error)
             {
-                activeOwner.Report(error);
+                if (activeOwner is not null)
+                    activeOwner.Report(error, ErrorSubsystem.Collection, "Filter");
+                else
+                    ErrorReporter.ReportUnhandled(error, ErrorSubsystem.Collection, "Filter");
                 return false;
             }
         }
@@ -86,12 +98,18 @@ public static class CollectionTransforms
         {
             var activeOwner = owner;
             var activeComparison = comparison;
-            if (activeOwner is null || activeComparison is null || left.Item is not T leftValue || right.Item is not T rightValue)
-                return 0;
-            try { return activeComparison(leftValue, rightValue); }
+            try
+            {
+                if (activeOwner is null || activeComparison is null || left.Item is not T leftValue || right.Item is not T rightValue)
+                    return 0;
+                return activeComparison(leftValue, rightValue);
+            }
             catch (Exception error)
             {
-                activeOwner.Report(error);
+                if (activeOwner is not null)
+                    activeOwner.Report(error, ErrorSubsystem.Collection, "Sort");
+                else
+                    ErrorReporter.ReportUnhandled(error, ErrorSubsystem.Collection, "Sort");
                 return 0;
             }
         }

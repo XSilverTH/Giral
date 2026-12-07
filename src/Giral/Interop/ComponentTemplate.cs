@@ -47,7 +47,14 @@ public static partial class ComponentTemplate
         pointer != 0 && InstanceCache.TryGetObject(pointer, out var wrapper) ? wrapper as T : null;
 
     /// <summary>Reports failures caught by generated unmanaged callbacks.</summary>
-    public static void Report(Exception exception) => NativeProjectionInterop.Report(exception);
+    public static void Report(Exception exception) => Report(exception, "TemplateCallback");
+
+    /// <summary>Reports failures caught by generated unmanaged callbacks with operation context.</summary>
+    public static void Report(Exception exception, string operation, string? context = null)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        ErrorReporter.ReportUnhandled(exception, ErrorSubsystem.Interop, operation, ErrorPhase.Execution, context);
+    }
 
     public static void AddCallback(Gtk.BuilderCScope scope, string name, nint callback)
     {

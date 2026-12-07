@@ -239,24 +239,50 @@ public abstract partial class View<TRoot> : IManagedView where TRoot : Gtk.Widge
 
     private void ReleaseOwnedResources()
     {
+        List<Exception>? errors = null;
         try
         {
             ClearBlueprint();
         }
-        finally
+        catch (Exception ex)
+        {
+            (errors ??= []).Add(ex);
+        }
+
+        try
         {
             ReleaseViewState();
-            root = null;
-            context = null;
-            initialized = false;
-            ActivationLifetime = null;
-            bindingLifetime = null;
-            if (resourcesRetained)
+        }
+        catch (Exception ex)
+        {
+            (errors ??= []).Add(ex);
+        }
+
+        root = null;
+        context = null;
+        initialized = false;
+        ActivationLifetime = null;
+        bindingLifetime = null;
+        if (resourcesRetained)
+        {
+            try
             {
                 BlueprintResources.Release(Blueprint.Assembly);
+            }
+            catch (Exception ex)
+            {
+                (errors ??= []).Add(ex);
+            }
+            finally
+            {
                 resourcesRetained = false;
             }
         }
+
+        if (errors is { Count: 1 })
+            throw errors[0];
+        if (errors is { Count: > 1 })
+            throw new AggregateException(errors);
     }
 
     private protected void EnsureUsable()

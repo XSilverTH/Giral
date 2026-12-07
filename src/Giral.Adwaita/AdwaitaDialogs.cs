@@ -96,6 +96,10 @@ public sealed class AdwaitaDialogs
     private sealed class ResponseRelay
     {
         internal TaskCompletionSource<string>? Completion;
-        internal void Response(Adw.AlertDialog sender, Adw.AlertDialog.ResponseSignalArgs args) => Completion?.TrySetResult(args.Response);
+        internal void Response(Adw.AlertDialog sender, Adw.AlertDialog.ResponseSignalArgs args)
+        {
+            try { Completion?.TrySetResult(args.Response); }
+            catch (Exception ex) { ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Desktop, "DialogResponse"); }
+        }
     }
 }

@@ -117,7 +117,7 @@ public static class EagerItems
         {
             if (disposed) return;
             try { Reconcile(); }
-            catch (Exception error) { owner.Report(error); }
+            catch (Exception error) { owner.Report(error, ErrorSubsystem.Collection, "ItemsChanged"); }
         }
 
         private void Reconcile()
@@ -192,23 +192,28 @@ public static class EagerItems
         {
             if (disposed || !owner.IsActive) return;
             try { entry.Bind(template, owner); }
-            catch (Exception error) { owner.Report(error); }
+            catch (Exception error) { owner.Report(error, ErrorSubsystem.Collection, "ItemChanged"); }
         }
 
         public void Dispose()
         {
             if (disposed) return;
             disposed = true;
-            model.Store.OnItemsChanged -= OnItemsChanged;
-            release?.Dispose();
+            List<Exception>? errors = null;
+            try { model.Store.OnItemsChanged -= OnItemsChanged; }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
+            try { release?.Dispose(); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
             release = null;
             foreach (var entry in entries)
             {
-                remove(entry.Widget);
-                entry.Row.Changed -= entry.Changed;
-                entry.DisposeBinding(owner);
+                try { remove(entry.Widget); } catch (Exception ex) { (errors ??= []).Add(ex); }
+                try { entry.Row.Changed -= entry.Changed; } catch (Exception ex) { (errors ??= []).Add(ex); }
+                try { entry.DisposeBinding(owner); } catch (Exception ex) { (errors ??= []).Add(ex); }
             }
             entries.Clear();
+            if (errors is { Count: 1 }) throw errors[0];
+            if (errors is { Count: > 1 }) throw new AggregateException(errors);
         }
 
         private sealed class Entry(CollectionRow row, TWidget widget)

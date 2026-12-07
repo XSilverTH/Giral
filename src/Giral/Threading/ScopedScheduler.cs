@@ -105,7 +105,10 @@ public static class ScopedScheduler
                 }
                 else callback!();
             }
-            catch (Exception ex) { owner.Report(ex); }
+            catch (Exception ex)
+            {
+                owner.Report(ex, ErrorSubsystem.Dispatcher, mode == 2 ? "Idle" : mode == 1 ? "Repeat" : "Delay");
+            }
             Stop(false);
             return false;
         }
@@ -159,7 +162,7 @@ public static class ScopedScheduler
             var owner = lifetime;
             if (owner is null || !owner.IsActive) { Stop(); return false; }
             try { if (callback!(clock)) return true; }
-            catch (Exception ex) { owner.Report(ex); }
+            catch (Exception ex) { owner.Report(ex, ErrorSubsystem.Dispatcher, "Frames"); }
             Stop();
             return false;
         }

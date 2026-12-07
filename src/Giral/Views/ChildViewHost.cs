@@ -203,18 +203,18 @@ public sealed class ChildViewHost : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                hostLifetime.Report(ex);
+                hostLifetime.Report(ex, ErrorSubsystem.View, "Deactivate", ErrorPhase.Teardown);
             }
         }
 
         if (previous.Root is { } root && ReferenceEquals(root.Parent, slot))
         {
             try { slot.Remove(root); }
-            catch (Exception ex) { hostLifetime.Report(ex); }
+            catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Navigation, "DetachChildView", ErrorPhase.Teardown); }
         }
 
-        try { previous.Lifetime.Retire(); }
-        catch (Exception ex) { hostLifetime.Report(ex); }
+        try { previous.Lifetime.RetireSupervised(); }
+        catch (Exception ex) { hostLifetime.Report(ex, ErrorSubsystem.Lifetime, "RetireChildView", ErrorPhase.Teardown); }
     }
 
     private void TrackRetirement(HostedView previous)
@@ -223,7 +223,7 @@ public sealed class ChildViewHost : IAsyncDisposable
         var task = CompleteRetirementAsync(previous);
         if (task.IsCompletedSuccessfully)
             return;
-        retiringViews.Add(ObserveRetirementAsync(task));
+        retiringViews.Add(hostLifetime.IsActive ? ObserveRetirementAsync(task) : task);
     }
 
     private async Task ObserveRetirementAsync(Task task)
@@ -236,19 +236,24 @@ public sealed class ChildViewHost : IAsyncDisposable
         {
             if (releasingHost)
                 throw;
-            hostLifetime.Report(ex);
+            hostLifetime.Report(ex, ErrorSubsystem.Navigation, "RetireChildView", ErrorPhase.Teardown);
         }
     }
 
     private async Task CompleteRetirementAsync(HostedView previous)
     {
         List<Exception>? failures = null;
+        var seen = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
         try
         {
             await previous.Lifetime.WaitForCompletionAsync();
             ownerContext.Dispatcher.VerifyAccess();
         }
-        catch (Exception ex) { (failures ??= []).Add(ex); }
+        catch (Exception ex)
+        {
+            if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                (failures ??= []).Add(novel);
+        }
 
         if (previous.View is not null)
         {
@@ -257,7 +262,11 @@ public sealed class ChildViewHost : IAsyncDisposable
                 await previous.View.DisposeAsync();
                 ownerContext.Dispatcher.VerifyAccess();
             }
-            catch (Exception ex) { (failures ??= []).Add(ex); }
+            catch (Exception ex)
+            {
+                if (RunningApplication.FilterNovelExceptions(ex, seen) is { } novel)
+                    (failures ??= []).Add(novel);
+            }
         }
 
         if (failures is { Count: 1 })

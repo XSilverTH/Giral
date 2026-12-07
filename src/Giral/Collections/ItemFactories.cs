@@ -35,16 +35,16 @@ public static class ItemFactories
         }
 
         public void Setup(object? sender, Gtk.SignalListItemFactory.SetupSignalArgs args) =>
-            Invoke(controller => controller.Setup(args));
+            Invoke("Setup", controller => controller.Setup(args));
 
         public void Bind(object? sender, Gtk.SignalListItemFactory.BindSignalArgs args) =>
-            Invoke(controller => controller.Bind(args));
+            Invoke("Bind", controller => controller.Bind(args));
 
         public void Unbind(object? sender, Gtk.SignalListItemFactory.UnbindSignalArgs args) =>
-            Invoke(controller => controller.Unbind(args));
+            Invoke("Unbind", controller => controller.Unbind(args));
 
         public void Teardown(object? sender, Gtk.SignalListItemFactory.TeardownSignalArgs args) =>
-            Invoke(controller => controller.Teardown(args));
+            Invoke("Teardown", controller => controller.Teardown(args));
 
         public void Detach()
         {
@@ -53,10 +53,10 @@ public static class ItemFactories
             current?.Detach();
         }
 
-        private void Invoke(Action<Controller> action)
+        private void Invoke(string operation, Action<Controller> action)
         {
             var current = controller;
-            current?.Invoke(() => action(current));
+            current?.Invoke(operation, () => action(current));
         }
 
         private sealed class Controller
@@ -77,7 +77,7 @@ public static class ItemFactories
                 this.relay = relay;
             }
 
-            public void Invoke(Action action)
+            public void Invoke(string operation, Action action)
             {
                 try
                 {
@@ -87,7 +87,7 @@ public static class ItemFactories
                 }
                 catch (Exception error)
                 {
-                    owner.Report(error);
+                    owner.Report(error, ErrorSubsystem.Collection, operation);
                 }
             }
 
@@ -132,24 +132,28 @@ public static class ItemFactories
                 owner.VerifyAccess();
                 detached = true;
 
+                List<Exception>? errors = null;
                 var native = factory;
                 var callbacks = relay;
                 if (native is not null && callbacks is not null)
                 {
-                    native.OnSetup -= callbacks.Setup;
-                    native.OnBind -= callbacks.Bind;
-                    native.OnUnbind -= callbacks.Unbind;
-                    native.OnTeardown -= callbacks.Teardown;
+                    try { native.OnSetup -= callbacks.Setup; } catch (Exception ex) { (errors ??= []).Add(ex); }
+                    try { native.OnBind -= callbacks.Bind; } catch (Exception ex) { (errors ??= []).Add(ex); }
+                    try { native.OnUnbind -= callbacks.Unbind; } catch (Exception ex) { (errors ??= []).Add(ex); }
+                    try { native.OnTeardown -= callbacks.Teardown; } catch (Exception ex) { (errors ??= []).Add(ex); }
                 }
                 factory = null;
                 relay = null;
 
                 foreach (var state in items.Values)
                 {
-                    EndBinding(state);
-                    state.ListItem.SetChild(null);
+                    try { EndBinding(state); } catch (Exception ex) { (errors ??= []).Add(ex); }
+                    try { state.ListItem.SetChild(null); } catch (Exception ex) { (errors ??= []).Add(ex); }
                 }
                 items.Clear();
+
+                if (errors is { Count: 1 }) throw errors[0];
+                if (errors is { Count: > 1 }) throw new AggregateException(errors);
             }
 
 
@@ -163,7 +167,7 @@ public static class ItemFactories
 
                 var activation = owner.CreateChild();
                 var context = new ItemContext<T>(item, () => state.ListItem.Position, activation);
-                Action changed = () => Invoke(() =>
+                Action changed = () => Invoke("ItemChanged", () =>
                 {
                     if (state.IsBoundTo(row))
                         BindItem(state);

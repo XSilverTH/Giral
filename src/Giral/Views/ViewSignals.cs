@@ -161,7 +161,7 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
             var currentLifetime = Volatile.Read(ref lifetime);
             if (currentTarget is null || currentLifetime is null || !currentLifetime.IsActive) return;
             try { currentTarget(sender, args); }
-            catch (Exception error) { currentLifetime.Report(error); }
+            catch (Exception error) { currentLifetime.Report(error, ErrorSubsystem.Signal, "Invoke"); }
         }
 
         public void Clear()
@@ -188,7 +188,7 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
             try { return currentTarget(sender, args); }
             catch (Exception error)
             {
-                currentLifetime.Report(error);
+                currentLifetime.Report(error, ErrorSubsystem.Signal, "InvokeReturning");
                 return fallback;
             }
         }
@@ -212,8 +212,8 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
             var currentTarget = Volatile.Read(ref target);
             var currentLifetime = Volatile.Read(ref lifetime);
             if (currentTarget is null || currentLifetime is null || !currentLifetime.IsActive) return;
-            try { currentLifetime.Run(token => currentTarget(sender, args, token)); }
-            catch (Exception error) { currentLifetime.Report(error); }
+            try { currentLifetime.Run(token => currentTarget(sender, args, token), ErrorSubsystem.Signal, "InvokeAsync"); }
+            catch (Exception error) { currentLifetime.Report(error, ErrorSubsystem.Signal, "InvokeAsync"); }
         }
 
         public void Clear()
@@ -234,12 +234,11 @@ public abstract partial class View<TRoot> where TRoot : Gtk.Widget
 
         public void Release()
         {
-            var currentLifetime = Interlocked.Exchange(ref lifetime, null);
+            _ = Interlocked.Exchange(ref lifetime, null);
             var clearRoute = Interlocked.Exchange(ref clear, null);
             var detach = Interlocked.Exchange(ref disconnect, null);
-            clearRoute?.Invoke();
-            try { detach?.Invoke(); }
-            catch (Exception error) { currentLifetime?.Report(error); }
+            try { clearRoute?.Invoke(); }
+            finally { detach?.Invoke(); }
         }
     }
 }

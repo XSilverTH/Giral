@@ -106,7 +106,7 @@ public static unsafe partial class NativeComponentMembers
             // GObject dispatches inherited properties to the class that owns the param spec.
             NativeProjectionInterop.SetDefault(spec, value);
         }
-        catch (Exception error) { NativeProjectionInterop.Report(error); }
+        catch (Exception error) { NativeProjectionInterop.Report(error, "ComponentGetProperty"); }
     }
 
     [UnmanagedCallersOnly]
@@ -124,7 +124,7 @@ public static unsafe partial class NativeComponentMembers
             }
             g_value_copy(value, stored);
         }
-        catch (Exception error) { NativeProjectionInterop.Report(error); }
+        catch (Exception error) { NativeProjectionInterop.Report(error, "ComponentSetProperty"); }
     }
 
     [UnmanagedCallersOnly]

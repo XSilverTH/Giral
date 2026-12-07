@@ -106,7 +106,7 @@ public sealed class ActionScope : IDisposable
         try
         {
             var action = Register(name, VariantType.New(parameter.Signature), (sender, args) =>
-                Observe(operation.RunAsync(parameter.Decode(RequireParameter(args))), child), () => true, null);
+                Observe(operation.RunAsync(parameter.Decode(RequireParameter(args))), child, name), () => true, null);
             routes[name].AddCleanup(() => { operation.Cancel(); child.Retire(); });
             return action;
         }
@@ -121,7 +121,7 @@ public sealed class ActionScope : IDisposable
         var operation = CreateOperation<bool>(child, (_, token) => execute(token), policy);
         try
         {
-            var action = Register(name, null, (_, _) => Observe(operation.RunAsync(true), child), () => true, null);
+            var action = Register(name, null, (_, _) => Observe(operation.RunAsync(true), child, name), () => true, null);
             routes[name].AddCleanup(() => { operation.Cancel(); child.Retire(); });
             return action;
         }
@@ -142,11 +142,26 @@ public sealed class ActionScope : IDisposable
         dispatcher.VerifyAccess();
         if (disposed) return;
         disposed = true;
-        lifetimeRegistration.Dispose();
-        foreach (var route in routes.Values) route.Dispose();
-        foreach (var name in routes.Keys) actionMap.RemoveAction(name);
+        List<Exception>? errors = null;
+        try { lifetimeRegistration.Dispose(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
+
+        foreach (var route in routes.Values)
+        {
+            try { route.Dispose(); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
+        }
+        foreach (var name in routes.Keys)
+        {
+            try { actionMap.RemoveAction(name); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
+        }
         routes.Clear();
-        detach?.Invoke();
+        try { detach?.Invoke(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
+
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
     private ScopedOperation<T, bool> CreateOperation<T>(LifetimeScope scope, Func<T, CancellationToken, ValueTask> execute, OperationPolicy policy) =>
@@ -154,17 +169,18 @@ public sealed class ActionScope : IDisposable
         {
             await execute(value, token).ConfigureAwait(false);
             return true;
-        }, _ => { }, policy);
+        }, _ => { }, policy, releaseUndelivered: null, ErrorSubsystem.Action);
 
     private static Variant RequireParameter(SimpleAction.ActivateSignalArgs args) =>
         args.Parameter ?? throw new ArgumentException("The action requires a typed parameter.");
 
-    private static void Observe(Task<OperationDisposition> task, LifetimeScope scope) => _ = ObserveAsync(task, scope);
+    private static void Observe(Task<OperationDisposition> task, LifetimeScope scope, string name) =>
+        _ = ObserveAsync(task, scope, name);
 
-    private static async System.Threading.Tasks.Task ObserveAsync(Task<OperationDisposition> task, LifetimeScope scope)
+    private static async System.Threading.Tasks.Task ObserveAsync(Task<OperationDisposition> task, LifetimeScope scope, string name)
     {
         try { await task; }
-        catch (Exception ex) { scope.Report(ex); }
+        catch (Exception ex) { scope.Report(ex, ErrorSubsystem.Action, "ExecuteAsync", ErrorPhase.Execution, name); }
     }
 
     private SimpleAction Register(string name, VariantType? parameterType, System.Action<SimpleAction, SimpleAction.ActivateSignalArgs> execute,
@@ -176,7 +192,7 @@ public sealed class ActionScope : IDisposable
         if (routes.ContainsKey(name) || actionMap.LookupAction(name) is not null)
             throw new ArgumentException($"An action named '{name}' already exists.", nameof(name));
         var native = state is null ? SimpleAction.New(name, parameterType) : SimpleAction.NewStateful(name, parameterType, state);
-        var route = new Route(this, native, execute, canExecute, command, changeState);
+        var route = new Route(this, name, native, execute, canExecute, command, changeState);
         var added = false;
         try
         {
@@ -205,11 +221,12 @@ public sealed class ActionScope : IDisposable
         if (command.CanExecute(parameter)) command.Execute(parameter);
     }
 
-    private sealed class Route(ActionScope owner, SimpleAction action,
+    private sealed class Route(ActionScope owner, string name, SimpleAction action,
         System.Action<SimpleAction, SimpleAction.ActivateSignalArgs> execute, Func<bool> canExecute, ICommand? command,
         System.Action<SimpleAction, Variant>? changeState) : IDisposable
     {
         private ActionScope? owner = owner;
+        private readonly string name = name;
         private SimpleAction? action = action;
         private System.Action<SimpleAction, SimpleAction.ActivateSignalArgs>? execute = execute;
         private Func<bool>? canExecute = canExecute;
@@ -225,7 +242,7 @@ public sealed class ActionScope : IDisposable
             var currentExecute = execute;
             if (!active || currentOwner is null || currentExecute is null || !currentOwner.lifetime.IsActive) return;
             try { currentExecute(sender, args); }
-            catch (Exception ex) { currentOwner.lifetime.Report(ex); }
+            catch (Exception ex) { currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "Activate", ErrorPhase.Execution, name); }
         }
 
         public void ChangeState(SimpleAction sender, SimpleAction.ChangeStateSignalArgs args)
@@ -235,7 +252,7 @@ public sealed class ActionScope : IDisposable
             if (currentOwner?.lifetime.IsActive != true || change is null || args.Value is not { } value)
                 return;
             try { change(sender, value); }
-            catch (Exception ex) { currentOwner.lifetime.Report(ex); }
+            catch (Exception ex) { currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "ChangeState", ErrorPhase.Execution, name); }
         }
 
         public void UpdateEnabled()
@@ -244,7 +261,7 @@ public sealed class ActionScope : IDisposable
             var currentOwner = owner;
             if (!active || currentAction is null || currentOwner is null) return;
             try { currentAction.Enabled = currentOwner.lifetime.IsActive && (canExecute?.Invoke() ?? false); }
-            catch (Exception ex) { currentOwner.lifetime.Report(ex); }
+            catch (Exception ex) { currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "CanExecute", ErrorPhase.Execution, name); }
         }
 
         public void AddCleanup(System.Action cleanup) => cleanups.Add(cleanup);
@@ -264,16 +281,36 @@ public sealed class ActionScope : IDisposable
             canExecute = null;
             action = null;
             canExecuteChanged = null;
-            if (currentAction is not null) currentAction.Enabled = false;
-            foreach (var cleanup in cleanups) cleanup();
-            cleanups.Clear();
-            if (currentCommand is not null && changed is not null) currentCommand.CanExecuteChanged -= changed;
+
+            List<Exception>? errors = null;
             if (currentAction is not null)
             {
-                currentAction.OnActivate -= Activate;
-                if (hadChangeState)
-                    currentAction.OnChangeState -= ChangeState;
+                try { currentAction.Enabled = false; }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
             }
+            foreach (var cleanup in cleanups)
+            {
+                try { cleanup(); }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
+            }
+            cleanups.Clear();
+            if (currentCommand is not null && changed is not null)
+            {
+                try { currentCommand.CanExecuteChanged -= changed; }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
+            }
+            if (currentAction is not null)
+            {
+                try { currentAction.OnActivate -= Activate; }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
+                if (hadChangeState)
+                {
+                    try { currentAction.OnChangeState -= ChangeState; }
+                    catch (Exception ex) { (errors ??= []).Add(ex); }
+                }
+            }
+            if (errors is { Count: 1 }) throw errors[0];
+            if (errors is { Count: > 1 }) throw new AggregateException(errors);
         }
 
         public void Subscribe()
@@ -287,7 +324,12 @@ public sealed class ActionScope : IDisposable
                 var currentOwner = route.owner;
                 if (currentOwner is null) return;
                 if (currentOwner.dispatcher.CheckAccess()) route.UpdateEnabled();
-                else currentOwner.dispatcher.Post(route.UpdateEnabled);
+                else
+                {
+                    try { currentOwner.dispatcher.Post(route.UpdateEnabled); }
+                    catch (InvalidOperationException) when (!currentOwner.lifetime.IsActive) { }
+                    catch (Exception ex) { currentOwner.lifetime.Report(ex, ErrorSubsystem.Action, "CanExecuteChanged", ErrorPhase.Execution, route.name); }
+                }
             };
             currentCommand.CanExecuteChanged += canExecuteChanged;
         }

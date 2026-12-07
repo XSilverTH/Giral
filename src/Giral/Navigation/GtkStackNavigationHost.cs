@@ -78,16 +78,30 @@ public sealed class GtkStackNavigationHost : INavigationHost
 
         _disposed = true;
         _relay.Owner = null;
-        GObject.Object.NotifySignal.Disconnect(_stack, _relay.Notify);
+        List<Exception>? errors = null;
+        try { GObject.Object.NotifySignal.Disconnect(_stack, _relay.Notify); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
         foreach (var page in _pages.Values)
-            _stack.Remove(page.Slot);
+        {
+            try { _stack.Remove(page.Slot); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
+        }
         _pages.Clear();
         Selected = null;
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
     private void OnStackNotify()
     {
-        if (!_disposed && _stack.GetVisibleChildName() is { } id && _pages.ContainsKey(id))
-            Selected?.Invoke(id);
+        try
+        {
+            if (!_disposed && _stack.GetVisibleChildName() is { } id && _pages.ContainsKey(id))
+                Selected?.Invoke(id);
+        }
+        catch (Exception ex)
+        {
+            ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Navigation, "NativeSelect");
+        }
     }
 }

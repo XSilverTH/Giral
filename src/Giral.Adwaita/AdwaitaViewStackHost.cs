@@ -93,12 +93,17 @@ public sealed class AdwaitaViewStackHost : INavigationHost
 
         _disposed = true;
         _relay.Owner = null;
-        _pages.OnSelectionChanged -= _relay.Select;
+        List<Exception>? errors = null;
+        try { _pages.OnSelectionChanged -= _relay.Select; }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
         _changingSelection = true;
         try
         {
             foreach (var page in _pagesById.Values)
-                _stack.Remove(page.Slot);
+            {
+                try { _stack.Remove(page.Slot); }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
+            }
             _pagesById.Clear();
             _idsBySlot.Clear();
         }
@@ -107,14 +112,23 @@ public sealed class AdwaitaViewStackHost : INavigationHost
             _changingSelection = false;
             Selected = null;
         }
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
     private void OnSelectionChanged(Gtk.SelectionModel sender, Gtk.SelectionModel.SelectionChangedSignalArgs args)
     {
-        if (_disposed || _changingSelection || _stack.VisibleChild is not { } child)
-            return;
+        try
+        {
+            if (_disposed || _changingSelection || _stack.VisibleChild is not { } child)
+                return;
 
-        if (_idsBySlot.TryGetValue(child, out var id))
-            Selected?.Invoke(id);
+            if (_idsBySlot.TryGetValue(child, out var id))
+                Selected?.Invoke(id);
+        }
+        catch (Exception ex)
+        {
+            ErrorReporter.ReportUnhandled(ex, ErrorSubsystem.Navigation, "NativeSelect");
+        }
     }
 }

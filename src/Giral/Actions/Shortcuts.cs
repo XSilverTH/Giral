@@ -81,21 +81,34 @@ public sealed class Shortcuts : IDisposable
         VerifyAccess();
         if (disposed) return;
         disposed = true;
-        release.Dispose();
-        ClearNative();
+        List<Exception>? errors = null;
+        try { release.Dispose(); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
+        try { ClearNative(ref errors); }
+        catch (Exception ex) { (errors ??= []).Add(ex); }
         var widget = this.widget;
         var controller = this.controller;
         this.widget = null;
         this.controller = null;
         if (widget is not null && controller is not null)
-            widget.RemoveController(controller);
+        {
+            try { widget.RemoveController(controller); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
+        }
+        if (errors is { Count: 1 }) throw errors[0];
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
-    private void ClearNative()
+    private void ClearNative(ref List<Exception>? errors)
     {
         if (controller is { } nativeController)
+        {
             foreach (var shortcut in shortcuts.Values)
-                nativeController.RemoveShortcut(shortcut);
+            {
+                try { nativeController.RemoveShortcut(shortcut); }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
+            }
+        }
         shortcuts.Clear();
     }
 

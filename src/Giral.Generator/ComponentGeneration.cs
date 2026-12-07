@@ -317,40 +317,61 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         }
         builder.AppendLine("    static partial void CompositeTemplateClassInit(nint cls, nint clsData)");
         builder.AppendLine("    {");
+        builder.AppendLine("        try");
+        builder.AppendLine("        {");
         if (hasScope)
         {
-            builder.AppendLine("        using var scope = global::Gtk.BuilderCScope.New();");
+            builder.AppendLine("            using var scope = global::Gtk.BuilderCScope.New();");
             foreach (var callback in callbacks)
-                builder.Append("        global::Giral.ComponentTemplate.AddCallback(scope, ").Append(Literal(callback.Handler)).Append(", (nint)(delegate* unmanaged<nint, nint, void>)&").Append(CallbackName(callback)).AppendLine(");");
-            ComputedClosures.AppendRegistrations(builder, closures, "scope", "        ");
+                builder.Append("            global::Giral.ComponentTemplate.AddCallback(scope, ").Append(Literal(callback.Handler)).Append(", (nint)(delegate* unmanaged<nint, nint, void>)&").Append(CallbackName(callback)).AppendLine(");");
+            ComputedClosures.AppendRegistrations(builder, closures, "scope", "            ");
         }
         foreach (var nested in nestedComponents)
-            builder.Append("        global::").Append(nested).AppendLine(".GetGType();");
+            builder.Append("            global::").Append(nested).AppendLine(".GetGType();");
         if (properties.Count != 0)
         {
             var nativeName = (string?)component.GetAttributes().FirstOrDefault(IsSubclassAttribute)?.ConstructorArguments.FirstOrDefault().Value ?? "";
-            builder.Append("        global::Giral.NativeComponentMembers.InstallProperties(cls, ").Append(Literal(nativeName)).AppendLine(", new global::Giral.NativeComponentMembers.NativeComponentProperty[]");
-            builder.AppendLine("        {");
+            builder.Append("            global::Giral.NativeComponentMembers.InstallProperties(cls, ").Append(Literal(nativeName)).AppendLine(", new global::Giral.NativeComponentMembers.NativeComponentProperty[]");
+            builder.AppendLine("            {");
             foreach (var property in properties)
-                builder.Append("            new(").Append(Literal(property.NativeName)).Append(", global::Giral.NativeValueKind.").Append(property.Kind).Append(", ").Append(property.Nullable ? "true" : "false").Append(", ").Append(property.Construct ? "true" : "false").AppendLine("),");
-            builder.AppendLine("        });");
+                builder.Append("                new(").Append(Literal(property.NativeName)).Append(", global::Giral.NativeValueKind.").Append(property.Kind).Append(", ").Append(property.Nullable ? "true" : "false").Append(", ").Append(property.Construct ? "true" : "false").AppendLine("),");
+            builder.AppendLine("            });");
         }
         foreach (var signal in signals)
-            builder.Append("        ").Append(signal.FieldName).Append(" = global::Giral.NativeComponentMembers.RegisterSignal(GetGType(), ").Append(Literal(signal.NativeName)).AppendLine(");");
-        builder.Append("        global::Giral.ComponentTemplate.SetTemplate(cls, typeof(").Append(typeName).Append(" ).Assembly, ").Append(Literal(resource));
+            builder.Append("            ").Append(signal.FieldName).Append(" = global::Giral.NativeComponentMembers.RegisterSignal(GetGType(), ").Append(Literal(signal.NativeName)).AppendLine(");");
+        builder.Append("            global::Giral.ComponentTemplate.SetTemplate(cls, typeof(").Append(typeName).Append(" ).Assembly, ").Append(Literal(resource));
         if (hasScope)
             builder.Append(", scope");
         builder.AppendLine(");");
         foreach (var child in children)
-            builder.Append("        global::Giral.ComponentTemplate.BindChild(cls, ").Append(Literal(child.Id)).AppendLine(");");
+            builder.Append("            global::Giral.ComponentTemplate.BindChild(cls, ").Append(Literal(child.Id)).AppendLine(");");
+        builder.AppendLine("        }");
+        builder.AppendLine("        catch (global::System.Exception exception)");
+        builder.AppendLine("        {");
+        builder.Append("            global::Giral.ComponentTemplate.Report(exception, \"TemplateClassInit\", ").Append(Literal(component.Name)).AppendLine(");");
+        builder.AppendLine("        }");
         builder.AppendLine("    }");
         builder.AppendLine("    static partial void CompositeTemplateInstanceInit(nint instance, nint cls)");
         builder.AppendLine("    {");
-        builder.AppendLine("        global::Giral.ComponentTemplate.Initialize(instance);");
+        builder.AppendLine("        try");
+        builder.AppendLine("        {");
+        builder.AppendLine("            global::Giral.ComponentTemplate.Initialize(instance);");
+        builder.AppendLine("        }");
+        builder.AppendLine("        catch (global::System.Exception exception)");
+        builder.AppendLine("        {");
+        builder.Append("            global::Giral.ComponentTemplate.Report(exception, \"TemplateInstanceInit\", ").Append(Literal(component.Name)).AppendLine(");");
+        builder.AppendLine("        }");
         builder.AppendLine("    }");
         builder.AppendLine("    static partial void CompositeTemplateDispose(nint instance)");
         builder.AppendLine("    {");
-        builder.AppendLine("        global::Giral.ComponentTemplate.Dispose(instance, GetGType());");
+        builder.AppendLine("        try");
+        builder.AppendLine("        {");
+        builder.AppendLine("            global::Giral.ComponentTemplate.Dispose(instance, GetGType());");
+        builder.AppendLine("        }");
+        builder.AppendLine("        catch (global::System.Exception exception)");
+        builder.AppendLine("        {");
+        builder.Append("            global::Giral.ComponentTemplate.Report(exception, \"TemplateDispose\", ").Append(Literal(component.Name)).AppendLine(");");
+        builder.AppendLine("        }");
         builder.AppendLine("    }");
         builder.AppendLine("    partial void CompositeTemplateInitialize()");
         builder.AppendLine("    {");
@@ -362,17 +383,17 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             builder.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
             builder.Append("    private static void ").Append(CallbackName(callback)).AppendLine("(nint first, nint second)");
             builder.AppendLine("    {");
-            builder.Append("        var selfPointer = ").Append(callback.Swapped ? "first" : "second").AppendLine(";");
-            builder.Append("        var senderPointer = ").Append(callback.Swapped ? "second" : "first").AppendLine(";");
-            builder.Append("        var self = global::Giral.ComponentTemplate.Callback<").Append(typeName).AppendLine(">(selfPointer);");
-            builder.AppendLine("        if (self is null) return;");
-            if (callback.TakesSender)
-            {
-                builder.Append("        var sender = global::Giral.ComponentTemplate.Callback<").Append(callback.SenderType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).AppendLine(">(senderPointer);");
-                builder.AppendLine("        if (sender is null) return;");
-            }
             builder.AppendLine("        try");
             builder.AppendLine("        {");
+            builder.Append("            var selfPointer = ").Append(callback.Swapped ? "first" : "second").AppendLine(";");
+            builder.Append("            var senderPointer = ").Append(callback.Swapped ? "second" : "first").AppendLine(";");
+            builder.Append("            var self = global::Giral.ComponentTemplate.Callback<").Append(typeName).AppendLine(">(selfPointer);");
+            builder.AppendLine("            if (self is null) return;");
+            if (callback.TakesSender)
+            {
+                builder.Append("            var sender = global::Giral.ComponentTemplate.Callback<").Append(callback.SenderType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).AppendLine(">(senderPointer);");
+                builder.AppendLine("            if (sender is null) return;");
+            }
             builder.Append("            self.").Append(Escape(callback.Handler)).Append('(');
             if (callback.TakesSender)
                 builder.Append("sender");
@@ -380,7 +401,7 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             builder.AppendLine("        }");
             builder.AppendLine("        catch (global::System.Exception exception)");
             builder.AppendLine("        {");
-            builder.AppendLine("            global::Giral.ComponentTemplate.Report(exception);");
+            builder.Append("            global::Giral.ComponentTemplate.Report(exception, \"TemplateCallback\", ").Append(Literal(component.Name + "." + callback.Handler)).AppendLine(");");
             builder.AppendLine("        }");
             builder.AppendLine("    }");
         }

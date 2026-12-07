@@ -25,6 +25,7 @@ public sealed class ScopedOperation<TInput, TResult>
     private readonly Action<TResult> publish;
     private readonly OperationPolicy policy;
     private readonly Action<TResult>? releaseUndelivered;
+    private readonly ErrorSubsystem subsystem;
     private readonly Queue<Request> queue = new();
     private readonly HashSet<Request> active = new();
     private Request? latest;
@@ -34,6 +35,13 @@ public sealed class ScopedOperation<TInput, TResult>
     public ScopedOperation(LifetimeScope lifetime, IUiDispatcher dispatcher,
         Func<TInput, CancellationToken, ValueTask<TResult>> execute, Action<TResult> publish,
         OperationPolicy policy = OperationPolicy.LatestWins, Action<TResult>? releaseUndelivered = null)
+        : this(lifetime, dispatcher, execute, publish, policy, releaseUndelivered, ErrorSubsystem.Lifetime)
+    {
+    }
+
+    internal ScopedOperation(LifetimeScope lifetime, IUiDispatcher dispatcher,
+        Func<TInput, CancellationToken, ValueTask<TResult>> execute, Action<TResult> publish,
+        OperationPolicy policy, Action<TResult>? releaseUndelivered, ErrorSubsystem subsystem)
     {
         this.lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
         this.dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
@@ -41,6 +49,7 @@ public sealed class ScopedOperation<TInput, TResult>
         this.publish = publish ?? throw new ArgumentNullException(nameof(publish));
         this.policy = policy;
         this.releaseUndelivered = releaseUndelivered;
+        this.subsystem = subsystem;
         dispatcher.VerifyAccess();
         lifetime.OnRetire(Release);
     }
@@ -98,7 +107,7 @@ public sealed class ScopedOperation<TInput, TResult>
         active.Add(request);
         try
         {
-            lifetime.Run(scopeToken => Execute(request, scopeToken));
+            lifetime.Run(scopeToken => Execute(request, scopeToken), subsystem, "RunAsync");
         }
         catch (Exception ex)
         {
@@ -114,18 +123,56 @@ public sealed class ScopedOperation<TInput, TResult>
         try
         {
             var result = await execute(request.Input!, linked.Token);
-            dispatcher.VerifyAccess();
-            Complete(request, result);
+            if (dispatcher.CheckAccess())
+            {
+                Complete(request, result);
+                return;
+            }
+
+            PostUiContinuation(
+                () => Complete(request, result),
+                stoppingError =>
+                {
+                    try { ReleaseResult(result); }
+                    catch (Exception releaseError) { stoppingError = new AggregateException(stoppingError, releaseError); }
+                    request.Fail(stoppingError);
+                });
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested)
         {
-            dispatcher.VerifyAccess();
-            FinishActual(request, OperationDisposition.Cancelled);
+            if (dispatcher.CheckAccess())
+            {
+                FinishActual(request, OperationDisposition.Cancelled);
+                return;
+            }
+
+            PostUiContinuation(
+                () => FinishActual(request, OperationDisposition.Cancelled),
+                _ => request.Finish(OperationDisposition.Cancelled));
         }
         catch (Exception ex)
         {
-            dispatcher.VerifyAccess();
-            Fail(request, ex);
+            if (dispatcher.CheckAccess())
+            {
+                Fail(request, ex);
+                return;
+            }
+
+            PostUiContinuation(
+                () => Fail(request, ex),
+                _ => request.Fail(ex));
+        }
+    }
+
+    private void PostUiContinuation(Action onUi, Action<Exception> onRejected)
+    {
+        try
+        {
+            dispatcher.Post(onUi);
+        }
+        catch (Exception ex)
+        {
+            onRejected(ex);
         }
     }
 
@@ -172,7 +219,7 @@ public sealed class ScopedOperation<TInput, TResult>
         }
         catch (Exception ex)
         {
-            if (request.Terminal) lifetime.Report(ex);
+            if (request.Terminal) lifetime.Report(ex, subsystem, "ReleaseUndelivered", ErrorPhase.Teardown);
             else request.Fail(ex);
         }
         finally
@@ -204,7 +251,7 @@ public sealed class ScopedOperation<TInput, TResult>
     {
         if (request.Terminal || request.Settling) return;
         request.Finish(disposition);
-        request.CancelSafely(lifetime);
+        request.CancelSafely(lifetime, subsystem);
         if (!active.Contains(request))
         {
             request.Dispose();
@@ -256,7 +303,7 @@ public sealed class ScopedOperation<TInput, TResult>
         try { ReleaseResult(result); }
         catch (Exception ex)
         {
-            if (request.Terminal) lifetime.Report(ex);
+            if (request.Terminal) lifetime.Report(ex, subsystem, "ReleaseUndelivered", ErrorPhase.Teardown);
             else request.Fail(ex);
         }
         finally
@@ -296,10 +343,10 @@ public sealed class ScopedOperation<TInput, TResult>
             CallerToken = default;
             Completion.TrySetException(error);
         }
-        internal void CancelSafely(LifetimeScope scope)
+        internal void CancelSafely(LifetimeScope scope, ErrorSubsystem subsystem)
         {
             try { Cancellation.Cancel(); }
-            catch (Exception ex) { scope.Report(ex); }
+            catch (Exception ex) { scope.Report(ex, subsystem, "Cancel", ErrorPhase.Teardown); }
         }
         internal void Dispose()
         {

@@ -198,8 +198,16 @@ public static class WindowStateTracking
         private sealed class Relay
         {
             internal Tracking? Target { get; set; }
-            internal void Notify(GObject.Object sender, GObject.Object.NotifySignalArgs args) => Target?.OnWindowNotify();
-            internal void Unmap(Gtk.Widget sender, EventArgs args) => Target?.CaptureNormalSize();
+            internal void Notify(GObject.Object sender, GObject.Object.NotifySignalArgs args)
+            {
+                try { Target?.OnWindowNotify(); }
+                catch (Exception error) { Target?.Report(error, "WindowStateNotify", ErrorPhase.Execution); }
+            }
+            internal void Unmap(Gtk.Widget sender, EventArgs args)
+            {
+                try { Target?.CaptureNormalSize(); }
+                catch (Exception error) { Target?.Report(error, "WindowUnmap", ErrorPhase.Execution); }
+            }
         }
 
         private void OnWindowNotify()
@@ -217,9 +225,12 @@ public static class WindowStateTracking
                 return;
             released = true;
             callbacks.Target = null;
-            GObject.Object.NotifySignal.Disconnect(window, callbacks.Notify);
-            window.OnUnmap -= callbacks.Unmap;
-            CaptureNormalSize();
+            try { GObject.Object.NotifySignal.Disconnect(window, callbacks.Notify); }
+            catch (Exception error) { Report(error, "DisconnectWindowState", ErrorPhase.Teardown); }
+            try { window.OnUnmap -= callbacks.Unmap; }
+            catch (Exception error) { Report(error, "DisconnectWindowUnmap", ErrorPhase.Teardown); }
+            try { CaptureNormalSize(); }
+            catch (Exception error) { Report(error, "CaptureWindowSize", ErrorPhase.Teardown); }
             Save();
         }
 
@@ -246,8 +257,11 @@ public static class WindowStateTracking
             }
             catch (Exception error)
             {
-                context.Lifetime.Report(error);
+                Report(error, "SaveWindowState", ErrorPhase.Teardown);
             }
         }
+
+        private void Report(Exception error, string operation, ErrorPhase phase) =>
+            context.Lifetime.Report(error, ErrorSubsystem.Desktop, operation, phase);
     }
 }

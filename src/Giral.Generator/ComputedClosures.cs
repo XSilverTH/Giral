@@ -224,7 +224,8 @@ internal static class ComputedClosures
             builder.AppendLine("    }")
                 .AppendLine("    catch (global::System.Exception exception)")
                 .AppendLine("    {")
-                .AppendLine("        global::Giral.ComponentTemplate.Report(exception);")
+                .Append("        global::Giral.ComponentTemplate.Report(exception, \"ComputedExpression\", ")
+                .Append(SymbolDisplay.FormatLiteral(callback.Method.Name, true)).AppendLine(");")
                 .Append("        return ").Append(DefaultAbi(callback.Result)).AppendLine(";")
                 .AppendLine("    }")
                 .AppendLine("}");
