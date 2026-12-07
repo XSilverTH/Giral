@@ -91,6 +91,9 @@ internal sealed class UiDispatcher(ErrorReporter reporter) : IUiDispatcher
     // Internal continuations remain dispatchable while asynchronous cleanup drains.
     internal SynchronizationContext CreateContext() => new UiContext(this);
 
+    internal static IUiDispatcher? TryFromCurrentSynchronizationContext() =>
+        SynchronizationContext.Current is UiContext context ? context.Dispatcher : null;
+
     internal void BeginStop()
     {
         VerifyAccess();
@@ -195,6 +198,8 @@ internal sealed class UiDispatcher(ErrorReporter reporter) : IUiDispatcher
 
     private sealed class UiContext(UiDispatcher dispatcher) : SynchronizationContext
     {
+        internal IUiDispatcher Dispatcher => dispatcher;
+
         public override SynchronizationContext CreateCopy() => new UiContext(dispatcher);
 
         public override void Post(SendOrPostCallback d, object? state)

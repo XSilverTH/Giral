@@ -31,23 +31,54 @@ public sealed class ScopedCoalescer<T> : IDisposable
         registration = lifetime.OnRetire(Dispose);
     }
 
+    public bool IsPending
+    {
+        get
+        {
+            lock (gate)
+                return !disposed && (hasValue || refreshQueued || timer is not null);
+        }
+    }
+
     /// <summary>Publishes a new state from any thread. Older pending state is replaced.</summary>
     public void Publish(T value)
     {
+        LifetimeScope? owner;
         lock (gate)
         {
-            if (disposed || lifetime?.IsActive != true) return;
+            if (disposed || (owner = lifetime)?.IsActive != true) return;
             latest = value;
             hasValue = true;
             if (refreshQueued) return;
             refreshQueued = true;
         }
         try { dispatcher.Post(Schedule); }
+        catch (InvalidOperationException) when (disposed || owner.IsRetired || !owner.IsActive)
+        {
+            lock (gate) refreshQueued = false;
+        }
         catch
         {
             lock (gate) refreshQueued = false;
             throw;
         }
+    }
+
+    /// <summary>Cancels any pending delivery without disposing the coalescer.</summary>
+    public void Cancel()
+    {
+        dispatcher.VerifyAccess();
+        IDisposable? timerToDispose;
+        lock (gate)
+        {
+            if (disposed) return;
+            hasValue = false;
+            latest = default;
+            refreshQueued = false;
+            timerToDispose = timer;
+            timer = null;
+        }
+        timerToDispose?.Dispose();
     }
 
     private void Schedule()
@@ -104,4 +135,26 @@ public sealed class ScopedCoalescer<T> : IDisposable
         timerToDispose?.Dispose();
         registrationToDispose?.Dispose();
     }
+}
+
+/// <summary>Coalesces repeated parameterless triggers via debounce or throttle under a lifetime.</summary>
+public sealed class ScopedCoalescer : IDisposable
+{
+    private readonly ScopedCoalescer<bool> inner;
+
+    internal ScopedCoalescer(LifetimeScope lifetime, IUiDispatcher dispatcher, TimeSpan interval, bool debounce, Action callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        inner = new ScopedCoalescer<bool>(lifetime, dispatcher, interval, debounce, _ => callback());
+    }
+
+    public bool IsPending => inner.IsPending;
+
+    /// <summary>Signals an event from any thread to be delivered according to the coalescing policy.</summary>
+    public void Trigger() => inner.Publish(true);
+
+    /// <summary>Cancels any pending trigger without disposing the coalescer.</summary>
+    public void Cancel() => inner.Cancel();
+
+    public void Dispose() => inner.Dispose();
 }
