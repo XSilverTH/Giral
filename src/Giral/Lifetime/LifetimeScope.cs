@@ -205,6 +205,17 @@ public sealed class LifetimeScope : IAsyncDisposable
         return new ValueTask(state.Completion.Task);
     }
 
+    internal ValueTask WaitForCompletionAsync()
+    {
+        VerifyAccess();
+        var plan = PrepareRetire();
+        var state = disposal!;
+        state.AwaitedByCaller = true;
+        if (plan is not null)
+            StartDrain(plan, observeUnhandledFailures: false);
+        return new ValueTask(state.Completion.Task);
+    }
+
     internal bool IsExecutingWithin()
     {
         for (var current = CurrentExecution.Value; current is not null; current = current.Parent)

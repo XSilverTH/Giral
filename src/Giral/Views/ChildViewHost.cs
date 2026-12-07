@@ -8,11 +8,12 @@ public sealed class ChildViewHost : IAsyncDisposable
 {
     private readonly Gtk.Box slot;
     private readonly ViewContext ownerContext;
+    private readonly LifetimeScope hostLifetime;
     private readonly SemaphoreSlim operations = new(1, 1);
-    private readonly TaskCompletionSource ownerDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly IDisposable ownerRelease;
+    private readonly List<Task> retiringViews = new();
     private HostedView? hosted;
-    private bool disposeRequested;
+    private bool retired;
+    private bool releasingHost;
 
     public ChildViewHost(Gtk.Box slot, ViewContext context)
     {
@@ -21,9 +22,9 @@ public sealed class ChildViewHost : IAsyncDisposable
         ownerContext.Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!ownerContext.Lifetime.IsActive, ownerContext.Lifetime);
 
-        // LifetimeScope's work tracking makes the owner's drain include this host's async cleanup.
-        ownerContext.Lifetime.Run(_ => ownerDrain.Task);
-        ownerRelease = ownerContext.Lifetime.OnRelease(() => _ = DisposeAsync());
+        hostLifetime = ownerContext.Lifetime.CreateChild();
+        hostLifetime.OnRetire(OnHostRetired);
+        hostLifetime.OnReleaseAsync(OnHostReleaseAsync);
     }
 
     /// <summary>
@@ -35,27 +36,28 @@ public sealed class ChildViewHost : IAsyncDisposable
         where T : class, IManagedView
     {
         ownerContext.Dispatcher.VerifyAccess();
-        ObjectDisposedException.ThrowIf(disposeRequested, this);
-        await operations.WaitAsync(cancellationToken);
+        ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLifetime.CancellationToken);
+        await operations.WaitAsync(linked.Token);
         try
         {
-            ObjectDisposedException.ThrowIf(disposeRequested, this);
-            cancellationToken.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
+            linked.Token.ThrowIfCancellationRequested();
 
-            await ClearCoreAsync();
+            RetireCurrent();
             ownerContext.Dispatcher.VerifyAccess();
-            ObjectDisposedException.ThrowIf(disposeRequested, this);
-            cancellationToken.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
+            linked.Token.ThrowIfCancellationRequested();
 
-            var lifetime = ownerContext.Lifetime.CreateChild();
-            var candidate = new HostedView(lifetime);
+            var viewLifetime = hostLifetime.CreateChild();
+            var candidate = new HostedView(viewLifetime);
             try
             {
                 var view = ActivatorUtilities.CreateInstance<T>(ownerContext.Services);
                 candidate.View = view;
-                view.AttachContext(new ViewContext(ownerContext, lifetime));
+                view.AttachContext(ownerContext.WithLifetime(viewLifetime));
                 ownerContext.Dispatcher.VerifyAccess();
-                cancellationToken.ThrowIfCancellationRequested();
+                linked.Token.ThrowIfCancellationRequested();
 
                 var root = view.CreateRoot() ?? throw new InvalidOperationException("A managed view returned a null root widget.");
                 if (root.Parent is not null)
@@ -67,7 +69,7 @@ public sealed class ChildViewHost : IAsyncDisposable
                 candidate.Activated = true;
                 view.Activate();
                 ownerContext.Dispatcher.VerifyAccess();
-                cancellationToken.ThrowIfCancellationRequested();
+                linked.Token.ThrowIfCancellationRequested();
                 return view;
             }
             catch (Exception failure)
@@ -76,10 +78,17 @@ public sealed class ChildViewHost : IAsyncDisposable
                     hosted = null;
                 try
                 {
-                    await ReleaseAsync(candidate);
+                    DetachAndRetire(candidate);
+                    if (!candidate.Lifetime.IsExecutingWithin())
+                        await CompleteRetirementAsync(candidate);
+                    else
+                        TrackRetirement(candidate);
                     ownerContext.Dispatcher.VerifyAccess();
                 }
-                catch (Exception cleanupFailure) { throw new AggregateException(failure, cleanupFailure); }
+                catch (Exception cleanupFailure)
+                {
+                    throw new AggregateException(failure, cleanupFailure);
+                }
                 throw;
             }
         }
@@ -92,13 +101,13 @@ public sealed class ChildViewHost : IAsyncDisposable
     public async ValueTask ClearAsync()
     {
         ownerContext.Dispatcher.VerifyAccess();
-        ObjectDisposedException.ThrowIf(disposeRequested, this);
-        await operations.WaitAsync();
+        ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
+        await operations.WaitAsync(hostLifetime.CancellationToken);
         ownerContext.Dispatcher.VerifyAccess();
         try
         {
-            ObjectDisposedException.ThrowIf(disposeRequested, this);
-            await ClearCoreAsync();
+            ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
+            RetireCurrent();
             ownerContext.Dispatcher.VerifyAccess();
         }
         finally
@@ -107,91 +116,136 @@ public sealed class ChildViewHost : IAsyncDisposable
         }
     }
 
+    /// <summary>Synchronously retires this host and any mounted child view without blocking on outstanding work.</summary>
+    public void Retire()
+    {
+        ownerContext.Dispatcher.VerifyAccess();
+        hostLifetime.Retire();
+    }
+
     public ValueTask DisposeAsync()
     {
         ownerContext.Dispatcher.VerifyAccess();
-        if (disposeRequested)
-            return new ValueTask(ownerDrain.Task);
-
-        disposeRequested = true;
-        _ = CompleteDisposeAsync();
-        return new ValueTask(ownerDrain.Task);
+        return hostLifetime.DisposeAsync();
     }
 
-    private async Task CompleteDisposeAsync()
+    private void OnHostRetired()
     {
-        try
-        {
-            await DisposeCoreAsync();
-            ownerDrain.TrySetResult();
-        }
-        catch (Exception ex)
-        {
-            ownerDrain.TrySetException(ex);
-        }
+        retired = true;
+        var previous = hosted;
+        if (previous is null)
+            return;
+        hosted = null;
+        DetachAndRetire(previous);
+        TrackRetirement(previous);
     }
 
-    private async Task DisposeCoreAsync()
+    private async ValueTask OnHostReleaseAsync()
     {
-        Exception? failure = null;
+        List<Exception>? failures = null;
+        await operations.WaitAsync();
+        ownerContext.Dispatcher.VerifyAccess();
         try
         {
-            await operations.WaitAsync();
-            ownerContext.Dispatcher.VerifyAccess();
-            try
+            releasingHost = true;
+            if (hosted is { } remaining)
             {
-                await ClearCoreAsync();
-                ownerContext.Dispatcher.VerifyAccess();
+                hosted = null;
+                DetachAndRetire(remaining);
+                TrackRetirement(remaining);
             }
-            finally { operations.Release(); }
-        }
-        catch (Exception ex)
-        {
-            failure = ex;
+
+            var pending = retiringViews.ToArray();
+            retiringViews.Clear();
+            foreach (var task in pending)
+            {
+                try
+                {
+                    await task;
+                    ownerContext.Dispatcher.VerifyAccess();
+                }
+                catch (Exception ex)
+                {
+                    (failures ??= []).Add(ex);
+                }
+            }
         }
         finally
         {
-            try { ownerRelease.Dispose(); }
-            catch (Exception ex) { failure = failure is null ? ex : new AggregateException(failure, ex); }
+            operations.Release();
         }
 
-        if (failure is not null)
-            throw failure;
+        if (failures is { Count: 1 })
+            throw failures[0];
+        if (failures is { Count: > 1 })
+            throw new AggregateException(failures);
     }
 
-    private async ValueTask ClearCoreAsync()
+    private void RetireCurrent()
     {
         var previous = hosted;
         if (previous is null)
             return;
         hosted = null;
-        await ReleaseAsync(previous);
-        ownerContext.Dispatcher.VerifyAccess();
+        DetachAndRetire(previous);
+        TrackRetirement(previous);
     }
 
-    private async ValueTask ReleaseAsync(HostedView previous)
+    private void DetachAndRetire(HostedView previous)
     {
-        List<Exception>? failures = null;
         if (previous.Activated && previous.View is not null)
         {
             previous.Activated = false;
             try
             {
-                await previous.View.DeactivateAsync();
+                previous.View.Deactivate();
                 ownerContext.Dispatcher.VerifyAccess();
             }
-            catch (Exception ex) { (failures ??= []).Add(ex); }
+            catch (Exception ex)
+            {
+                hostLifetime.Report(ex);
+            }
         }
 
         if (previous.Root is { } root && ReferenceEquals(root.Parent, slot))
         {
             try { slot.Remove(root); }
-            catch (Exception ex) { (failures ??= []).Add(ex); }
+            catch (Exception ex) { hostLifetime.Report(ex); }
         }
 
+        try { previous.Lifetime.Retire(); }
+        catch (Exception ex) { hostLifetime.Report(ex); }
+    }
+
+    private void TrackRetirement(HostedView previous)
+    {
+        retiringViews.RemoveAll(static task => task.IsCompletedSuccessfully);
+        var task = CompleteRetirementAsync(previous);
+        if (task.IsCompletedSuccessfully)
+            return;
+        retiringViews.Add(ObserveRetirementAsync(task));
+    }
+
+    private async Task ObserveRetirementAsync(Task task)
+    {
         try
         {
-            await previous.Lifetime.DisposeAsync();
+            await task;
+        }
+        catch (Exception ex)
+        {
+            if (releasingHost)
+                throw;
+            hostLifetime.Report(ex);
+        }
+    }
+
+    private async Task CompleteRetirementAsync(HostedView previous)
+    {
+        List<Exception>? failures = null;
+        try
+        {
+            await previous.Lifetime.WaitForCompletionAsync();
             ownerContext.Dispatcher.VerifyAccess();
         }
         catch (Exception ex) { (failures ??= []).Add(ex); }

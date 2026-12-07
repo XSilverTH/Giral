@@ -5,14 +5,14 @@ public sealed class DestinationSelector : IAsyncDisposable
 {
     private readonly ViewContext ownerContext;
     private readonly INavigationHost host;
+    private readonly LifetimeScope hostLifetime;
     private readonly Dictionary<string, Destination> destinations = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim operations = new(1, 1);
-    private readonly TaskCompletionSource ownerDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly CancellationTokenSource stop;
-    private readonly IDisposable ownerRelease;
+    private readonly List<Task> retiringWork = new();
     private Destination? current;
     private string? selectedId;
-    private bool disposeRequested;
+    private bool retired;
+    private bool releasingHost;
     private bool changingHost;
     private bool registering;
 
@@ -22,11 +22,11 @@ public sealed class DestinationSelector : IAsyncDisposable
         this.host = host ?? throw new ArgumentNullException(nameof(host));
         ownerContext.Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!ownerContext.Lifetime.IsActive, ownerContext.Lifetime);
-        stop = CancellationTokenSource.CreateLinkedTokenSource(ownerContext.Lifetime.CancellationToken);
 
+        hostLifetime = ownerContext.Lifetime.CreateChild();
+        hostLifetime.OnRetire(OnHostRetired);
+        hostLifetime.OnReleaseAsync(OnHostReleaseAsync);
         host.Selected += OnHostSelected;
-        ownerContext.Lifetime.Run(_ => ownerDrain.Task);
-        ownerRelease = ownerContext.Lifetime.OnRelease(() => _ = DisposeAsync());
     }
 
     public string? SelectedId => selectedId;
@@ -35,7 +35,7 @@ public sealed class DestinationSelector : IAsyncDisposable
     public void Register<T>(string id, string title, T parameter, Func<ViewContext, T, IManagedView> factory, bool retain = true)
     {
         ownerContext.Dispatcher.VerifyAccess();
-        ObjectDisposedException.ThrowIf(disposeRequested, this);
+        ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(title);
         ArgumentNullException.ThrowIfNull(factory);
@@ -61,20 +61,20 @@ public sealed class DestinationSelector : IAsyncDisposable
     public async ValueTask<bool> SelectAsync(string id, CancellationToken token = default)
     {
         ownerContext.Dispatcher.VerifyAccess();
-        ObjectDisposedException.ThrowIf(disposeRequested, this);
+        ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
         if (!destinations.TryGetValue(id, out var target))
             throw new KeyNotFoundException($"No destination with id '{id}' is registered.");
 
-        using var linked = token.CanBeCanceled && token != stop.Token
-            ? CancellationTokenSource.CreateLinkedTokenSource(token, stop.Token)
+        using var linked = token.CanBeCanceled && token != hostLifetime.CancellationToken
+            ? CancellationTokenSource.CreateLinkedTokenSource(token, hostLifetime.CancellationToken)
             : null;
-        token = linked?.Token ?? stop.Token;
+        token = linked?.Token ?? hostLifetime.CancellationToken;
 
         await operations.WaitAsync(token);
         try
         {
             ownerContext.Dispatcher.VerifyAccess();
-            ObjectDisposedException.ThrowIf(disposeRequested, this);
+            ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
             token.ThrowIfCancellationRequested();
             if (ReferenceEquals(current, target))
                 return true;
@@ -110,11 +110,11 @@ public sealed class DestinationSelector : IAsyncDisposable
                         previous.HasSavedState = true;
                     }
                     if (!previous.Retain)
-                        await ReleaseViewAsync(previous);
+                        RetireView(previous);
                     else if (previous.Activated)
                     {
                         previous.Activated = false;
-                        await previous.View!.DeactivateAsync();
+                        previous.View!.Deactivate();
                     }
                     ownerContext.Dispatcher.VerifyAccess();
                 }
@@ -143,18 +143,18 @@ public sealed class DestinationSelector : IAsyncDisposable
                         if (target.Activated && target.View is not null)
                         {
                             target.Activated = false;
-                            await target.View.DeactivateAsync();
+                            target.View.Deactivate();
                             ownerContext.Dispatcher.VerifyAccess();
                         }
                     }
                     else
                     {
-                        await ReleaseViewAsync(target);
+                        RetireView(target);
                         ownerContext.Dispatcher.VerifyAccess();
                     }
                 }
-                catch (Exception cleanupFailure) { ownerContext.Lifetime.Report(cleanupFailure); }
-                if (previous is not null && !disposeRequested && ownerContext.Lifetime.IsActive)
+                catch (Exception cleanupFailure) { hostLifetime.Report(cleanupFailure); }
+                if (previous is not null && !retired && hostLifetime.IsActive)
                 {
                     try
                     {
@@ -170,7 +170,7 @@ public sealed class DestinationSelector : IAsyncDisposable
                     }
                     catch (Exception restoreFailure)
                     {
-                        ownerContext.Lifetime.Report(restoreFailure);
+                        hostLifetime.Report(restoreFailure);
                     }
                 }
                 current = previous;
@@ -181,64 +181,73 @@ public sealed class DestinationSelector : IAsyncDisposable
         finally { operations.Release(); }
     }
 
+    /// <summary>Synchronously retires this selector and its mounted views without blocking on outstanding work.</summary>
+    public void Retire()
+    {
+        ownerContext.Dispatcher.VerifyAccess();
+        hostLifetime.Retire();
+    }
+
     public ValueTask DisposeAsync()
     {
         ownerContext.Dispatcher.VerifyAccess();
-        if (disposeRequested)
-            return new ValueTask(ownerDrain.Task);
-        disposeRequested = true;
-        _ = CompleteDisposeAsync();
-        return new ValueTask(ownerDrain.Task);
+        return hostLifetime.DisposeAsync();
     }
 
-    private async Task CompleteDisposeAsync()
+    private void OnHostRetired()
+    {
+        retired = true;
+        host.Selected -= OnHostSelected;
+    }
+
+    private async ValueTask OnHostReleaseAsync()
     {
         Exception? failure = null;
-        try { stop.Cancel(); }
-        catch (Exception ex) { failure = ex; }
+        await operations.WaitAsync();
+        ownerContext.Dispatcher.VerifyAccess();
         try
         {
-            await operations.WaitAsync();
-            ownerContext.Dispatcher.VerifyAccess();
-            try
+            releasingHost = true;
+            foreach (var destination in destinations.Values)
             {
-                foreach (var destination in destinations.Values)
-                {
-                    try { await ReleaseViewAsync(destination); }
-                    catch (Exception ex) { failure = failure is null ? ex : new AggregateException(failure, ex); }
-                    try { host.Remove(destination.Page); }
-                    catch (Exception ex) { failure = failure is null ? ex : new AggregateException(failure, ex); }
-                }
-                destinations.Clear();
-                current = null;
-                selectedId = null;
-                try { host.Dispose(); }
-                catch (Exception ex) { failure = failure is null ? ex : new AggregateException(failure, ex); }
+                try { await RetireAndDrainViewAsync(destination); }
+                catch (Exception ex) { failure = Combine(failure, ex); }
+                try { host.Remove(destination.Page); }
+                catch (Exception ex) { failure = Combine(failure, ex); }
             }
-            finally { operations.Release(); }
+            destinations.Clear();
+            current = null;
+            selectedId = null;
+
+            var pending = retiringWork.ToArray();
+            retiringWork.Clear();
+            foreach (var task in pending)
+            {
+                try { await task; }
+                catch (Exception ex) { failure = Combine(failure, ex); }
+            }
+
+            try { host.Dispose(); }
+            catch (Exception ex) { failure = Combine(failure, ex); }
         }
-        catch (Exception ex) { failure = failure is null ? ex : new AggregateException(failure, ex); }
         finally
         {
-            host.Selected -= OnHostSelected;
-            stop.Dispose();
-            try { ownerRelease.Dispose(); }
-            catch (Exception ex) { failure = failure is null ? ex : new AggregateException(failure, ex); }
+            operations.Release();
         }
 
-        if (failure is null) ownerDrain.TrySetResult();
-        else ownerDrain.TrySetException(failure);
+        if (failure is not null)
+            throw failure;
     }
 
     private async Task CreateViewAsync(Destination destination)
     {
-        var lifetime = ownerContext.Lifetime.CreateChild();
+        var lifetime = hostLifetime.CreateChild();
         IManagedView? view = null;
         Gtk.Widget? root = null;
         var activationAttempted = false;
         try
         {
-            var context = new ViewContext(ownerContext, lifetime).With(this);
+            var context = ownerContext.WithLifetime(lifetime).With(this);
             view = destination.Factory(context)
                 ?? throw new InvalidOperationException("A destination factory returned a null managed view.");
             view.AttachContext(context);
@@ -261,22 +270,61 @@ public sealed class DestinationSelector : IAsyncDisposable
         {
             if (activationAttempted && view is not null)
             {
-                try { await view.DeactivateAsync(); }
-                catch (Exception cleanupFailure) { ownerContext.Lifetime.Report(cleanupFailure); }
+                try { view.Deactivate(); }
+                catch (Exception cleanupFailure) { hostLifetime.Report(cleanupFailure); }
             }
             if (root is not null && ReferenceEquals(root.Parent, destination.Page.Slot))
                 destination.Page.Slot.Remove(root);
-            try { await lifetime.DisposeAsync(); }
-            finally
+            lifetime.Retire();
+            if (!lifetime.IsExecutingWithin())
             {
-                if (view is not null)
-                    await view.DisposeAsync();
+                try { await lifetime.DisposeAsync(); }
+                finally
+                {
+                    if (view is not null)
+                        await view.DisposeAsync();
+                }
+            }
+            else
+            {
+                TrackRetirement(DrainRetiredViewAsync(view, lifetime));
             }
             throw;
         }
     }
 
-    private async Task ReleaseViewAsync(Destination destination)
+    private void RetireView(Destination destination)
+    {
+        var view = destination.View;
+        if (view is null)
+            return;
+        destination.View = null;
+        var root = destination.Root;
+        destination.Root = null;
+        var lifetime = destination.Lifetime;
+        destination.Lifetime = null;
+
+        if (destination.Activated)
+        {
+            destination.Activated = false;
+            try { view.Deactivate(); }
+            catch (Exception ex) { hostLifetime.Report(ex); }
+        }
+        if (root is not null && ReferenceEquals(root.Parent, destination.Page.Slot))
+        {
+            try { destination.Page.Slot.Remove(root); }
+            catch (Exception ex) { hostLifetime.Report(ex); }
+        }
+        if (lifetime is not null)
+        {
+            try { lifetime.Retire(); }
+            catch (Exception ex) { hostLifetime.Report(ex); }
+        }
+
+        TrackRetirement(DrainRetiredViewAsync(view, lifetime));
+    }
+
+    private async Task RetireAndDrainViewAsync(Destination destination)
     {
         var view = destination.View;
         if (view is null)
@@ -292,7 +340,7 @@ public sealed class DestinationSelector : IAsyncDisposable
             destination.Activated = false;
             try
             {
-                await view.DeactivateAsync();
+                view.Deactivate();
                 ownerContext.Dispatcher.VerifyAccess();
             }
             catch (Exception ex) { (failures ??= []).Add(ex); }
@@ -306,7 +354,7 @@ public sealed class DestinationSelector : IAsyncDisposable
         {
             try
             {
-                await lifetime.DisposeAsync();
+                await lifetime.WaitForCompletionAsync();
                 ownerContext.Dispatcher.VerifyAccess();
             }
             catch (Exception ex) { (failures ??= []).Add(ex); }
@@ -321,18 +369,65 @@ public sealed class DestinationSelector : IAsyncDisposable
         if (failures is { Count: > 1 }) throw new AggregateException(failures);
     }
 
+    private async Task DrainRetiredViewAsync(IManagedView? view, LifetimeScope? lifetime)
+    {
+        List<Exception>? failures = null;
+        if (lifetime is not null)
+        {
+            try
+            {
+                await lifetime.WaitForCompletionAsync();
+                ownerContext.Dispatcher.VerifyAccess();
+            }
+            catch (Exception ex) { (failures ??= []).Add(ex); }
+        }
+        if (view is not null)
+        {
+            try
+            {
+                await view.DisposeAsync();
+                ownerContext.Dispatcher.VerifyAccess();
+            }
+            catch (Exception ex) { (failures ??= []).Add(ex); }
+        }
+        if (failures is { Count: 1 }) throw failures[0];
+        if (failures is { Count: > 1 }) throw new AggregateException(failures);
+    }
+
+    private void TrackRetirement(Task task)
+    {
+        retiringWork.RemoveAll(static t => t.IsCompletedSuccessfully);
+        if (task.IsCompletedSuccessfully)
+            return;
+        retiringWork.Add(ObserveRetirementAsync(task));
+    }
+
+    private async Task ObserveRetirementAsync(Task task)
+    {
+        try
+        {
+            await task;
+        }
+        catch (Exception ex)
+        {
+            if (releasingHost)
+                throw;
+            hostLifetime.Report(ex);
+        }
+    }
+
     private void OnHostSelected(string id)
     {
-        if (changingHost || registering || disposeRequested || !destinations.ContainsKey(id))
+        if (changingHost || registering || retired || !hostLifetime.IsActive || !destinations.ContainsKey(id))
             return;
-        ownerContext.Lifetime.Run(async cancellationToken =>
+        hostLifetime.Run(async cancellationToken =>
         {
             await Task.Yield();
-            if (disposeRequested)
+            if (retired || !hostLifetime.IsActive)
                 return;
             try { await SelectAsync(id, cancellationToken); }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-            catch (Exception ex) { ownerContext.Lifetime.Report(ex); }
+            catch (Exception ex) { hostLifetime.Report(ex); }
         });
     }
 
@@ -349,6 +444,8 @@ public sealed class DestinationSelector : IAsyncDisposable
         try { host.Show(page); }
         finally { changingHost = false; }
     }
+
+    private static Exception Combine(Exception? first, Exception next) => first is null ? next : new AggregateException(first, next);
 
     private sealed class Destination(NavigationPage page, Func<ViewContext, IManagedView> factory, bool retain)
     {

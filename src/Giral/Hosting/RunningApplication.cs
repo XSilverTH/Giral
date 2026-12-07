@@ -96,19 +96,19 @@ public sealed class RunningApplication
             throw new InvalidOperationException("Windows can only be opened while the application is running.");
         var factory = builder.WindowFactory ?? throw new InvalidOperationException("No main window has been configured.");
         var scope = root!.CreateAsyncScope();
-        var lifetime = new LifetimeScope();
+        var windowLifetime = lifetime!.CreateChild();
         Gtk.Window? window = null;
         IWindowSource? controller = null;
         try
         {
             controller = factory(scope.ServiceProvider);
             var managed = controller as IManagedView;
-            managed?.AttachContext(new ViewContext(startupContext!, scope.ServiceProvider, lifetime));
+            managed?.AttachContext(new ViewContext(startupContext!, scope.ServiceProvider, windowLifetime));
             window = controller.CreateWindow();
             managed?.Activate();
             if (Metadata.IconId is { Length: > 0 } iconId)
                 window.SetIconName(iconId);
-            windows.Add(window, new OwnedWindow(scope, controller, lifetime));
+            windows.Add(window, new OwnedWindow(scope, controller, windowLifetime));
             window.Application = application;
             window.Present();
             return window;
@@ -120,7 +120,8 @@ public sealed class RunningApplication
                 windows.Remove(window);
                 try { window.Destroy(); } catch (Exception ex) { Report(ex); }
             }
-            windowClosures.Add(CloseWindowAsync(scope, controller, lifetime));
+            windowLifetime.Retire();
+            windowClosures.Add(CloseWindowAsync(scope, controller, windowLifetime));
             throw;
         }
     }
@@ -155,7 +156,7 @@ public sealed class RunningApplication
                 ValidateScopes = true,
                 ValidateOnBuild = true
             });
-            lifetime = new LifetimeScope();
+            lifetime = new LifetimeScope(Report);
             startupContext = new ViewContext(root, lifetime, dispatcher!);
             if (root.GetService<NativeLocalization>() is { } localization)
                 startupContext = startupContext.With(localization);
@@ -295,16 +296,25 @@ public sealed class RunningApplication
     private void OnWindowRemoved(Gtk.Application.WindowRemovedSignalArgs args) => Guard(() =>
     {
         if (!windows.Remove(args.Window, out var owned)) return;
+        owned.Lifetime.Retire();
         windowClosures.RemoveAll(task => task.IsCompleted);
         windowClosures.Add(CloseWindowAsync(owned.Scope, owned.Controller, owned.Lifetime));
         if (windows.Count == 0) RequestStop();
     });
 
-    private async Task CloseWindowAsync(AsyncServiceScope scope, IWindowSource? controller, LifetimeScope lifetime)
+    private async Task CloseWindowAsync(AsyncServiceScope scope, IWindowSource? controller, LifetimeScope windowLifetime)
     {
         await Task.Yield();
-        // Microsoft DI may dispose subsequent services on a worker after its first async await.
-        // Destroy the framework-owned controller separately on the GTK context.
+        // Retire and drain the managed lifetime and view on the GTK context before Microsoft DI
+        // disposes subsequent services (which may resume on a worker thread after an async await).
+        try
+        {
+            if (controller is IManagedView managed)
+                managed.Deactivate();
+            await windowLifetime.WaitForCompletionAsync();
+        }
+        catch (Exception ex) { Fail(ex); }
+
         try
         {
             if (controller is IAsyncDisposable asynchronous)
@@ -312,9 +322,6 @@ public sealed class RunningApplication
             else if (controller is IDisposable synchronous)
                 synchronous.Dispose();
         }
-        catch (Exception ex) { Fail(ex); }
-
-        try { await lifetime.DisposeAsync(); }
         catch (Exception ex) { Fail(ex); }
 
         try { await scope.DisposeAsync(); }
@@ -338,6 +345,7 @@ public sealed class RunningApplication
             foreach (var (window, owned) in windows.ToArray())
             {
                 windows.Remove(window);
+                owned.Lifetime.Retire();
                 windowClosures.Add(CloseWindowAsync(owned.Scope, owned.Controller, owned.Lifetime));
             }
             await Task.WhenAll(windowClosures.ToArray());

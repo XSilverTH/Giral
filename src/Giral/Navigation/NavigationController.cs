@@ -5,13 +5,13 @@ public sealed class NavigationController : IAsyncDisposable
 {
     private readonly ViewContext context;
     private readonly INavigationHost host;
+    private readonly LifetimeScope hostLifetime;
     private readonly SemaphoreSlim operations = new(1, 1);
-    private readonly TaskCompletionSource ownerDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly CancellationTokenSource stop;
-    private readonly IDisposable ownerRelease;
     private readonly List<Entry> entries = new();
     private readonly List<CachedView> destinationCache = new();
-    private bool disposeRequested;
+    private readonly List<Task> retiringWork = new();
+    private bool retired;
+    private bool releasingHost;
     private bool disposed;
     private bool changingHost;
 
@@ -21,10 +21,10 @@ public sealed class NavigationController : IAsyncDisposable
         this.host = host ?? throw new ArgumentNullException(nameof(host));
         context.Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!context.Lifetime.IsActive, context.Lifetime);
-        stop = CancellationTokenSource.CreateLinkedTokenSource(context.Lifetime.CancellationToken);
+        hostLifetime = context.Lifetime.CreateChild();
+        hostLifetime.OnRetire(OnHostRetired);
+        hostLifetime.OnReleaseAsync(OnHostReleaseAsync);
         host.Selected += OnSelected;
-        context.Lifetime.Run(_ => ownerDrain.Task);
-        ownerRelease = context.Lifetime.OnRelease(() => _ = DisposeAsync());
     }
 
     public int Depth => entries.Count;
@@ -37,8 +37,8 @@ public sealed class NavigationController : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(route);
         context.Dispatcher.VerifyAccess();
-        ObjectDisposedException.ThrowIf(disposeRequested, this);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stop.Token);
+        ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLifetime.CancellationToken);
         await operations.WaitAsync(linked.Token);
         try
         {
@@ -59,9 +59,9 @@ public sealed class NavigationController : IAsyncDisposable
                 try { host.Add(entry.Page); }
                 finally { changingHost = false; }
                 if (previous is not null)
-                    await DeactivateAsync(previous, saveState: true);
+                    DeactivateEntry(previous, saveState: true);
                 linked.Token.ThrowIfCancellationRequested();
-                await ActivateAsync(entry, linked.Token);
+                ActivateEntry(entry, linked.Token);
                 context.Dispatcher.VerifyAccess();
                 Show(entry);
                 entries.Add(entry);
@@ -69,10 +69,10 @@ public sealed class NavigationController : IAsyncDisposable
             }
             catch
             {
-                try { await ReleaseEntryAsync(entry, completeWithoutResult: true); }
-                catch (Exception failure) { context.Lifetime.Report(failure); }
-                if (previous is not null && context.Lifetime.IsActive && !disposeRequested)
-                    await RestoreAsync(previous);
+                try { RetireEntry(entry, completeWithoutResult: true, awaitImmediateIfExternal: true); }
+                catch (Exception failure) { hostLifetime.Report(failure); }
+                if (previous is not null && hostLifetime.IsActive && !retired)
+                    Restore(previous);
                 throw;
             }
         }
@@ -82,9 +82,9 @@ public sealed class NavigationController : IAsyncDisposable
     public async ValueTask<bool> BackAsync(CancellationToken cancellationToken = default)
     {
         context.Dispatcher.VerifyAccess();
-        if (disposeRequested || entries.Count < 2)
+        if (retired || !hostLifetime.IsActive || entries.Count < 2)
             return false;
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stop.Token);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLifetime.CancellationToken);
         await operations.WaitAsync(linked.Token);
         try
         {
@@ -94,57 +94,68 @@ public sealed class NavigationController : IAsyncDisposable
         finally { operations.Release(); }
     }
 
+    /// <summary>Synchronously retires this controller and all hosted pages without blocking on outstanding work.</summary>
+    public void Retire()
+    {
+        context.Dispatcher.VerifyAccess();
+        hostLifetime.Retire();
+    }
+
     public ValueTask DisposeAsync()
     {
         context.Dispatcher.VerifyAccess();
-        if (!disposeRequested)
-        {
-            disposeRequested = true;
-            _ = DisposeCoreAsync();
-        }
-        return new ValueTask(ownerDrain.Task);
+        return hostLifetime.DisposeAsync();
     }
 
-    private async Task DisposeCoreAsync()
+    private void OnHostRetired()
+    {
+        retired = true;
+        host.Selected -= OnSelected;
+        foreach (var entry in entries)
+            entry.FinishWithoutResult();
+    }
+
+    private async ValueTask OnHostReleaseAsync()
     {
         Exception? failure = null;
-        try { stop.Cancel(); }
-        catch (Exception ex) { failure = ex; }
+        await operations.WaitAsync();
+        context.Dispatcher.VerifyAccess();
         try
         {
-            await operations.WaitAsync();
-            context.Dispatcher.VerifyAccess();
-            try
+            releasingHost = true;
+            disposed = true;
+            for (var i = entries.Count - 1; i >= 0; --i)
             {
-                disposed = true;
-                host.Selected -= OnSelected;
-                for (var i = entries.Count - 1; i >= 0; --i)
-                {
-                    var entry = entries[i];
-                    entries.RemoveAt(i);
-                    try { await ReleaseEntryAsync(entry, completeWithoutResult: true); }
-                    catch (Exception ex) { failure = Combine(failure, ex); }
-                }
-                foreach (var cached in destinationCache)
-                {
-                    try { await ReleaseViewAsync(cached.View, cached.Lifetime, cached.Root, false); }
-                    catch (Exception ex) { failure = Combine(failure, ex); }
-                }
-                destinationCache.Clear();
-                try { host.Dispose(); }
+                var entry = entries[i];
+                entries.RemoveAt(i);
+                try { await RetireAndDrainEntryAsync(entry, completeWithoutResult: true); }
                 catch (Exception ex) { failure = Combine(failure, ex); }
             }
-            finally { operations.Release(); }
+            foreach (var cached in destinationCache)
+            {
+                try { await RetireAndDrainViewAsync(cached.View, cached.Lifetime, cached.Root, false); }
+                catch (Exception ex) { failure = Combine(failure, ex); }
+            }
+            destinationCache.Clear();
+
+            var pending = retiringWork.ToArray();
+            retiringWork.Clear();
+            foreach (var task in pending)
+            {
+                try { await task; }
+                catch (Exception ex) { failure = Combine(failure, ex); }
+            }
+
+            try { host.Dispose(); }
+            catch (Exception ex) { failure = Combine(failure, ex); }
         }
-        catch (Exception ex) { failure = Combine(failure, ex); }
         finally
         {
-            stop.Dispose();
-            try { ownerRelease.Dispose(); }
-            catch (Exception ex) { failure = Combine(failure, ex); }
-            if (failure is null) ownerDrain.TrySetResult();
-            else ownerDrain.TrySetException(failure);
+            operations.Release();
         }
+
+        if (failure is not null)
+            throw failure;
     }
 
     private async ValueTask<bool> BackCoreAsync(CancellationToken cancellationToken, Entry target, Action? complete = null)
@@ -158,22 +169,22 @@ public sealed class NavigationController : IAsyncDisposable
         {
             if (!await CanLeaveAsync(current, cancellationToken))
             {
-                if (context.Lifetime.IsActive && !disposeRequested)
+                if (hostLifetime.IsActive && !retired)
                     Show(current);
                 return false;
             }
             cancellationToken.ThrowIfCancellationRequested();
-            await DeactivateAsync(current, saveState: true);
-            await ActivateAsync(target, cancellationToken);
+            DeactivateEntry(current, saveState: true);
+            ActivateEntry(target, cancellationToken);
             Show(target);
         }
         catch
         {
-            if (context.Lifetime.IsActive && !disposeRequested)
+            if (hostLifetime.IsActive && !retired)
             {
-                try { await DeactivateAsync(target, saveState: false); }
-                catch (Exception failure) { context.Lifetime.Report(failure); }
-                await RestoreAsync(current);
+                try { DeactivateEntry(target, saveState: false); }
+                catch (Exception failure) { hostLifetime.Report(failure); }
+                Restore(current);
             }
             throw;
         }
@@ -183,8 +194,7 @@ public sealed class NavigationController : IAsyncDisposable
             var retiring = entries[^1];
             entries.RemoveAt(entries.Count - 1);
             var hasExplicitResult = complete is not null && ReferenceEquals(retiring, current);
-            try { await ReleaseEntryAsync(retiring, completeWithoutResult: !hasExplicitResult); }
-            catch (Exception failure) { context.Lifetime.Report(failure); }
+            RetireEntry(retiring, completeWithoutResult: !hasExplicitResult);
             if (hasExplicitResult)
                 complete!();
         }
@@ -194,9 +204,9 @@ public sealed class NavigationController : IAsyncDisposable
     private async ValueTask<bool> CompleteAsync<TResult>(string id, TResult result, CancellationToken cancellationToken)
     {
         context.Dispatcher.VerifyAccess();
-        if (disposeRequested || entries.Count < 2 || entries[^1].Page.Id != id)
+        if (retired || !hostLifetime.IsActive || entries.Count < 2 || entries[^1].Page.Id != id)
             return false;
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stop.Token);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLifetime.CancellationToken);
         await operations.WaitAsync(linked.Token);
         try
         {
@@ -209,14 +219,14 @@ public sealed class NavigationController : IAsyncDisposable
         finally { operations.Release(); }
     }
 
-    private async ValueTask RestoreAsync(Entry entry)
+    private void Restore(Entry entry)
     {
         try
         {
-            await ActivateAsync(entry, CancellationToken.None);
+            ActivateEntry(entry, CancellationToken.None);
             Show(entry);
         }
-        catch (Exception failure) { context.Lifetime.Report(failure); }
+        catch (Exception failure) { hostLifetime.Report(failure); }
     }
 
     private void Show(Entry entry)
@@ -230,12 +240,12 @@ public sealed class NavigationController : IAsyncDisposable
     private async ValueTask<bool> CanLeaveAsync(Entry entry, CancellationToken cancellationToken) =>
         entry.View is not INavigationParticipant participant || await participant.CanLeaveAsync(cancellationToken);
 
-    private ValueTask ActivateAsync(Entry entry, CancellationToken cancellationToken)
+    private void ActivateEntry(Entry entry, CancellationToken cancellationToken)
     {
         context.Dispatcher.VerifyAccess();
         cancellationToken.ThrowIfCancellationRequested();
         if (entry.Activated)
-            return ValueTask.CompletedTask;
+            return;
         if (entry.View is null)
         {
             if (entry.Cache == NavigationCachePolicy.PerDestination && TakeDestination(entry) is { } cached)
@@ -246,8 +256,8 @@ public sealed class NavigationController : IAsyncDisposable
             }
             else
             {
-                entry.Lifetime = context.Lifetime.CreateChild();
-                var viewContext = new ViewContext(context, entry.Lifetime);
+                entry.Lifetime = hostLifetime.CreateChild();
+                var viewContext = context.WithLifetime(entry.Lifetime);
                 entry.View = entry.CreateView(viewContext);
                 entry.View.AttachContext(viewContext);
                 entry.Root = entry.View.CreateRoot() ?? throw new InvalidOperationException("A managed view returned a null root widget.");
@@ -262,10 +272,9 @@ public sealed class NavigationController : IAsyncDisposable
         entry.Activated = true;
         entry.View!.Activate();
         cancellationToken.ThrowIfCancellationRequested();
-        return ValueTask.CompletedTask;
     }
 
-    private async ValueTask DeactivateAsync(Entry entry, bool saveState)
+    private void DeactivateEntry(Entry entry, bool saveState)
     {
         if (entry.View is null)
             return;
@@ -275,21 +284,23 @@ public sealed class NavigationController : IAsyncDisposable
             entry.SavedState = participant.SaveState();
             entry.HasSavedState = true;
         }
-        Exception? failure = null;
         if (entry.Activated)
         {
             entry.Activated = false;
-            try { await entry.View.DeactivateAsync(); }
-            catch (Exception ex) { failure = ex; }
+            try { entry.View.Deactivate(); }
+            catch (Exception ex) { hostLifetime.Report(ex); }
             context.Dispatcher.VerifyAccess();
         }
         if (entry.View is not null && entry.Cache == NavigationCachePolicy.Recreate)
         {
-            try { await ReleaseViewAsync(entry.View, entry.Lifetime!, entry.Root, false); }
-            catch (Exception ex) { failure = Combine(failure, ex); }
+            var view = entry.View;
+            var viewLifetime = entry.Lifetime!;
+            var root = entry.Root;
             entry.View = null;
             entry.Lifetime = null;
             entry.Root = null;
+            DetachAndRetireView(view, viewLifetime, root, activated: false);
+            TrackRetirement(DrainRetiredViewAsync(view, viewLifetime));
         }
         else if (entry.View is not null && entry.Cache == NavigationCachePolicy.PerDestination)
         {
@@ -297,32 +308,64 @@ public sealed class NavigationController : IAsyncDisposable
                 entry.Slot.Remove(root);
             if (TakeDestination(entry) is { } old)
             {
-                try { await ReleaseViewAsync(old.View, old.Lifetime, old.Root, false); }
-                catch (Exception ex) { failure = Combine(failure, ex); }
+                DetachAndRetireView(old.View, old.Lifetime, old.Root, activated: false);
+                TrackRetirement(DrainRetiredViewAsync(old.View, old.Lifetime));
             }
             destinationCache.Add(new CachedView(entry.RouteIdentity, entry.Parameter, entry.View, entry.Lifetime!, entry.Root));
             entry.View = null;
             entry.Lifetime = null;
             entry.Root = null;
         }
-        if (failure is not null) throw failure;
     }
 
-    private async ValueTask ReleaseEntryAsync(Entry entry, bool completeWithoutResult)
+    private void RetireEntry(Entry entry, bool completeWithoutResult, bool awaitImmediateIfExternal = false)
+    {
+        if (entry.View is not null)
+            DeactivateEntry(entry, saveState: false);
+        if (entry.Root is { } root && ReferenceEquals(root.Parent, entry.Slot))
+            entry.Slot.Remove(root);
+        try { host.Remove(entry.Page); }
+        catch (Exception ex) { hostLifetime.Report(ex); }
+
+        if (entry.View is not null)
+        {
+            var view = entry.View;
+            var viewLifetime = entry.Lifetime!;
+            var viewRoot = entry.Root;
+            entry.View = null;
+            entry.Lifetime = null;
+            entry.Root = null;
+            DetachAndRetireView(view, viewLifetime, viewRoot, activated: false);
+            TrackRetirement(DrainRetiredViewAsync(view, viewLifetime));
+        }
+        else if (entry.Lifetime is { } unusedLifetime)
+        {
+            entry.Lifetime = null;
+            unusedLifetime.Retire();
+            TrackRetirement(unusedLifetime.WaitForCompletionAsync().AsTask());
+        }
+
+        if (completeWithoutResult)
+            entry.FinishWithoutResult();
+        _ = awaitImmediateIfExternal;
+    }
+
+    private async ValueTask RetireAndDrainEntryAsync(Entry entry, bool completeWithoutResult)
     {
         Exception? failure = null;
         if (entry.View is not null)
         {
-            try { await DeactivateAsync(entry, saveState: false); }
+            try { DeactivateEntry(entry, saveState: false); }
             catch (Exception ex) { failure = ex; }
         }
         if (entry.Root is { } root && ReferenceEquals(root.Parent, entry.Slot))
             entry.Slot.Remove(root);
         try { host.Remove(entry.Page); }
         catch (Exception ex) { failure = Combine(failure, ex); }
+
         if (entry.View is not null)
         {
-            try { await ReleaseViewAsync(entry.View, entry.Lifetime!, entry.Root, false); }
+            try { await RetireAndDrainViewAsync(entry.View, entry.Lifetime!, entry.Root, false); }
             catch (Exception ex) { failure = Combine(failure, ex); }
             entry.View = null;
             entry.Lifetime = null;
@@ -336,24 +379,70 @@ public sealed class NavigationController : IAsyncDisposable
         }
         if (completeWithoutResult)
             entry.FinishWithoutResult();
-        if (failure is not null) throw failure;
+        if (failure is not null)
+            throw failure;
     }
 
-    private async ValueTask ReleaseViewAsync(IManagedView view, LifetimeScope lifetime, Gtk.Widget? root, bool activated)
+    private async ValueTask RetireAndDrainViewAsync(IManagedView view, LifetimeScope viewLifetime, Gtk.Widget? root, bool activated)
     {
-        Exception? failure = null;
+        DetachAndRetireView(view, viewLifetime, root, activated);
+        await DrainRetiredViewAsync(view, viewLifetime);
+    }
+
+    private void DetachAndRetireView(IManagedView view, LifetimeScope viewLifetime, Gtk.Widget? root, bool activated)
+    {
         if (activated)
         {
-            try { await view.DeactivateAsync(); }
-            catch (Exception ex) { failure = ex; }
+            try { view.Deactivate(); }
+            catch (Exception ex) { hostLifetime.Report(ex); }
         }
         if (root?.Parent is Gtk.Box parent)
             parent.Remove(root);
-        try { await lifetime.DisposeAsync(); }
+        try { viewLifetime.Retire(); }
+        catch (Exception ex) { hostLifetime.Report(ex); }
+    }
+
+    private async Task DrainRetiredViewAsync(IManagedView view, LifetimeScope viewLifetime)
+    {
+        Exception? failure = null;
+        try
+        {
+            await viewLifetime.WaitForCompletionAsync();
+            context.Dispatcher.VerifyAccess();
+        }
+        catch (Exception ex) { failure = ex; }
+
+        try
+        {
+            await view.DisposeAsync();
+            context.Dispatcher.VerifyAccess();
+        }
         catch (Exception ex) { failure = Combine(failure, ex); }
-        try { await view.DisposeAsync(); }
-        catch (Exception ex) { failure = Combine(failure, ex); }
-        if (failure is not null) throw failure;
+
+        if (failure is not null)
+            throw failure;
+    }
+
+    private void TrackRetirement(Task task)
+    {
+        retiringWork.RemoveAll(static t => t.IsCompletedSuccessfully);
+        if (task.IsCompletedSuccessfully)
+            return;
+        retiringWork.Add(ObserveRetirementAsync(task));
+    }
+
+    private async Task ObserveRetirementAsync(Task task)
+    {
+        try
+        {
+            await task;
+        }
+        catch (Exception ex)
+        {
+            if (releasingHost)
+                throw;
+            hostLifetime.Report(ex);
+        }
     }
 
     private CachedView? TakeDestination(Entry entry)
@@ -367,9 +456,9 @@ public sealed class NavigationController : IAsyncDisposable
 
     private void OnSelected(string id)
     {
-        if (changingHost || disposeRequested || !context.Lifetime.IsActive)
+        if (changingHost || retired || !hostLifetime.IsActive)
             return;
-        context.Lifetime.Run(async token =>
+        hostLifetime.Run(async token =>
         {
             await Task.Yield();
             try { await SelectAsync(id, token); }
@@ -383,7 +472,7 @@ public sealed class NavigationController : IAsyncDisposable
         await operations.WaitAsync(cancellationToken);
         try
         {
-            if (disposeRequested)
+            if (retired || !hostLifetime.IsActive)
                 return;
             var index = entries.FindIndex(entry => entry.Page.Id == id);
             if (index < 0 || index == entries.Count - 1)
@@ -394,7 +483,7 @@ public sealed class NavigationController : IAsyncDisposable
     }
 
     private Entry? Current => entries.Count == 0 ? null : entries[^1];
-    private void EnsureUsable() => ObjectDisposedException.ThrowIf(disposeRequested || disposed, this);
+    private void EnsureUsable() => ObjectDisposedException.ThrowIf(retired || disposed || !hostLifetime.IsActive, this);
     private static Exception Combine(Exception? first, Exception next) => first is null ? next : new AggregateException(first, next);
 
     private abstract class Entry(object routeIdentity, object? parameter, Gtk.Box slot)
