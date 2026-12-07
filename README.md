@@ -24,7 +24,7 @@ return AdwaitaApplication.CreateBuilder("org.example.MyApp", args)
 
 `MainWindow` is managed, accepts normal constructor dependencies, and supplies a native window. Register services on `builder.Services`. Each window has its own DI scope, while singleton services are shared. Call `RunningApplication.RequestStop()` for managed shutdown; `NativeApplication.Quit()` bypasses the async drain. Do not dispose GTK widget wrappers to close windows.
 
-Launches with no arguments activate the existing window or create the first one. Use `UseCommandLine` to route nonempty argument lists in the primary process.
+Launches with no arguments activate the existing window or create the first one. Use `UseCommandLine` to route nonempty argument lists in the primary process. Configure application-wide error handling with `builder.UseErrorHandler(report => ...)` or `builder.UseErrorHandling(errors => ...)` (supporting `ErrorDisposition` policies, `ErrorSubsystem`/`ErrorPhase` context, and optional `Microsoft.Extensions.Logging` `ILoggerFactory` resolution from `builder.Services` or `UseLogger(...)`).
 
 ## Blueprint views
 
@@ -70,7 +70,11 @@ bash tests/blueprint-smoke.sh
 bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Debug/net10.0/Giral.Gallery \
   samples/Giral.Hello/bin/Debug/net10.0/Giral.Hello
 dotnet publish samples/Giral.Gallery -c Release -r linux-x64 -p:PublishAot=true
+dotnet build tests/Giral.ErrorTests/Giral.ErrorTests.csproj
+bash tests/error-smoke.sh tests/Giral.ErrorTests/bin/Debug/net10.0/Giral.ErrorTests
 bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Release/net10.0/linux-x64/publish/Giral.Gallery
+dotnet publish tests/Giral.ErrorTests -c Release -r linux-x64 -p:PublishAot=true
+bash tests/error-smoke.sh tests/Giral.ErrorTests/bin/Release/net10.0/linux-x64/publish/Giral.ErrorTests
 ```
 
 See [implementation status](STATUS.md) for architectural decisions, supported versions and work not yet verified.

@@ -11,6 +11,11 @@ builder.Services.AddScoped<CompositionProbe>();
 builder.Services.AddSingleton(static _ => new NativeLocalization("giral-gallery"));
 builder.UseMainWindow<MainWindow>()
     .UseMetadata(new ApplicationMetadata("Giral Gallery"))
+    .UseErrorHandling(static errors => errors
+        .OnError(static report => Console.Error.WriteLine($"gallery: {report}"))
+        .WithPolicy(static report => report.Phase == ErrorPhase.Startup
+            ? ErrorDisposition.StopApplication
+            : ErrorDisposition.Continue))
     .UseStartup(static async (context, cancellationToken) =>
     {
         await Task.Yield();
