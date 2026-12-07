@@ -105,3 +105,20 @@ public sealed class GtkStackNavigationHost : INavigationHost
         }
     }
 }
+
+public static class GtkStackNavigationExtensions
+{
+    public static NavigationController CreateNavigation(this Gtk.Stack stack, ViewContext context)
+    {
+        ArgumentNullException.ThrowIfNull(stack);
+        ArgumentNullException.ThrowIfNull(context);
+        return new NavigationController(context, new GtkStackNavigationHost(stack));
+    }
+
+    public static DestinationSelector CreateSelector(this Gtk.Stack stack, ViewContext context)
+    {
+        ArgumentNullException.ThrowIfNull(stack);
+        ArgumentNullException.ThrowIfNull(context);
+        return new DestinationSelector(context, new GtkStackNavigationHost(stack));
+    }
+}

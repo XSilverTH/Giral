@@ -109,7 +109,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
         };
 
         return name is "Bind" or "From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo"
-            or "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort";
+            or "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort"
+            or "AddToggle" or "TextColumn";
     }
 
     private static SiteItem? Transform(
@@ -174,6 +175,9 @@ public sealed class BindingGenerator : IIncrementalGenerator
             InvocationKind.CollectionSelectedObservable => BuildCollectionSelectedItemsSite(invocation, method, model, attrSyntax, diagLocation, isObservableCollection: true, ct),
             InvocationKind.CollectionFilterArg => BuildCollectionArgTransformSite(invocation, method, model, attrSyntax, diagLocation, isSort: false, ct),
             InvocationKind.CollectionSortArg => BuildCollectionArgTransformSite(invocation, method, model, attrSyntax, diagLocation, isSort: true, ct),
+            InvocationKind.MenuSourceSingle => BuildMenuSourceSite(invocation, method, model, attrSyntax, diagLocation, ct),
+            InvocationKind.ActionToggleSource => BuildActionToggleSite(invocation, method, model, attrSyntax, diagLocation, ct),
+            InvocationKind.ColumnText => BuildColumnTextSite(invocation, method, model, attrSyntax, diagLocation, ct),
             _ => null
         };
     }
@@ -1154,6 +1158,16 @@ public sealed class BindingGenerator : IIncrementalGenerator
             ("ItemsBindingBuilderBase`2", "Sort", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.CollectionSortArg,
             ("ItemsBindingBuilderBase`3", "Sort", 2) when IsFunc2(original.Parameters[0].Type) => InvocationKind.CollectionSortArg,
 
+            ("MenuBindingTarget", "From", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.MenuSourceSingle,
+            ("MenuBindingTarget`1", "From", 1) when IsFunc2(original.Parameters[0].Type) => InvocationKind.MenuSourceSingle,
+
+            ("ActionScope", "AddToggle", 6) when original.TypeParameters.Length == 1 && IsFunc2(original.Parameters[2].Type) => InvocationKind.ActionToggleSource,
+
+            ("ColumnItemsBindingBuilder`1", "TextColumn", 5) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ColumnText,
+            ("ColumnItemsBindingBuilder`1", "TextColumn", 9) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ColumnText,
+            ("ColumnItemsBindingBuilder`2", "TextColumn", 5) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ColumnText,
+            ("ColumnItemsBindingBuilder`2", "TextColumn", 9) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ColumnText,
+
             _ => InvocationKind.None
         };
     }
@@ -1735,6 +1749,269 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {t1}> s1, global::System.Func<{sourceFull}, {t2}> s2, global::System.Func<{sourceFull}, {t3}> s3, global::System.Func<{t1}, {t2}, {t3}, {res}> combine)");
             }
             sb.AppendLine($"            => target.CreateBuilder(global::Giral.BindingEndpoint<object>.Combine({endpoints[0]}, {endpoints[1]}, {endpoints[2]}, combine));");
+        }
+
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildMenuSourceSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        string attrSyntax,
+        Location diagLocation,
+        CancellationToken ct)
+    {
+        var isImplicitSource = method.ContainingType.OriginalDefinition.MetadataName == "MenuBindingTarget`1";
+        var selectorArgIndex = isImplicitSource ? 0 : 1;
+        var selectorExpr = invocation.ArgumentList.Arguments[selectorArgIndex].Expression;
+        var compilation = model.Compilation;
+
+        var sourceType = isImplicitSource ? method.ContainingType.TypeArguments[0] : method.TypeArguments[0];
+        var resultType = method.TypeArguments[isImplicitSource ? 0 : 1];
+
+        if (!TryGetSingleParamLambda(selectorExpr, model, ct, out var paramSymbol, out var lambdaBody))
+        {
+            return SiteItem.Error(
+                InvalidSourceSelector,
+                diagLocation,
+                "Menu source selector must be an inline lambda expression (for example vm => vm.Items) so dependencies can be tracked without reflection; use BindingEndpoint<T> for dynamic delegates.");
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, resultType, model, ct);
+        if (analysis.RequiresConcreteTypes && !IsAccessible(sourceType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested compile-time binding generation; use BindingEndpoint<T> for private types.");
+        }
+        if (analysis.InaccessibleType is { } badType && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{badType.ToDisplayString()}' must be internal or public for nested compile-time binding generation; use BindingEndpoint<T> for private types.");
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+
+        var useGeneric = !IsAccessible(sourceType, compilation) || !IsAccessible(resultType, compilation) ||
+                         ContainsUnresolvedType(sourceType) || ContainsUnresolvedType(resultType);
+        if (!useGeneric)
+        {
+            var receiverFull = method.ContainingType.ToDisplayString(FullTypeFormat);
+            var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+            var resultFull = resultType.ToDisplayString(FullTypeFormat);
+            var retFull = $"global::Giral.MenuBindingBuilder<{resultFull}>";
+            var endpointExpr = EmitEndpointExpression(
+                "target.Scope",
+                isImplicitSource ? "target.Source" : "source",
+                "selector",
+                sourceType,
+                resultType,
+                analysis,
+                isOneTime: false,
+                compilation);
+
+            if (isImplicitSource)
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, global::System.Func<{sourceFull}, {resultFull}> selector)");
+            else
+                sb.AppendLine($"        internal static {retFull} Intercept_{SitePlaceholder}(this {receiverFull} target, {sourceFull} source, global::System.Func<{sourceFull}, {resultFull}> selector)");
+            sb.AppendLine($"            => target.FromEndpoint({endpointExpr});");
+        }
+        else
+        {
+            if (!analysis.IsSingleHop)
+            {
+                return SiteItem.Error(
+                    InaccessibleBindingType,
+                    diagLocation,
+                    $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested compile-time binding generation; use BindingEndpoint<T> for private types.");
+            }
+            if (isImplicitSource)
+            {
+                sb.AppendLine($"        internal static global::Giral.MenuBindingBuilder<TSrcVal> Intercept_{SitePlaceholder}<TSrc, TSrcVal>(this global::Giral.MenuBindingTarget<TSrc> target, global::System.Func<TSrc, TSrcVal> selector)");
+                sb.AppendLine($"            => target.FromEndpoint({EmitGenericSingleHopEndpoint("target.Source", "selector", analysis)});");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static global::Giral.MenuBindingBuilder<TSrcVal> Intercept_{SitePlaceholder}<TSrc, TSrcVal>(this global::Giral.MenuBindingTarget target, TSrc source, global::System.Func<TSrc, TSrcVal> selector)");
+                sb.AppendLine($"            => target.FromEndpoint({EmitGenericSingleHopEndpoint("source", "selector", analysis)});");
+            }
+        }
+
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildActionToggleSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        string attrSyntax,
+        Location diagLocation,
+        CancellationToken ct)
+    {
+        var selectorExpr = invocation.ArgumentList.Arguments[2].Expression;
+        var compilation = model.Compilation;
+        var sourceType = method.TypeArguments[0];
+        var boolType = compilation.GetSpecialType(SpecialType.System_Boolean);
+
+        if (!TryGetSingleParamLambda(selectorExpr, model, ct, out var paramSymbol, out var lambdaBody))
+        {
+            return SiteItem.Error(
+                InvalidSourceSelector,
+                diagLocation,
+                "Toggle property selector must be an inline lambda expression (for example model => model.Enabled) so two-way updates and notifications work without reflection.");
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, boolType, model, ct);
+        if (!analysis.IsWritablePath)
+        {
+            return SiteItem.Error(
+                InvalidBindingDirection,
+                diagLocation,
+                analysis.NonWritableReason ?? "Toggle property selector must target a writable boolean property.");
+        }
+        if (analysis.RequiresConcreteTypes && !IsAccessible(sourceType, compilation))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested toggle action generation; use BindingEndpoint<bool>.");
+        }
+        if (analysis.InaccessibleType is { } badType && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{badType.ToDisplayString()}' must be internal or public for nested toggle action generation; use BindingEndpoint<bool>.");
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+
+        var useGeneric = !IsAccessible(sourceType, compilation) || ContainsUnresolvedType(sourceType);
+        if (!useGeneric)
+        {
+            var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+            var endpointExpr = EmitEndpointExpression(
+                "new global::Giral.BindingScope(routeLifetime ?? scope.Lifetime, scope.Dispatcher)",
+                "source",
+                "property",
+                sourceType,
+                boolType,
+                analysis,
+                isOneTime: false,
+                compilation);
+
+            sb.AppendLine($"        internal static global::Gio.SimpleAction Intercept_{SitePlaceholder}(this global::Giral.ActionScope scope, string name, {sourceFull} source, global::System.Func<{sourceFull}, bool> property, global::System.Func<bool>? canExecute = null, global::Giral.LifetimeScope? routeLifetime = null, string? shortcut = null)");
+            sb.AppendLine($"            => scope.AddToggle(name, {endpointExpr}, canExecute, routeLifetime, shortcut);");
+        }
+        else
+        {
+            if (!analysis.IsSingleHop)
+            {
+                return SiteItem.Error(
+                    InaccessibleBindingType,
+                    diagLocation,
+                    $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested toggle action generation.");
+            }
+            var endpointExpr = EmitGenericSingleHopEndpoint("source", "property", analysis).Replace("TSrcVal", "bool");
+            sb.AppendLine($"        internal static global::Gio.SimpleAction Intercept_{SitePlaceholder}<TSource>(this global::Giral.ActionScope scope, string name, TSource source, global::System.Func<TSource, bool> property, global::System.Func<bool>? canExecute = null, global::Giral.LifetimeScope? routeLifetime = null, string? shortcut = null) where TSource : class");
+            sb.AppendLine($"            => scope.AddToggle(name, {endpointExpr}, canExecute, routeLifetime, shortcut);");
+        }
+
+        return SiteItem.Code(sb.ToString());
+    }
+
+    private static SiteItem BuildColumnTextSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        string attrSyntax,
+        Location diagLocation,
+        CancellationToken ct)
+    {
+        var textArgExpr = invocation.ArgumentList.Arguments[1].Expression;
+        var compilation = model.Compilation;
+        var containing = method.ContainingType;
+        var isImplicitSource = containing.OriginalDefinition.MetadataName == "ColumnItemsBindingBuilder`2";
+        var itemType = containing.TypeArguments[isImplicitSource ? 1 : 0];
+        var stringNullableType = compilation.GetSpecialType(SpecialType.System_String)
+            .WithNullableAnnotation(NullableAnnotation.Annotated);
+
+        if (!TryGetSingleParamLambda(textArgExpr, model, ct, out var paramSymbol, out var lambdaBody))
+            return null!;
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, stringNullableType, model, ct);
+        if (analysis.RequiresConcreteTypes && !IsAccessible(itemType, compilation))
+            return null!;
+        if (analysis.InaccessibleType is not null && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+            return null!;
+
+        var isExistingColumn = method.Parameters[0].Type.Name == "ColumnViewColumn";
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+
+        var useGeneric = !IsAccessible(itemType, compilation) || ContainsUnresolvedType(itemType);
+        if (!useGeneric)
+        {
+            var receiverFull = containing.ToDisplayString(FullTypeFormat);
+            var itemFull = itemType.ToDisplayString(FullTypeFormat);
+            var endpointExpr = EmitEndpointExpression(
+                "scope",
+                "item",
+                "text",
+                itemType,
+                stringNullableType,
+                analysis,
+                isOneTime: false,
+                compilation);
+
+            if (isExistingColumn)
+            {
+                sb.AppendLine($"        internal static {receiverFull} Intercept_{SitePlaceholder}(this {receiverFull} builder, global::Gtk.ColumnViewColumn column, global::System.Func<{itemFull}, string?> text, global::System.Comparison<{itemFull}>? sortBy = null, float xalign = 0f, bool ellipsize = false)");
+                sb.AppendLine($"            => builder.TextColumnEndpoint(column, (scope, item) => {endpointExpr}, sortBy, xalign, ellipsize);");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static {receiverFull} Intercept_{SitePlaceholder}(this {receiverFull} builder, string title, global::System.Func<{itemFull}, string?> text, bool? expand = null, bool? resizable = null, int? fixedWidth = null, global::System.Comparison<{itemFull}>? sortBy = null, string? id = null, float xalign = 0f, bool ellipsize = false)");
+                sb.AppendLine($"            => builder.TextColumnEndpoint(title, (scope, item) => {endpointExpr}, expand, resizable, fixedWidth, sortBy, id, xalign, ellipsize);");
+            }
+        }
+        else
+        {
+            if (!analysis.IsSingleHop)
+                return null!;
+            var endpointExpr = EmitGenericSingleHopEndpoint("item", "text", analysis).Replace("TSrcVal", "string?");
+            if (isImplicitSource)
+            {
+                if (isExistingColumn)
+                {
+                    sb.AppendLine($"        internal static global::Giral.ColumnItemsBindingBuilder<TSource, T> Intercept_{SitePlaceholder}<TSource, T>(this global::Giral.ColumnItemsBindingBuilder<TSource, T> builder, global::Gtk.ColumnViewColumn column, global::System.Func<T, string?> text, global::System.Comparison<T>? sortBy = null, float xalign = 0f, bool ellipsize = false) where T : class");
+                    sb.AppendLine($"            => builder.TextColumnEndpoint(column, (scope, item) => {endpointExpr}, sortBy, xalign, ellipsize);");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static global::Giral.ColumnItemsBindingBuilder<TSource, T> Intercept_{SitePlaceholder}<TSource, T>(this global::Giral.ColumnItemsBindingBuilder<TSource, T> builder, string title, global::System.Func<T, string?> text, bool? expand = null, bool? resizable = null, int? fixedWidth = null, global::System.Comparison<T>? sortBy = null, string? id = null, float xalign = 0f, bool ellipsize = false) where T : class");
+                    sb.AppendLine($"            => builder.TextColumnEndpoint(title, (scope, item) => {endpointExpr}, expand, resizable, fixedWidth, sortBy, id, xalign, ellipsize);");
+                }
+            }
+            else
+            {
+                if (isExistingColumn)
+                {
+                    sb.AppendLine($"        internal static global::Giral.ColumnItemsBindingBuilder<T> Intercept_{SitePlaceholder}<T>(this global::Giral.ColumnItemsBindingBuilder<T> builder, global::Gtk.ColumnViewColumn column, global::System.Func<T, string?> text, global::System.Comparison<T>? sortBy = null, float xalign = 0f, bool ellipsize = false) where T : class");
+                    sb.AppendLine($"            => builder.TextColumnEndpoint(column, (scope, item) => {endpointExpr}, sortBy, xalign, ellipsize);");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static global::Giral.ColumnItemsBindingBuilder<T> Intercept_{SitePlaceholder}<T>(this global::Giral.ColumnItemsBindingBuilder<T> builder, string title, global::System.Func<T, string?> text, bool? expand = null, bool? resizable = null, int? fixedWidth = null, global::System.Comparison<T>? sortBy = null, string? id = null, float xalign = 0f, bool ellipsize = false) where T : class");
+                    sb.AppendLine($"            => builder.TextColumnEndpoint(title, (scope, item) => {endpointExpr}, expand, resizable, fixedWidth, sortBy, id, xalign, ellipsize);");
+                }
+            }
         }
 
         return SiteItem.Code(sb.ToString());
@@ -3350,7 +3627,10 @@ public sealed class BindingGenerator : IIncrementalGenerator
         CollectionSelectedItems,
         CollectionSelectedObservable,
         CollectionFilterArg,
-        CollectionSortArg
+        CollectionSortArg,
+        MenuSourceSingle,
+        ActionToggleSource,
+        ColumnText
     }
 
     private enum TargetFeedbackKind

@@ -885,6 +885,78 @@ public abstract class ItemsBindingBuilderBase<T, TSelf> : IPendingBinding
             throw new ObjectDisposedException(nameof(LifetimeScope));
     }
 
+    private protected void AddTextColumn(
+        Gtk.ColumnViewColumn? existingColumn,
+        string? title,
+        bool? expand,
+        bool? resizable,
+        int? fixedWidth,
+        string? id,
+        Func<T, string?> text,
+        Comparison<T>? sortBy,
+        float xalign,
+        bool ellipsize)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        Configuration.Columns.Add(new ColumnTemplateRegistration<T>
+        {
+            ExistingColumn = existingColumn,
+            Title = title,
+            Expand = expand,
+            Resizable = resizable,
+            FixedWidth = fixedWidth,
+            Id = id,
+            SortBy = sortBy,
+            Template = ItemTemplateSpec<T>.FromWidget(
+                () => CreateColumnLabel(xalign, ellipsize),
+                (label, ctx) =>
+                {
+                    var value = text(ctx.Item) ?? string.Empty;
+                    if (!string.Equals(label.GetLabel(), value, StringComparison.Ordinal))
+                        label.SetLabel(value);
+                })
+        });
+    }
+
+    private protected void AddTextColumnEndpoint(
+        Gtk.ColumnViewColumn? existingColumn,
+        string? title,
+        bool? expand,
+        bool? resizable,
+        int? fixedWidth,
+        string? id,
+        Func<BindingScope, T, BindingEndpoint<string?>> endpointFactory,
+        Comparison<T>? sortBy,
+        float xalign,
+        bool ellipsize)
+    {
+        ArgumentNullException.ThrowIfNull(endpointFactory);
+        Configuration.Columns.Add(new ColumnTemplateRegistration<T>
+        {
+            ExistingColumn = existingColumn,
+            Title = title,
+            Expand = expand,
+            Resizable = resizable,
+            FixedWidth = fixedWidth,
+            Id = id,
+            SortBy = sortBy,
+            Template = ItemTemplateSpec<T>.FromWidget(
+                () => CreateColumnLabel(xalign, ellipsize),
+                (label, ctx) => ctx.Bind(label, Gtk.Label.Label_PropertyDefinition)
+                    .From(endpointFactory(((IBindingHost)ctx).BindingScope, ctx.Item))
+                    .Fallback(string.Empty))
+        });
+    }
+
+    private static Gtk.Label CreateColumnLabel(float xalign, bool ellipsize)
+    {
+        var label = Gtk.Label.New(null);
+        label.SetXalign(xalign);
+        if (ellipsize)
+            label.SetEllipsize(Pango.EllipsizeMode.End);
+        return label;
+    }
+
     private sealed class DelegateItemCommand(Action execute, Func<bool>? canExecute) : System.Windows.Input.ICommand
     {
         public event EventHandler? CanExecuteChanged { add { } remove { } }
@@ -1108,6 +1180,66 @@ public sealed class ColumnItemsBindingBuilder<T> : ItemsBindingBuilderBase<T, Co
         });
         return this;
     }
+
+    public ColumnItemsBindingBuilder<T> TextColumn(
+        Gtk.ColumnViewColumn column,
+        Func<T, string?> text,
+        Comparison<T>? sortBy = null,
+        float xalign = 0f,
+        bool ellipsize = false)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(column);
+        AddTextColumn(column, null, null, null, null, null, text, sortBy, xalign, ellipsize);
+        return this;
+    }
+
+    public ColumnItemsBindingBuilder<T> TextColumn(
+        string title,
+        Func<T, string?> text,
+        bool? expand = null,
+        bool? resizable = null,
+        int? fixedWidth = null,
+        Comparison<T>? sortBy = null,
+        string? id = null,
+        float xalign = 0f,
+        bool ellipsize = false)
+    {
+        EnsureConfigurable();
+        AddTextColumn(null, title, expand, resizable, fixedWidth, id, text, sortBy, xalign, ellipsize);
+        return this;
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public ColumnItemsBindingBuilder<T> TextColumnEndpoint(
+        Gtk.ColumnViewColumn column,
+        Func<BindingScope, T, BindingEndpoint<string?>> endpointFactory,
+        Comparison<T>? sortBy = null,
+        float xalign = 0f,
+        bool ellipsize = false)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(column);
+        AddTextColumnEndpoint(column, null, null, null, null, null, endpointFactory, sortBy, xalign, ellipsize);
+        return this;
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public ColumnItemsBindingBuilder<T> TextColumnEndpoint(
+        string title,
+        Func<BindingScope, T, BindingEndpoint<string?>> endpointFactory,
+        bool? expand = null,
+        bool? resizable = null,
+        int? fixedWidth = null,
+        Comparison<T>? sortBy = null,
+        string? id = null,
+        float xalign = 0f,
+        bool ellipsize = false)
+    {
+        EnsureConfigurable();
+        AddTextColumnEndpoint(null, title, expand, resizable, fixedWidth, id, endpointFactory, sortBy, xalign, ellipsize);
+        return this;
+    }
 }
 
 /// <summary>Fluent builder for binding a ViewModel's typed collection to a <see cref="Gtk.ColumnView"/>.</summary>
@@ -1197,6 +1329,66 @@ public sealed class ColumnItemsBindingBuilder<TSource, T> : ItemsBindingBuilderB
             Template = ItemTemplateSpec<T>.FromWidget(create, bind),
             SortBy = sortBy
         });
+        return this;
+    }
+
+    public ColumnItemsBindingBuilder<TSource, T> TextColumn(
+        Gtk.ColumnViewColumn column,
+        Func<T, string?> text,
+        Comparison<T>? sortBy = null,
+        float xalign = 0f,
+        bool ellipsize = false)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(column);
+        AddTextColumn(column, null, null, null, null, null, text, sortBy, xalign, ellipsize);
+        return this;
+    }
+
+    public ColumnItemsBindingBuilder<TSource, T> TextColumn(
+        string title,
+        Func<T, string?> text,
+        bool? expand = null,
+        bool? resizable = null,
+        int? fixedWidth = null,
+        Comparison<T>? sortBy = null,
+        string? id = null,
+        float xalign = 0f,
+        bool ellipsize = false)
+    {
+        EnsureConfigurable();
+        AddTextColumn(null, title, expand, resizable, fixedWidth, id, text, sortBy, xalign, ellipsize);
+        return this;
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public ColumnItemsBindingBuilder<TSource, T> TextColumnEndpoint(
+        Gtk.ColumnViewColumn column,
+        Func<BindingScope, T, BindingEndpoint<string?>> endpointFactory,
+        Comparison<T>? sortBy = null,
+        float xalign = 0f,
+        bool ellipsize = false)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(column);
+        AddTextColumnEndpoint(column, null, null, null, null, null, endpointFactory, sortBy, xalign, ellipsize);
+        return this;
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public ColumnItemsBindingBuilder<TSource, T> TextColumnEndpoint(
+        string title,
+        Func<BindingScope, T, BindingEndpoint<string?>> endpointFactory,
+        bool? expand = null,
+        bool? resizable = null,
+        int? fixedWidth = null,
+        Comparison<T>? sortBy = null,
+        string? id = null,
+        float xalign = 0f,
+        bool ellipsize = false)
+    {
+        EnsureConfigurable();
+        AddTextColumnEndpoint(null, title, expand, resizable, fixedWidth, id, endpointFactory, sortBy, xalign, ellipsize);
         return this;
     }
 }

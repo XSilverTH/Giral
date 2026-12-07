@@ -402,6 +402,47 @@ public sealed class AsyncActionCommand<T> : ICommand, INotifyPropertyChanged, ID
     {
     }
 
+    [OverloadResolutionPriority(1)]
+    public AsyncActionCommand(
+        ViewContext context,
+        Func<T, CancellationToken, ValueTask> execute,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        bool disableWhileRunning = true,
+        Action<Exception>? onError = null)
+        : this(
+            (context ?? throw new ArgumentNullException(nameof(context))).Lifetime,
+            context.Dispatcher,
+            execute,
+            canExecute,
+            globalCanExecute,
+            policy,
+            disableWhileRunning,
+            onError)
+    {
+    }
+
+    public AsyncActionCommand(
+        ViewContext context,
+        Func<T, CancellationToken, Task> execute,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        bool disableWhileRunning = true,
+        Action<Exception>? onError = null)
+        : this(
+            (context ?? throw new ArgumentNullException(nameof(context))).Lifetime,
+            context.Dispatcher,
+            execute,
+            canExecute,
+            globalCanExecute,
+            policy,
+            disableWhileRunning,
+            onError)
+    {
+    }
+
     public bool IsRunning => operation.IsRunning;
     public bool HasError => operation.HasError;
     public Exception? Error => operation.Error;

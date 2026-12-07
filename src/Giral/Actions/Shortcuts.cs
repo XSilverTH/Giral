@@ -121,6 +121,28 @@ public sealed class Shortcuts : IDisposable
         }
     }
 
+    public void Set(string key, string trigger, string actionName, string target, ShortcutOptions? options = null) =>
+        Set(key, trigger, actionName, ActionParameter.String, target, options);
+
+    public void Set(string key, string trigger, string actionName, bool target, ShortcutOptions? options = null) =>
+        Set(key, trigger, actionName, ActionParameter.Boolean, target, options);
+
+    public void Set(string key, string trigger, string actionName, int target, ShortcutOptions? options = null) =>
+        Set(key, trigger, actionName, ActionParameter.Int32, target, options);
+
+    public void Set(string key, string trigger, string actionName, long target, ShortcutOptions? options = null) =>
+        Set(key, trigger, actionName, ActionParameter.Int64, target, options);
+
+    public void Set(string key, string trigger, string actionName, uint target, ShortcutOptions? options = null) =>
+        Set(key, trigger, actionName, ActionParameter.UInt32, target, options);
+
+    public void Set(string key, string trigger, string actionName, double target, ShortcutOptions? options = null) =>
+        Set(key, trigger, actionName, ActionParameter.Double, target, options);
+
+    public void Set<TEnum>(string key, string trigger, string actionName, TEnum target, ShortcutOptions? options = null)
+        where TEnum : struct, Enum =>
+        Set(key, trigger, actionName, ActionParameter.Enum<TEnum>(), target, options);
+
     /// <summary>Remove a mapping by its caller-defined key.</summary>
     public bool Remove(string key)
     {

@@ -173,3 +173,13 @@ public sealed class AdwaitaTabHost : INavigationHost
         }
     }
 }
+
+public static class AdwaitaTabViewExtensions
+{
+    public static DestinationSelector CreateSelector(this Adw.TabView view, ViewContext context)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        ArgumentNullException.ThrowIfNull(context);
+        return new DestinationSelector(context, new AdwaitaTabHost(view));
+    }
+}

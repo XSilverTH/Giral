@@ -1,4 +1,13 @@
+using System.Diagnostics.CodeAnalysis;
+using Microsoft.Extensions.DependencyInjection;
+
 namespace Giral;
+
+/// <summary>Sentinel type representing no navigation parameter or result.</summary>
+public readonly record struct NavigationUnit
+{
+    public static NavigationUnit Value => default;
+}
 
 /// <summary>A page entry managed by a navigation host.</summary>
 public sealed record NavigationPage(string Id, string Title, Gtk.Box Slot);
@@ -35,6 +44,8 @@ public sealed class NavigationRoute<TParameter, TResult>
 {
     internal Func<ViewContext, TParameter, IManagedView> Create { get; }
     internal NavigationCachePolicy Cache { get; }
+    internal Type? ViewType { get; init; }
+    internal bool InjectParameter { get; init; }
 
     public string Title { get; }
 
@@ -54,6 +65,38 @@ public sealed class NavigationRoute<TParameter, TResult>
         Create = create;
         Cache = cache;
     }
+}
+
+/// <summary>Factory helpers for creating typed DI-backed navigation routes.</summary>
+public static class NavigationRoute
+{
+    public static NavigationRoute<NavigationUnit, NavigationUnit> For<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
+        string title,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain)
+        where TView : class, IManagedView =>
+        new(title, static (ctx, _) => ActivatorUtilities.CreateInstance<TView>(ctx.Services), cache)
+        {
+            ViewType = typeof(TView)
+        };
+
+    public static NavigationRoute<NavigationUnit, TResult> ForResult<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TResult>(
+        string title,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain)
+        where TView : class, IManagedView =>
+        new(title, static (ctx, _) => ActivatorUtilities.CreateInstance<TView>(ctx.Services), cache)
+        {
+            ViewType = typeof(TView)
+        };
+
+    public static NavigationRoute<TParameter, TResult> For<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter, TResult>(
+        string title,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain)
+        where TView : class, IManagedView =>
+        new(title, static (ctx, _) => ActivatorUtilities.CreateInstance<TView>(ctx.Services), cache)
+        {
+            ViewType = typeof(TView),
+            InjectParameter = true
+        };
 }
 
 /// <summary>The result of a navigation entry, distinguishing no result from a default value.</summary>

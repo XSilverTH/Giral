@@ -41,6 +41,28 @@ public sealed class MenuBuilder
         return this;
     }
 
+    public MenuBuilder Item(string label, string actionName, bool target, string? accel = null, string? iconName = null) =>
+        Item(label, actionName, ActionParameter.Boolean, target, accel, iconName);
+
+    public MenuBuilder Item(string label, string actionName, int target, string? accel = null, string? iconName = null) =>
+        Item(label, actionName, ActionParameter.Int32, target, accel, iconName);
+
+    public MenuBuilder Item(string label, string actionName, long target, string? accel = null, string? iconName = null) =>
+        Item(label, actionName, ActionParameter.Int64, target, accel, iconName);
+
+    public MenuBuilder Item(string label, string actionName, uint target, string? accel = null, string? iconName = null) =>
+        Item(label, actionName, ActionParameter.UInt32, target, accel, iconName);
+
+    public MenuBuilder Item(string label, string actionName, double target, string? accel = null, string? iconName = null) =>
+        Item(label, actionName, ActionParameter.Double, target, accel, iconName);
+
+    public MenuBuilder Item<TEnum>(string label, string actionName, TEnum target, string? accel = null, string? iconName = null)
+        where TEnum : struct, Enum =>
+        Item(label, actionName, ActionParameter.Enum<TEnum>(), target, accel, iconName);
+
+    public MenuBuilder TargetItem(string label, string actionName, string target, string? accel = null, string? iconName = null) =>
+        Item(label, actionName, ActionParameter.String, target, accel, iconName);
+
     public MenuBuilder Toggle(string label, string actionName, string? accel = null, string? iconName = null) =>
         Item(label, actionName, accel, iconName);
 
@@ -122,6 +144,19 @@ public static class NativeMenu
     public static MenuBuilder Create() => new(Gio.Menu.New());
 
     public static MenuBuilder Edit(Gio.Menu menu) => new(menu);
+
+    public static Gio.Menu ResolveMenu(Gtk.MenuButton button)
+    {
+        ArgumentNullException.ThrowIfNull(button);
+        if (button.GetMenuModel() is Gio.Menu existing)
+            return existing;
+        var menu = Gio.Menu.New();
+        button.SetMenuModel(menu);
+        return menu;
+    }
+
+    public static void Rebuild(Gtk.MenuButton button, Action<MenuBuilder> configure) =>
+        Rebuild(ResolveMenu(button), configure);
 
     public static void Rebuild(Gio.Menu menu, Action<MenuBuilder> configure)
     {

@@ -150,6 +150,24 @@ public static class ActionParameter
     public static ActionParameter<TEnum> Enum<TEnum>() where TEnum : struct, Enum =>
         EnumCodecCache<TEnum>.Instance;
 
+    public static ActionParameter<T> For<T>()
+    {
+        if (typeof(T) == typeof(string))
+            return (ActionParameter<T>)(object)String;
+        if (typeof(T) == typeof(bool))
+            return (ActionParameter<T>)(object)Boolean;
+        if (typeof(T) == typeof(int))
+            return (ActionParameter<T>)(object)Int32;
+        if (typeof(T) == typeof(long))
+            return (ActionParameter<T>)(object)Int64;
+        if (typeof(T) == typeof(uint))
+            return (ActionParameter<T>)(object)UInt32;
+        if (typeof(T) == typeof(double))
+            return (ActionParameter<T>)(object)Double;
+        throw new NotSupportedException(
+            $"Cannot infer ActionParameter<{typeof(T).Name}> automatically. Use ActionParameter.Enum<{typeof(T).Name}>() for enums or ActionParameter.Create(...) for custom types.");
+    }
+
     public static ActionParameter<T> Create<T>(
         string signature,
         Func<T, Variant> encode,

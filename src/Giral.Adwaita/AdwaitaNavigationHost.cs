@@ -145,3 +145,13 @@ public sealed class AdwaitaNavigationHost : INavigationHost
         }
     }
 }
+
+public static class AdwaitaNavigationExtensions
+{
+    public static NavigationController CreateNavigation(this NavigationView view, ViewContext context)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        ArgumentNullException.ThrowIfNull(context);
+        return new NavigationController(context, new AdwaitaNavigationHost(view));
+    }
+}

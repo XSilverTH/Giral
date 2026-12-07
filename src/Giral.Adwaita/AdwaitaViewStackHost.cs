@@ -132,3 +132,13 @@ public sealed class AdwaitaViewStackHost : INavigationHost
         }
     }
 }
+
+public static class AdwaitaViewStackExtensions
+{
+    public static DestinationSelector CreateSelector(this Adw.ViewStack stack, ViewContext context)
+    {
+        ArgumentNullException.ThrowIfNull(stack);
+        ArgumentNullException.ThrowIfNull(context);
+        return new DestinationSelector(context, new AdwaitaViewStackHost(stack));
+    }
+}

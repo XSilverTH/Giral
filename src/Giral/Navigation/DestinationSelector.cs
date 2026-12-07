@@ -1,3 +1,6 @@
+using System.Diagnostics.CodeAnalysis;
+using Microsoft.Extensions.DependencyInjection;
+
 namespace Giral;
 
 /// <summary>Owns independent, lazily-created primary destination views.</summary>
@@ -31,8 +34,54 @@ public sealed class DestinationSelector : IAsyncDisposable
 
     public string? SelectedId => selectedId;
 
+    /// <summary>Registers a DI-activated view type as a lazy navigation destination.</summary>
+    public void Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
+        string id,
+        string title,
+        bool retain = true)
+        where TView : class, IManagedView
+    {
+        RegisterCore(
+            id,
+            title,
+            ctx => FeatureScopeRegistry.PrepareViewContext(ctx, typeof(TView)),
+            ctx => ActivatorUtilities.CreateInstance<TView>(ctx.Services),
+            retain);
+    }
+
+    /// <summary>Registers a DI-activated view type with a contextual parameter as a lazy navigation destination.</summary>
+    public void Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter>(
+        string id,
+        string title,
+        TParameter parameter,
+        bool retain = true)
+        where TView : class, IManagedView
+    {
+        RegisterCore(
+            id,
+            title,
+            ctx =>
+            {
+                var withParam = parameter is not null ? ctx.With(parameter) : ctx;
+                return FeatureScopeRegistry.PrepareViewContext(withParam, typeof(TView));
+            },
+            ctx => ActivatorUtilities.CreateInstance<TView>(ctx.Services),
+            retain);
+    }
+
     /// <summary>Registers a native destination without constructing its managed view.</summary>
     public void Register<T>(string id, string title, T parameter, Func<ViewContext, T, IManagedView> factory, bool retain = true)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        RegisterCore(id, title, null, context => factory(context, parameter), retain);
+    }
+
+    private void RegisterCore(
+        string id,
+        string title,
+        Func<ViewContext, ViewContext>? prepareContext,
+        Func<ViewContext, IManagedView> factory,
+        bool retain)
     {
         ownerContext.Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
@@ -43,7 +92,7 @@ public sealed class DestinationSelector : IAsyncDisposable
             throw new ArgumentException($"A destination with id '{id}' is already registered.", nameof(id));
 
         var page = new NavigationPage(id, title, Gtk.Box.New(Gtk.Orientation.Vertical, 0));
-        var destination = new Destination(page, context => factory(context, parameter), retain);
+        var destination = new Destination(page, factory, retain) { PrepareContext = prepareContext };
         registering = true;
         try
         {
@@ -247,7 +296,8 @@ public sealed class DestinationSelector : IAsyncDisposable
         var activationAttempted = false;
         try
         {
-            var context = ownerContext.WithLifetime(lifetime).With(this);
+            var baseContext = ownerContext.WithLifetime(lifetime).With(this);
+            var context = destination.PrepareContext is { } prepare ? prepare(baseContext) : baseContext;
             view = destination.Factory(context)
                 ?? throw new InvalidOperationException("A destination factory returned a null managed view.");
             view.AttachContext(context);
@@ -472,6 +522,7 @@ public sealed class DestinationSelector : IAsyncDisposable
         public NavigationPage Page { get; } = page;
         public Func<ViewContext, IManagedView> Factory { get; } = factory;
         public bool Retain { get; } = retain;
+        public Func<ViewContext, ViewContext>? PrepareContext { get; init; }
         public IManagedView? View { get; set; }
         public Gtk.Widget? Root { get; set; }
         public LifetimeScope? Lifetime { get; set; }

@@ -184,9 +184,21 @@ public sealed class BindingScope
         return Bind(BindingEndpoint<TValue>.WriteOnly(value => NativeMenu.Rebuild(menu, builder => populate(builder, value))));
     }
 
+    /// <summary>Starts a fluent binding to a <see cref="Gio.Menu"/>.</summary>
+    public MenuBindingTarget BindMenu(Gio.Menu menu) =>
+        new(this, menu ?? throw new ArgumentNullException(nameof(menu)));
+
+    /// <summary>Starts a fluent binding to a <see cref="Gtk.MenuButton"/>'s menu model.</summary>
+    public MenuBindingTarget BindMenu(Gtk.MenuButton button) =>
+        BindMenu(NativeMenu.ResolveMenu(button));
+
     /// <summary>Binds a <see cref="Gio.Menu"/> (or Blueprint <c>section</c>) to an <see cref="IEnumerable{T}"/> (supporting live <see cref="System.Collections.Specialized.INotifyCollectionChanged"/> updates).</summary>
     public IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
         NativeMenu.BindItems(menu, items, buildItem, Lifetime, Dispatcher);
+
+    /// <summary>Binds a <see cref="Gtk.MenuButton"/>'s menu model to an <see cref="IEnumerable{T}"/>.</summary>
+    public IDisposable BindMenuItems<T>(Gtk.MenuButton button, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
+        NativeMenu.BindItems(NativeMenu.ResolveMenu(button), items, buildItem, Lifetime, Dispatcher);
 
     /// <summary>Commits any pending fluent bindings registered in this scope immediately.</summary>
     public void Commit()
@@ -402,9 +414,21 @@ public sealed class BindingScope<TSource>
         return Bind(BindingEndpoint<TValue>.WriteOnly(value => NativeMenu.Rebuild(menu, builder => populate(builder, value))));
     }
 
+    /// <summary>Starts a fluent binding to a <see cref="Gio.Menu"/> from <typeparamref name="TSource"/>.</summary>
+    public MenuBindingTarget<TSource> BindMenu(Gio.Menu menu) =>
+        new(Scope, Source, menu ?? throw new ArgumentNullException(nameof(menu)));
+
+    /// <summary>Starts a fluent binding to a <see cref="Gtk.MenuButton"/>'s menu model from <typeparamref name="TSource"/>.</summary>
+    public MenuBindingTarget<TSource> BindMenu(Gtk.MenuButton button) =>
+        BindMenu(NativeMenu.ResolveMenu(button));
+
     /// <summary>Binds a <see cref="Gio.Menu"/> (or Blueprint <c>section</c>) to an <see cref="IEnumerable{T}"/>.</summary>
     public IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
         Scope.BindMenuItems(menu, items, buildItem);
+
+    /// <summary>Binds a <see cref="Gtk.MenuButton"/>'s menu model to an <see cref="IEnumerable{T}"/>.</summary>
+    public IDisposable BindMenuItems<T>(Gtk.MenuButton button, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
+        Scope.BindMenuItems(button, items, buildItem);
 
     public void Commit() => Scope.Commit();
 }

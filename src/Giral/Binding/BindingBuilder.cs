@@ -894,3 +894,99 @@ internal static class BindingFormatting
         return value.ToString() ?? string.Empty;
     }
 }
+
+public readonly struct MenuBindingTarget
+{
+    private readonly BindingScope scope;
+    private readonly Gio.Menu menu;
+
+    internal MenuBindingTarget(BindingScope scope, Gio.Menu menu)
+    {
+        this.scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        this.menu = menu ?? throw new ArgumentNullException(nameof(menu));
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public BindingScope Scope => scope;
+
+    public MenuBindingBuilder<TValue> From<TValue>(BindingEndpoint<TValue> source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return new(scope, menu, source);
+    }
+
+    public MenuBindingBuilder<TValue> From<TSource, TValue>(TSource source, Func<TSource, TValue> selector)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        throw new NotSupportedException(
+            $"Menu source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression (for example model => model.Items) with Giral.Generator enabled, " +
+            "or pass a BindingEndpoint<T>.");
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public MenuBindingBuilder<TValue> FromEndpoint<TValue>(BindingEndpoint<TValue> source) =>
+        From(source);
+}
+
+public readonly struct MenuBindingTarget<TSource>
+{
+    private readonly BindingScope scope;
+    private readonly TSource source;
+    private readonly Gio.Menu menu;
+
+    internal MenuBindingTarget(BindingScope scope, TSource source, Gio.Menu menu)
+    {
+        this.scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        this.source = source;
+        this.menu = menu ?? throw new ArgumentNullException(nameof(menu));
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public BindingScope Scope => scope;
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public TSource Source => source;
+
+    public MenuBindingBuilder<TValue> From<TValue>(Func<TSource, TValue> selector)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        throw new NotSupportedException(
+            $"Menu source selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression (for example vm => vm.Items) with Giral.Generator enabled, " +
+            "or pass a BindingEndpoint<T>.");
+    }
+
+    public MenuBindingBuilder<TValue> From<TValue>(BindingEndpoint<TValue> source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return new(scope, menu, source);
+    }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public MenuBindingBuilder<TValue> FromEndpoint<TValue>(BindingEndpoint<TValue> source) =>
+        From(source);
+}
+
+public readonly struct MenuBindingBuilder<TValue>
+{
+    private readonly BindingScope scope;
+    private readonly Gio.Menu menu;
+    private readonly BindingEndpoint<TValue> source;
+
+    internal MenuBindingBuilder(BindingScope scope, Gio.Menu menu, BindingEndpoint<TValue> source)
+    {
+        this.scope = scope;
+        this.menu = menu;
+        this.source = source;
+    }
+
+    public BindingBuilder<TValue, TValue> Populate(Action<MenuBuilder, TValue> populate)
+    {
+        ArgumentNullException.ThrowIfNull(populate);
+        var currentMenu = menu;
+        var target = BindingEndpoint<TValue>.WriteOnly(
+            value => NativeMenu.Rebuild(currentMenu, builder => populate(builder, value)));
+        return new TargetBinding<TValue>(scope, target).CreateBuilder(source);
+    }
+}

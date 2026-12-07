@@ -103,3 +103,13 @@ public sealed class AdwaitaDialogs
         }
     }
 }
+
+public static class AdwaitaDialogExtensions
+{
+    public static AdwaitaDialogs CreateDialogs(this Gtk.Widget parent, ViewContext context)
+    {
+        ArgumentNullException.ThrowIfNull(parent);
+        ArgumentNullException.ThrowIfNull(context);
+        return new AdwaitaDialogs(parent, context);
+    }
+}

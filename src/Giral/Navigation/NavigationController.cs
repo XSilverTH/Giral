@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Giral;
 
 /// <summary>Coordinates typed managed views with a native navigation host.</summary>
@@ -29,6 +31,26 @@ public sealed class NavigationController : IAsyncDisposable
 
     public int Depth => entries.Count;
     public string? CurrentId => entries.Count == 0 ? null : entries[^1].Page.Id;
+
+    public ValueTask<NavigationTicket<TResult>?> PushAsync<TResult>(
+        NavigationRoute<NavigationUnit, TResult> route,
+        CancellationToken cancellationToken = default) =>
+        PushAsync(route, NavigationUnit.Value, cancellationToken);
+
+    public ValueTask<NavigationTicket<NavigationUnit>?> PushAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
+        string title,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        PushAsync(NavigationRoute.For<TView>(title, cache), NavigationUnit.Value, cancellationToken);
+
+    public ValueTask<NavigationTicket<TResult>?> PushAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter, TResult>(
+        string title,
+        TParameter parameter,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        PushAsync(NavigationRoute.For<TView, TParameter, TResult>(title, cache), parameter, cancellationToken);
 
     public async ValueTask<NavigationTicket<TResult>?> PushAsync<TParameter, TResult>(
         NavigationRoute<TParameter, TResult> route,
@@ -257,7 +279,8 @@ public sealed class NavigationController : IAsyncDisposable
             else
             {
                 entry.Lifetime = hostLifetime.CreateChild();
-                var viewContext = context.WithLifetime(entry.Lifetime).With(this);
+                var baseContext = context.WithLifetime(entry.Lifetime).With(this);
+                var viewContext = entry.PrepareContext(baseContext);
                 entry.View = entry.CreateView(viewContext);
                 entry.View.AttachContext(viewContext);
                 entry.Root = entry.View.CreateRoot() ?? throw new InvalidOperationException("A managed view returned a null root widget.");
@@ -514,6 +537,7 @@ public sealed class NavigationController : IAsyncDisposable
         public object? Parameter { get; } = parameter;
         public Gtk.Box Slot { get; } = slot;
         public abstract NavigationCachePolicy Cache { get; }
+        public virtual ViewContext PrepareContext(ViewContext baseContext) => baseContext;
         public abstract Func<ViewContext, IManagedView> CreateView { get; }
         public IManagedView? View { get; set; }
         public LifetimeScope? Lifetime { get; set; }
@@ -531,6 +555,15 @@ public sealed class NavigationController : IAsyncDisposable
     {
         public NavigationTicket<TResult> Ticket { get; } = new(id, complete);
         public override NavigationCachePolicy Cache => route.Cache;
+        public override ViewContext PrepareContext(ViewContext baseContext)
+        {
+            var effective = baseContext.With(Ticket);
+            if (route.InjectParameter && parameter is not null)
+                effective = effective.With(parameter);
+            if (route.ViewType is { } viewType)
+                effective = FeatureScopeRegistry.PrepareViewContext(effective, viewType);
+            return effective;
+        }
         public override Func<ViewContext, IManagedView> CreateView => viewContext => route.Create(viewContext, parameter);
         public override void FinishResult<TValue>(TValue result)
         {

@@ -18,6 +18,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     private Dictionary<string, ActionScope>? actionScopes;
     private Shortcuts? viewShortcuts;
     private Shortcuts? activationShortcuts;
+    private TextClipboard? clipboard;
+    private FilePicker? files;
+    private UriLauncher? launcher;
     private TRoot? root;
     private bool initialized;
     private bool initializing;
@@ -72,6 +75,28 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     }
 
     protected Shortcuts ViewShortcuts => viewShortcuts ??= new Shortcuts(Root, Lifetime);
+
+    protected NavigationController Navigation => Context.Get<NavigationController>();
+
+    protected NavigationController CreateNavigation(Gtk.Stack stack) => stack.CreateNavigation(Context);
+
+    protected DestinationSelector CreateSelector(INavigationHost host) => new(Context, host);
+
+    protected TextClipboard Clipboard => clipboard ??= new TextClipboard(Root, Context);
+
+    protected FilePicker Files => files ??= new FilePicker(RequireHostWindow(nameof(Files)), Context);
+
+    protected UriLauncher Launcher => launcher ??= new UriLauncher(RequireHostWindow(nameof(Launcher)), Context);
+
+    protected void TrackWindowState(IWindowStateStore store, string key) =>
+        WindowStateTracking.Attach(RequireHostWindow(nameof(TrackWindowState)), Context, store, key);
+
+    protected void TrackWindowState(string stateFilePath, string key) =>
+        TrackWindowState(new JsonWindowStateStore(stateFilePath), key);
+
+    private Gtk.Window RequireHostWindow(string featureName) =>
+        Root as Gtk.Window ?? Root.GetRoot() as Gtk.Window
+        ?? throw new InvalidOperationException($"{featureName} requires the view to be attached to a Gtk.Window.");
 
     protected TWindow OpenWindow<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TWindow>(
         bool transient = true,
@@ -228,8 +253,17 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     protected TargetBinding<TValue> BindMenu<TValue>(Gio.Menu menu, Action<MenuBuilder, TValue> populate) =>
         Bindings.BindMenu(menu, populate);
 
+    protected MenuBindingTarget BindMenu(Gio.Menu menu) =>
+        Bindings.BindMenu(menu);
+
+    protected MenuBindingTarget BindMenu(Gtk.MenuButton button) =>
+        Bindings.BindMenu(button);
+
     protected IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
         Bindings.BindMenuItems(menu, items, buildItem);
+
+    protected IDisposable BindMenuItems<T>(Gtk.MenuButton button, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
+        Bindings.BindMenuItems(button, items, buildItem);
 
     protected IDisposable BindSensitivity<T>(
         Gtk.Widget widget,
@@ -686,8 +720,17 @@ public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewM
     protected new TargetBinding<TViewModel, TValue> BindMenu<TValue>(Gio.Menu menu, Action<MenuBuilder, TValue> populate) =>
         Bindings.For(ViewModel).BindMenu(menu, populate);
 
+    protected new MenuBindingTarget<TViewModel> BindMenu(Gio.Menu menu) =>
+        Bindings.For(ViewModel).BindMenu(menu);
+
+    protected new MenuBindingTarget<TViewModel> BindMenu(Gtk.MenuButton button) =>
+        Bindings.For(ViewModel).BindMenu(button);
+
     protected new IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
         Bindings.For(ViewModel).BindMenuItems(menu, items, buildItem);
+
+    protected new IDisposable BindMenuItems<T>(Gtk.MenuButton button, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
+        Bindings.For(ViewModel).BindMenuItems(button, items, buildItem);
 
     private protected override void ReleaseViewState()
     {

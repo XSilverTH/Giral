@@ -250,6 +250,63 @@ public sealed class ActionScope : IDisposable
     }
 
     /// <summary>Registers a parameterless command bound to a replaceable <see cref="BindingEndpoint{T}"/>.</summary>
+    public SimpleAction Add(
+        string name,
+        System.Action<string> execute,
+        Func<string, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null) =>
+        Add(name, ActionParameter.String, execute, canExecute, globalCanExecute, routeLifetime);
+
+    public SimpleAction Add(
+        string name,
+        System.Action<bool> execute,
+        Func<bool, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null) =>
+        Add(name, ActionParameter.Boolean, execute, canExecute, globalCanExecute, routeLifetime);
+
+    public SimpleAction Add(
+        string name,
+        System.Action<int> execute,
+        Func<int, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null) =>
+        Add(name, ActionParameter.Int32, execute, canExecute, globalCanExecute, routeLifetime);
+
+    public SimpleAction Add(
+        string name,
+        System.Action<long> execute,
+        Func<long, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null) =>
+        Add(name, ActionParameter.Int64, execute, canExecute, globalCanExecute, routeLifetime);
+
+    public SimpleAction Add(
+        string name,
+        System.Action<uint> execute,
+        Func<uint, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null) =>
+        Add(name, ActionParameter.UInt32, execute, canExecute, globalCanExecute, routeLifetime);
+
+    public SimpleAction Add(
+        string name,
+        System.Action<double> execute,
+        Func<double, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null) =>
+        Add(name, ActionParameter.Double, execute, canExecute, globalCanExecute, routeLifetime);
+
+    public SimpleAction Add<TEnum>(
+        string name,
+        System.Action<TEnum> execute,
+        Func<TEnum, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        LifetimeScope? routeLifetime = null)
+        where TEnum : struct, Enum =>
+        Add(name, ActionParameter.Enum<TEnum>(), execute, canExecute, globalCanExecute, routeLifetime);
+
     public SimpleAction AddCommand(
         string name,
         BindingEndpoint<ICommand?> commandEndpoint,
@@ -447,6 +504,22 @@ public sealed class ActionScope : IDisposable
             new BindingOptions<bool, bool>());
         routes[name].AddCleanup(sub.Dispose);
         return action;
+    }
+
+    public SimpleAction AddToggle<TSource>(
+        string name,
+        TSource source,
+        Func<TSource, bool> property,
+        Func<bool>? canExecute = null,
+        LifetimeScope? routeLifetime = null,
+        string? shortcut = null)
+        where TSource : class
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(property);
+        throw new NotSupportedException(
+            $"Toggle property selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda (for example s => s.Enabled) with Giral.Generator enabled, or pass BindingEndpoint<bool>.");
     }
 
     public SimpleAction AddStateful<T>(
@@ -722,6 +795,71 @@ public sealed class ActionScope : IDisposable
             routeLifetime,
             shortcut);
     }
+
+    [OverloadResolutionPriority(1)]
+    public SimpleAction AddAsync(
+        string name,
+        Func<string, CancellationToken, ValueTask> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<string, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null) =>
+        AddAsync(name, ActionParameter.String, execute, policy, canExecute, globalCanExecute, disableWhileRunning, routeLifetime);
+
+    public SimpleAction AddAsync(
+        string name,
+        Func<string, CancellationToken, Task> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<string, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null) =>
+        AddAsync(name, ActionParameter.String, execute, policy, canExecute, globalCanExecute, disableWhileRunning, routeLifetime);
+
+    [OverloadResolutionPriority(1)]
+    public SimpleAction AddAsync(
+        string name,
+        Func<int, CancellationToken, ValueTask> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<int, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null) =>
+        AddAsync(name, ActionParameter.Int32, execute, policy, canExecute, globalCanExecute, disableWhileRunning, routeLifetime);
+
+    public SimpleAction AddAsync(
+        string name,
+        Func<int, CancellationToken, Task> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<int, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null) =>
+        AddAsync(name, ActionParameter.Int32, execute, policy, canExecute, globalCanExecute, disableWhileRunning, routeLifetime);
+
+    [OverloadResolutionPriority(1)]
+    public SimpleAction AddAsync<TEnum>(
+        string name,
+        Func<TEnum, CancellationToken, ValueTask> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<TEnum, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null)
+        where TEnum : struct, Enum =>
+        AddAsync(name, ActionParameter.Enum<TEnum>(), execute, policy, canExecute, globalCanExecute, disableWhileRunning, routeLifetime);
+
+    public SimpleAction AddAsync<TEnum>(
+        string name,
+        Func<TEnum, CancellationToken, Task> execute,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        Func<TEnum, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        bool disableWhileRunning = true,
+        LifetimeScope? routeLifetime = null)
+        where TEnum : struct, Enum =>
+        AddAsync(name, ActionParameter.Enum<TEnum>(), execute, policy, canExecute, globalCanExecute, disableWhileRunning, routeLifetime);
 
     /// <summary>
     /// Integrates an external async <see cref="ICommand"/> (such as an <c>IAsyncRelayCommand</c> or <see cref="AsyncActionCommand"/>)

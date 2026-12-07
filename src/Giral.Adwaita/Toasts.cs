@@ -99,3 +99,13 @@ public sealed class Toasts : IDisposable
         }
     }
 }
+
+public static class AdwaitaToastExtensions
+{
+    public static Toasts CreateToasts(this Adw.ToastOverlay overlay, ViewContext context)
+    {
+        ArgumentNullException.ThrowIfNull(overlay);
+        ArgumentNullException.ThrowIfNull(context);
+        return new Toasts(overlay, context);
+    }
+}

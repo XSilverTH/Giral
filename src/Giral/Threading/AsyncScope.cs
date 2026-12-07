@@ -281,6 +281,42 @@ public sealed class AsyncScope
         Action<Exception>? onError = null) =>
         Operation(execute, publish, OperationPolicy.Concurrent, ownership, onError: onError);
 
+    [OverloadResolutionPriority(1)]
+    public AsyncActionCommand Command(
+        Func<CancellationToken, ValueTask> execute,
+        Func<bool>? canExecute = null,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        bool disableWhileRunning = true,
+        Action<Exception>? onError = null) =>
+        new(Lifetime, Dispatcher, execute, canExecute, policy, disableWhileRunning, onError);
+
+    public AsyncActionCommand Command(
+        Func<CancellationToken, Task> execute,
+        Func<bool>? canExecute = null,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        bool disableWhileRunning = true,
+        Action<Exception>? onError = null) =>
+        new(Lifetime, Dispatcher, execute, canExecute, policy, disableWhileRunning, onError);
+
+    [OverloadResolutionPriority(1)]
+    public AsyncActionCommand<T> Command<T>(
+        Func<T, CancellationToken, ValueTask> execute,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        bool disableWhileRunning = true,
+        Action<Exception>? onError = null) =>
+        new(Lifetime, Dispatcher, execute, canExecute, globalCanExecute, policy, disableWhileRunning, onError);
+
+    public AsyncActionCommand<T> Command<T>(
+        Func<T, CancellationToken, Task> execute,
+        Func<T, bool>? canExecute = null,
+        Func<bool>? globalCanExecute = null,
+        OperationPolicy policy = OperationPolicy.Exclusive,
+        bool disableWhileRunning = true,
+        Action<Exception>? onError = null) =>
+        new(Lifetime, Dispatcher, execute, canExecute, globalCanExecute, policy, disableWhileRunning, onError);
+
     // --- Fire-and-forget tracked work & guarded dispatch ---
 
     [OverloadResolutionPriority(1)]
