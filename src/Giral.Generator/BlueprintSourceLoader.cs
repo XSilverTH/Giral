@@ -41,6 +41,18 @@ internal sealed class BlueprintLoadError
 
 internal static class BlueprintSourceLoader
 {
+    internal const string CompiledMetadataExtension = ".giralbp";
+    internal const string BlueprintSourceExtension = ".blp";
+
+    internal static bool IsCompiledMetadataPath(string? path) =>
+        path is not null && path.EndsWith(CompiledMetadataExtension, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsBlueprintSourcePath(string? path) =>
+        path is not null && path.EndsWith(BlueprintSourceExtension, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsBlueprintInputPath(string? path) =>
+        IsCompiledMetadataPath(path) || IsBlueprintSourcePath(path);
+
     internal static List<BlueprintDocument> Load(
         Compilation compilation,
         ImmutableArray<AdditionalText> additionalFiles,
@@ -51,10 +63,10 @@ internal static class BlueprintSourceLoader
     {
         var bySource = new Dictionary<string, BlueprintDocument>(StringComparer.Ordinal);
 
-        // Pass 1: Prefer authoritative compiler-produced .giral.xml metadata when present.
+        // Pass 1: Prefer authoritative compiler-produced .giralbp metadata when present.
         foreach (var file in additionalFiles)
         {
-            if (!file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
+            if (!IsCompiledMetadataPath(file.Path))
                 continue;
             var text = file.GetText(ct);
             if (text is null)
@@ -83,11 +95,11 @@ internal static class BlueprintSourceLoader
             }
         }
 
-        // Pass 2: Parse live .blp sources directly whenever compiled .giral.xml is absent (e.g. design-time builds).
+        // Pass 2: Parse live .blp sources directly whenever compiled .giralbp is absent (e.g. design-time builds).
         var prefix = ResolveResourcePrefix(compilation, optionsProvider);
         foreach (var file in additionalFiles)
         {
-            if (!file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase))
+            if (!IsBlueprintSourcePath(file.Path))
                 continue;
 
             var logical = ResolveLogicalPath(file, optionsProvider);

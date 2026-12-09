@@ -989,7 +989,7 @@ internal static class Program
         foreach (var blpPath in blpFiles)
         {
             var rel = Path.GetRelativePath(projectDir, blpPath).Replace('\\', '/');
-            var compiledXmlPath = Path.Combine(metadataDir, rel + ".giral.xml");
+            var compiledXmlPath = Path.Combine(metadataDir, rel + ".giralbp");
             Require(File.Exists(compiledXmlPath), $"Expected compiled metadata XML at {compiledXmlPath}.");
 
             var compiledDoc = XDocument.Load(compiledXmlPath);

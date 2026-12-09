@@ -6,7 +6,7 @@
       <_GiralToolingSource Include="@(GiralBlueprintFile)" />
       <_GiralToolingLocalization Include="@(GiralLocalizationFile)" />
       <_GiralToolingAsset Include="@(GiralAsset)" />
-      <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/metadata/**/*.giral.xml"
+      <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/metadata/**/*.giralbp"
                               Condition="Exists('$(IntermediateOutputPath)giral/metadata')" />
       <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/compiled/**/*.ui"
                               Condition="Exists('$(IntermediateOutputPath)giral/compiled')" />

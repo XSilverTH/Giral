@@ -32,8 +32,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             static (node, _) => node is TypeDeclarationSyntax,
             static (ctx, _) => (INamedTypeSymbol)ctx.TargetSymbol);
         var blueprintFiles = context.AdditionalTextsProvider
-            .Where(static file => file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase) ||
-                                  file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase))
+            .Where(static file => BlueprintSourceLoader.IsBlueprintInputPath(file.Path))
             .Collect();
         var input = context.CompilationProvider.Combine(blueprintFiles)
             .Combine(context.AnalyzerConfigOptionsProvider);

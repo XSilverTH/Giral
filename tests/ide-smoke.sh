@@ -71,6 +71,7 @@ always_forbidden = (
     "/giral/",
     "\\giral\\",
     ".giral.xml",
+    ".giralbp",
     "Catalog.giral.po",
     "NativeModels.g.cs",
     "TemplateFactories.g.cs",

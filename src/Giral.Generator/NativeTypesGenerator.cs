@@ -28,8 +28,7 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
         context.RegisterSourceOutput(input, static (spc, pair) => ExecuteNativeTypes(spc, pair.Left, pair.Right));
 
         var blueprintFiles = context.AdditionalTextsProvider
-            .Where(static file => file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase) ||
-                                  file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
+            .Where(static file => BlueprintSourceLoader.IsBlueprintInputPath(file.Path))
             .Collect();
         var inventoryInput = context.CompilationProvider
             .Combine(blueprintFiles)
@@ -137,7 +136,7 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
 
         foreach (var file in files)
         {
-            if (!file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase))
+            if (!BlueprintSourceLoader.IsBlueprintSourcePath(file.Path))
                 continue;
             var logical = BlueprintSourceLoader.ResolveLogicalPath(file, optionsProvider);
             entries[logical] = BlueprintSourceLoader.ComputeResourcePath(prefix, logical);
@@ -145,7 +144,7 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
 
         foreach (var file in files)
         {
-            if (!file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
+            if (!BlueprintSourceLoader.IsCompiledMetadataPath(file.Path))
                 continue;
             var text = file.GetText(context.CancellationToken);
             if (text is null)

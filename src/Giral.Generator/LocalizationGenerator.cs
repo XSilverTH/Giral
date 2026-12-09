@@ -58,8 +58,7 @@ public sealed class LocalizationGenerator : IIncrementalGenerator
             .Where(static file =>
                 file.Path.EndsWith(".po", StringComparison.OrdinalIgnoreCase) ||
                 file.Path.EndsWith(".pot", StringComparison.OrdinalIgnoreCase) ||
-                file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase) ||
-                file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
+                BlueprintSourceLoader.IsBlueprintInputPath(file.Path))
             .Collect();
         var input = context.CompilationProvider
             .Combine(relevantFiles)

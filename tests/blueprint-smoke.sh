@@ -62,7 +62,7 @@ while IFS= read -r -d '' file; do gallery_resources+=("$file"); done \
   < <(find "$gallery_output" -type f -name 'Giral.gresource' -print0)
 ((${#gallery_resources[@]} == 1)) || { echo "expected one Gallery resource, found ${#gallery_resources[@]}" >&2; exit 1; }
 gallery_resource=${gallery_resources[0]}
-gallery_metadata=$(find "$gallery_output/metadata" -type f -name 'MainWindow.blp.giral.xml' -print -quit)
+gallery_metadata=$(find "$gallery_output/metadata" -type f -name 'MainWindow.blp.giralbp' -print -quit)
 [[ -n $gallery_metadata ]] || { echo 'no Gallery Blueprint metadata found' >&2; exit 1; }
 gallery_ui=$(mktemp "$work/gallery-ui.XXXXXX")
 gresource extract "$gallery_resource" /giral/Giral.Gallery/MainWindow.ui >"$gallery_ui"

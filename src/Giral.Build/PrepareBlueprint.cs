@@ -9,6 +9,8 @@ namespace Giral.Build;
 
 public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
 {
+    public const string CompiledMetadataExtension = ".giralbp";
+
     [Required] public string ProjectDirectory { get; set; } = "";
     [Required] public string OutputDirectory { get; set; } = "";
     [Required] public string Prefix { get; set; } = "";
@@ -49,7 +51,7 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
                 if (!File.Exists(source)) throw new FileNotFoundException($"Blueprint input '{logical}' was not found.", source);
                 var compilerXmlPath = Path.Combine(compiledDirectory, logical + ".ui");
                 var runtimeXmlPath = Path.Combine(compiledDirectory, logical[..^Path.GetExtension(logical).Length] + ".ui");
-                var metadataPath = Path.Combine(metadataDirectory, logical + ".giral.xml");
+                var metadataPath = Path.Combine(metadataDirectory, logical + CompiledMetadataExtension);
                 Directory.CreateDirectory(Path.GetDirectoryName(compilerXmlPath)!);
                 Directory.CreateDirectory(Path.GetDirectoryName(runtimeXmlPath)!);
                 Directory.CreateDirectory(Path.GetDirectoryName(metadataPath)!);
