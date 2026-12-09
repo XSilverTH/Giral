@@ -228,11 +228,65 @@ internal static class DesktopChecks
         var owner = context.Lifetime.CreateChild();
         var scopedContext = new ViewContext(context.Services, owner, context.Dispatcher);
         var toasts = new Toasts(overlay, scopedContext);
+
+        // 1. Simple toast dismissed on lifetime retirement
         var toast = toasts.Show("Lifetime check", timeout: 0);
         var dismissed = false;
         toast.OnDismissed += (_, _) => dismissed = true;
+
+        // 2. Declarative ToastOptions + native configure hook (applied before presentation)
+        var configuredBeforeReturn = false;
+        var targetVariant = GLib.Variant.NewString("item-42");
+        var actionToast = toasts.Show("Archived <b>item</b>", new ToastOptions
+        {
+            Timeout = 0,
+            Priority = Adw.ToastPriority.High,
+            UseMarkup = true,
+            ButtonLabel = "Undo",
+            ActionName = "win.undo-archive",
+            ActionTargetValue = targetVariant,
+            Configure = t => configuredBeforeReturn = t.GetButtonLabel() == "Undo"
+        });
+        Require(configuredBeforeReturn &&
+                actionToast.GetButtonLabel() == "Undo" &&
+                actionToast.GetActionName() == "win.undo-archive" &&
+                actionToast.GetActionTargetValue()?.GetString(out _) == "item-42" &&
+                actionToast.GetPriority() == Adw.ToastPriority.High &&
+                actionToast.GetUseMarkup(),
+            "Configured toast options were not applied to native Adw.Toast before presentation.");
+
+        // 3. Scoped ShowAction callback fires while active, detaches on retirement, and never retains retired objects
+        var callbackCount = new int[1];
+        var callbackScope = context.Lifetime.CreateChild();
+        var weakSentinel = AttachScopedCallbackToast(overlay, context, callbackScope, callbackCount);
+        await callbackScope.DisposeAsync();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Require(!weakSentinel.TryGetTarget(out _),
+            "Toast action callback retained a retired view/sentinel object after scope disposal.");
+        Require(callbackCount[0] == 0,
+            "Toast action callback invoked after scope retirement.");
+
         await owner.DisposeAsync();
         Require(dismissed, "Releasing a toast owner's lifetime did not dismiss its native toast.");
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference<object> AttachScopedCallbackToast(
+        Adw.ToastOverlay overlay,
+        ViewContext parentContext,
+        LifetimeScope scope,
+        int[] callbackCount)
+    {
+        var toasts = new Toasts(overlay, new ViewContext(parentContext.Services, scope, parentContext.Dispatcher));
+        var sentinel = new object();
+        toasts.ShowAction("Queued", "Undo", () =>
+        {
+            GC.KeepAlive(sentinel);
+            callbackCount[0]++;
+        }, timeout: 0);
+        return new WeakReference<object>(sentinel);
     }
 
     private static async Task CheckAppearanceLifetimeAsync(ViewContext context)
