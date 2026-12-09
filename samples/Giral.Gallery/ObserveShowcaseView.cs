@@ -22,6 +22,9 @@ internal sealed class ObserveItem(string title) : INotifyPropertyChanged
 internal sealed class ObserveShowcaseVm(string initialState, ObserveItem? selected = null) : INotifyPropertyChanged
 {
     private string state = initialState;
+    private string detail = "Init";
+    private int count;
+    private int unrelatedTick;
     private ObserveItem? selected = selected;
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -32,6 +35,39 @@ internal sealed class ObserveShowcaseVm(string initialState, ObserveItem? select
         {
             if (state == value) return;
             state = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public string Detail
+    {
+        get => detail;
+        set
+        {
+            if (detail == value) return;
+            detail = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public int Count
+    {
+        get => count;
+        set
+        {
+            if (count == value) return;
+            count = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public int UnrelatedTick
+    {
+        get => unrelatedTick;
+        set
+        {
+            if (unrelatedTick == value) return;
+            unrelatedTick = value;
             OnPropertyChanged();
         }
     }
@@ -95,10 +131,15 @@ internal sealed partial class ObserveShowcaseView(ObserveShowcaseVm viewModel, O
     internal readonly List<string> SecondaryBindingsObserveEvents = [];
     internal readonly List<bool> ToggleActionEvents = [];
     internal bool CallbackVerifiedUiThread = true;
+    internal int MultiBlockCombineCalls;
+    internal int MultiThreeCombineCalls;
 
     internal Gtk.Label StateControl => StateLabel;
     internal Gtk.Label NestedControl => NestedLabel;
     internal Gtk.Label ServiceControl => ServiceLabel;
+    internal Gtk.Label MultiBlockControl => MultiBlockLabel;
+    internal Gtk.Label MultiThreeControl => MultiThreeLabel;
+    internal Gtk.Label MultiExplicitControl => MultiExplicitLabel;
 
     protected override void BindActions()
     {
@@ -163,6 +204,27 @@ internal sealed partial class ObserveShowcaseView(ObserveShowcaseVm viewModel, O
             SecondaryBindingsObserveEvents.Add(status);
             ServiceLabel.SetTooltipText(status);
         });
+
+        // GIRAL-013 regressions: multi-source .From(...) chained onto Blueprint-generated widgets
+        // (block-bodied 2-source combine, 3-source implicit combine, explicit-source multi-value combine,
+        // and targeted property subscriptions rather than observeWholeRoot: true).
+        Bind(MultiBlockLabel, l => l.Label_)
+            .From(vm => vm.State, vm => vm.Detail, (s, d) =>
+            {
+                MultiBlockCombineCalls++;
+                var combined = $"{s}|{d}";
+                return combined;
+            });
+
+        Bind(MultiThreeLabel, l => l.Label_)
+            .From(vm => vm.State, vm => vm.Detail, vm => vm.Count, (s, d, c) =>
+            {
+                MultiThreeCombineCalls++;
+                return $"{s}:{d}#{c}";
+            });
+
+        ViewBindings.Bind(MultiExplicitLabel, l => l.Label_)
+            .From(statusService, s => s.Status, s => s.LiveCounter, static (status, counter) => $"{status}/{counter}");
     }
 
     protected override void OnActivated()

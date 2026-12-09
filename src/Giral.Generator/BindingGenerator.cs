@@ -520,6 +520,58 @@ public sealed class BindingGenerator : IIncrementalGenerator
                     return null;
                 return BuildMultiSourceSite(invocation, fromDef.Construct(t1!, t2!, resType!), model, blueprintLookup, attrSyntax, diagLocation, 2, ct);
             }
+
+            if (args.Count == 4 && implicitSourceType is not null && args[0].Expression is LambdaExpressionSyntax)
+            {
+                if (!TryBindLambdaSpeculatively(invocation, args[0].Expression, implicitSourceType, model, ct, out _, out _, out _, out var t1) ||
+                    !TryBindLambdaSpeculatively(invocation, args[1].Expression, implicitSourceType, model, ct, out _, out _, out _, out var t2) ||
+                    !TryBindLambdaSpeculatively(invocation, args[2].Expression, implicitSourceType, model, ct, out _, out _, out _, out var t3) ||
+                    !TryBindCombineSpeculatively(invocation, args[3].Expression, [t1!, t2!, t3!], model, ct, out var resType))
+                    return null;
+                var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`2")!.Construct(implicitSourceType, targetValType);
+                var fromDef = tb.GetMembers("From").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 4 && IsFunc2(m.Parameters[0].Type) && IsFunc2(m.Parameters[1].Type) && IsFunc2(m.Parameters[2].Type));
+                if (fromDef is null)
+                    return null;
+                return BuildMultiSourceSite(invocation, fromDef.Construct(t1!, t2!, t3!, resType!), model, blueprintLookup, attrSyntax, diagLocation, 3, ct);
+            }
+
+            if (args.Count == 4 && args[0].Expression is not LambdaExpressionSyntax && args[1].Expression is LambdaExpressionSyntax)
+            {
+                var explicitSrcType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (explicitSrcType is null ||
+                    (explicitSrcType is INamedTypeSymbol expNamed && expNamed.OriginalDefinition.MetadataName == "BindingEndpoint`1"))
+                    return null;
+                if (!TryBindLambdaSpeculatively(invocation, args[1].Expression, explicitSrcType, model, ct, out _, out _, out _, out var t1) ||
+                    !TryBindLambdaSpeculatively(invocation, args[2].Expression, explicitSrcType, model, ct, out _, out _, out _, out var t2) ||
+                    !TryBindCombineSpeculatively(invocation, args[3].Expression, [t1!, t2!], model, ct, out var resType))
+                    return null;
+                var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`1")!.Construct(targetValType);
+                var fromDef = tb.GetMembers("From").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 4 && IsFunc2(m.Parameters[1].Type) && IsFunc2(m.Parameters[2].Type));
+                if (fromDef is null)
+                    return null;
+                return BuildMultiSourceSite(invocation, fromDef.Construct(explicitSrcType, t1!, t2!, resType!), model, blueprintLookup, attrSyntax, diagLocation, 2, ct);
+            }
+
+            if (args.Count == 5 && args[0].Expression is not LambdaExpressionSyntax && args[1].Expression is LambdaExpressionSyntax)
+            {
+                var explicitSrcType = ResolveExpressionType(args[0].Expression, invocation, model, blueprintLookup, ct);
+                if (explicitSrcType is null ||
+                    (explicitSrcType is INamedTypeSymbol expNamed && expNamed.OriginalDefinition.MetadataName == "BindingEndpoint`1"))
+                    return null;
+                if (!TryBindLambdaSpeculatively(invocation, args[1].Expression, explicitSrcType, model, ct, out _, out _, out _, out var t1) ||
+                    !TryBindLambdaSpeculatively(invocation, args[2].Expression, explicitSrcType, model, ct, out _, out _, out _, out var t2) ||
+                    !TryBindLambdaSpeculatively(invocation, args[3].Expression, explicitSrcType, model, ct, out _, out _, out _, out var t3) ||
+                    !TryBindCombineSpeculatively(invocation, args[4].Expression, [t1!, t2!, t3!], model, ct, out var resType))
+                    return null;
+                var tb = compilation.GetTypeByMetadataName("Giral.TargetBinding`1")!.Construct(targetValType);
+                var fromDef = tb.GetMembers("From").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.Parameters.Length == 5 && IsFunc2(m.Parameters[1].Type) && IsFunc2(m.Parameters[2].Type) && IsFunc2(m.Parameters[3].Type));
+                if (fromDef is null)
+                    return null;
+                return BuildMultiSourceSite(invocation, fromDef.Construct(explicitSrcType, t1!, t2!, t3!, resType!), model, blueprintLookup, attrSyntax, diagLocation, 3, ct);
+            }
         }
         else if (methodName == "FromAsync")
         {
@@ -1177,27 +1229,87 @@ public sealed class BindingGenerator : IIncrementalGenerator
         out ITypeSymbol? resultType)
     {
         resultType = null;
-        if (combineExpr is not ParenthesizedLambdaExpressionSyntax paren ||
-            paren.ParameterList.Parameters.Count != inputTypes.Length ||
-            paren.Body is not ExpressionSyntax body)
-            return false;
-
         var stmt = contextNode.Ancestors().OfType<StatementSyntax>().FirstOrDefault();
         if (stmt is null)
             return false;
 
-        var paramList = string.Join(", ", paren.ParameterList.Parameters.Select((p, i) =>
-            $"{inputTypes[i].ToDisplayString(FullTypeFormat)} {p.Identifier.ValueText}"));
-        var specStmt = SyntaxFactory.ParseStatement($"var _giral_spec = ({paramList}) => {body.ToFullString()};");
-        if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) || specModel is null)
+        if (combineExpr is ParenthesizedLambdaExpressionSyntax paren)
+        {
+            if (paren.ParameterList.Parameters.Count != inputTypes.Length)
+                return false;
+
+            var paramList = string.Join(", ", paren.ParameterList.Parameters.Select((p, i) =>
+                $"{inputTypes[i].ToDisplayString(FullTypeFormat)} {p.Identifier.ValueText}"));
+
+            if (paren.Body is ExpressionSyntax exprBody)
+            {
+                var specStmt = SyntaxFactory.ParseStatement($"var _giral_spec = ({paramList}) => {exprBody.ToFullString()};");
+                if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) || specModel is null)
+                    return false;
+
+                var specLambda = specStmt.DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().FirstOrDefault();
+                if (specLambda?.Body is not ExpressionSyntax lambdaBody)
+                    return false;
+
+                var typeInfo = specModel.GetTypeInfo(lambdaBody, ct);
+                resultType = typeInfo.Type ?? typeInfo.ConvertedType;
+                return resultType is not null && !ContainsUnresolvedType(resultType);
+            }
+
+            if (paren.Body is BlockSyntax blockBody)
+            {
+                var specStmt = SyntaxFactory.ParseStatement($"var _giral_spec = ({paramList}) => {blockBody.ToFullString()};");
+                if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, specStmt, out var specModel) || specModel is null)
+                    return false;
+
+                var specLambda = specStmt.DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().FirstOrDefault();
+                if (specLambda is null)
+                    return false;
+
+                if (specModel.GetSymbolInfo(specLambda, ct).Symbol is IMethodSymbol lambdaSym &&
+                    !ContainsUnresolvedType(lambdaSym.ReturnType) &&
+                    lambdaSym.ReturnType.SpecialType != SpecialType.System_Void)
+                {
+                    resultType = lambdaSym.ReturnType;
+                    return true;
+                }
+
+                if (specLambda.Body is BlockSyntax specBlock)
+                {
+                    foreach (var ret in specBlock.DescendantNodes(static n => n is not LambdaExpressionSyntax and not LocalFunctionStatementSyntax)
+                        .OfType<ReturnStatementSyntax>())
+                    {
+                        if (ret.Expression is null)
+                            continue;
+                        var retInfo = specModel.GetTypeInfo(ret.Expression, ct);
+                        var candidate = retInfo.Type ?? retInfo.ConvertedType;
+                        if (candidate is not null && !ContainsUnresolvedType(candidate))
+                        {
+                            resultType = candidate;
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            }
+
+            return false;
+        }
+
+        // Method group or delegate expression (e.g. FormatLabel)
+        var synthParams = string.Join(", ", inputTypes.Select((t, i) => $"{t.ToDisplayString(FullTypeFormat)} __p{i}"));
+        var synthArgs = string.Join(", ", Enumerable.Range(0, inputTypes.Length).Select(static i => $"__p{i}"));
+        var callSpecStmt = SyntaxFactory.ParseStatement($"var _giral_spec = ({synthParams}) => ({combineExpr.ToFullString()})({synthArgs});");
+        if (!model.TryGetSpeculativeSemanticModel(stmt.SpanStart, callSpecStmt, out var callSpecModel) || callSpecModel is null)
             return false;
 
-        var specLambda = specStmt.DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().FirstOrDefault();
-        if (specLambda?.Body is not ExpressionSyntax lambdaBody)
+        var callSpecLambda = callSpecStmt.DescendantNodes().OfType<ParenthesizedLambdaExpressionSyntax>().FirstOrDefault();
+        if (callSpecLambda?.Body is not ExpressionSyntax callBody)
             return false;
 
-        var typeInfo = specModel.GetTypeInfo(lambdaBody, ct);
-        resultType = typeInfo.Type ?? typeInfo.ConvertedType;
+        var callTypeInfo = callSpecModel.GetTypeInfo(callBody, ct);
+        resultType = callTypeInfo.Type ?? callTypeInfo.ConvertedType;
         return resultType is not null && !ContainsUnresolvedType(resultType);
     }
 
@@ -2119,7 +2231,19 @@ public sealed class BindingGenerator : IIncrementalGenerator
                     "Multi-value source selectors must be inline lambda expressions.");
             }
 
-            var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, valueType, model, ct);
+            var activeModel = model;
+            if (ContainsUnresolvedType(paramSymbol!.Type) &&
+                !ContainsUnresolvedType(sourceType) &&
+                IsAccessible(sourceType, compilation) &&
+                TryBindLambdaSpeculatively(invocation, argExpr, sourceType, model, ct,
+                    out var specModel, out var specParam, out var specBody, out _))
+            {
+                activeModel = specModel!;
+                paramSymbol = specParam!;
+                lambdaBody = specBody!;
+            }
+
+            var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, valueType, activeModel, ct);
             if (analysis.InaccessibleType is { } badType)
             {
                 return SiteItem.Error(

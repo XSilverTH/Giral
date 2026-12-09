@@ -1491,6 +1491,30 @@ internal static class BindingChecks
             Require(view.NestedEvents.SequenceEqual(["Alpha", "Alpha-2"]),
                 "Bindings.Observe did not propagate nested leaf property change.");
 
+            // GIRAL-013: multi-source .From on Blueprint-generated widgets (block-bodied 2-source, 3-source, explicit source)
+            // and targeted property subscriptions (unrelated property must not re-trigger multi-source combine).
+            Require(view.MultiBlockControl.GetLabel() == "Playing|Init",
+                $"Multi-source block combine label mismatch: '{view.MultiBlockControl.GetLabel()}'.");
+            Require(view.MultiThreeControl.GetLabel() == "Playing:Init#0",
+                $"Multi-source 3-arg combine label mismatch: '{view.MultiThreeControl.GetLabel()}'.");
+            Require(view.MultiExplicitControl.GetLabel() == "Connected/0",
+                $"Multi-source explicit-source label mismatch: '{view.MultiExplicitControl.GetLabel()}'.");
+
+            var blockCallsBeforeUnrelated = view.MultiBlockCombineCalls;
+            var threeCallsBeforeUnrelated = view.MultiThreeCombineCalls;
+            vm1.UnrelatedTick = 42;
+            await DrainAsync(dispatcher);
+            Require(view.MultiBlockCombineCalls == blockCallsBeforeUnrelated &&
+                    view.MultiThreeCombineCalls == threeCallsBeforeUnrelated,
+                "Multi-source binding on Blueprint-generated widget degraded to observeWholeRoot and fired on unrelated property.");
+
+            vm1.Detail = "Updated";
+            vm1.Count = 7;
+            await DrainAsync(dispatcher);
+            Require(view.MultiBlockControl.GetLabel() == "Playing|Updated" &&
+                    view.MultiThreeControl.GetLabel() == "Playing:Updated#7",
+                "Multi-source binding on Blueprint-generated widget did not update on tracked property change.");
+
             // Intermediate null transition -> delivers null without throwing, then recovers when non-null
             vm1.Selected = null;
             await DrainAsync(dispatcher);
