@@ -70,7 +70,7 @@ Giral separates consumer APIs into three tiers:
 
 1. **Ordinary application development**: `<GiralBlueprint>true</GiralBlueprint>` is enabled automatically for consumer projects (disable with `<GiralBlueprint>false</GiralBlueprint>` if unwanted). Optional `<GiralNativeNamespace>` sets the default Blueprint namespace for views, `[Component]`, `[ProjectModel]`, and `[TemplateFactory]`. Convention attributes infer names from declarations: `[Component]` defaults to `{ClassName}.blp`, `[ComponentProperty]` defaults to kebab-case of the property name, `[ProjectModel]` can be placed directly on the model class, and `[TemplateFactory]` defaults to `{ViewType.Name}Factory`. Views expose `Bind(...)`, `BindItems(...)`, `BindMenu(...)`, `Actions`, `Async`, `Shortcuts`, `CreateNavigation` / `CreateSelector` / `CreateDialogs` / `CreateToasts`, `OpenWindow<T>()`, and contextual `ViewContext.With<T>()` DI resolution without manual lifetime or dispatcher plumbing.
 2. **Advanced extension and customization**: Low-level primitives remain public for custom behavior—`Binding.Connect`, `BindingEndpoint<T>`, `AsyncBinding.Connect`, `ActionScope.ForApplication`/`ForWindow`/`ForWidget`, explicit `ActionParameter<T>`, `Shortcuts.SetPlayback`, `AsyncScope` policies and `ResultOwnership`, custom `INavigationHost` / explicit `NavigationRoute` factories, `ChildViewHost`, `FeatureScope.Create(...)`, and explicit `[Component]` / `[ProjectModel]` native overrides.
-3. **Internal machinery**: Compile-time Roslyn interceptors (`Giral.Generator`), MSBuild GIR/typelib tooling (`Giral.Build`), `FeatureScopeRegistry`, and internal runtime coordination (`ManagedViewSlot`, `ItemFactoryController`).
+3. **Internal machinery**: Compile-time Roslyn source generators and interceptors (`Giral.Generator`—producing views, components, native projections/factories/hosts, `BlueprintInventory`, `Giral.Strings`, and binding/action wiring directly in C# from live `.blp`, `.po`, and source/metadata inputs without design-time `obj/` churn), MSBuild `blueprint-compiler` / `glib-compile-resources` / `msgfmt` / GIR/typelib build tooling (`Giral.Build`), `FeatureScopeRegistry`, and internal runtime coordination (`ManagedViewSlot`, `ItemFactoryController`). Stock C# IDEs (JetBrains Rider, VS Code, Visual Studio) pick up new or edited `.blp`, `.po`, native models, and composable views incrementally without plugins or project reloads.
 
 ```csharp
 [View]
@@ -207,7 +207,7 @@ Overlay {
 
 Composed children support ordinary Microsoft DI constructor injection, inherit their parent's `ViewContext` without creating per-view DI scopes by default, and activate/deactivate/retire automatically with their owner (including anonymous hosts, nested views, cross-assembly views, and hosts embedded inside native `[Component]` templates). Implement `IFeatureScope` (`static void ConfigureServices(IServiceCollection services)`) on a view or call `ViewContext.CreateFeature(...)` to introduce an isolated feature-level DI scope layered over the window/root provider—sharing feature-scoped services across the owning view and its descendants while keeping sibling feature instances isolated and disposing feature-owned services only after children drain. `ViewHost.LoadAsync()`, `ViewHost.ShowAsync<T>()`, `ViewHost.ClearAsync()`, and `ChildViewHost` remain available for lazy loading, dynamic replacement, and imperative `Gtk.Box` hosting.
 
-Run `dotnet msbuild -t:GiralDescribeBlueprint` from a Blueprint project after building. The target lists source and generated file paths, including directories to add to `GI_TYPELIB_PATH` for native metadata lookup.
+Run `dotnet msbuild -t:GiralDescribeBlueprint` from a Blueprint project to inspect resource/namespace configuration, live `.blp`/`.po` sources, compiled metadata and `.mo`/resource files after building, structured `GiralTooling*` MSBuild items, and deduplicated directories to add to `GI_TYPELIB_PATH` for external Blueprint language-server lookup.
 
 ### Semantic-key localization (GNU Gettext)
 
@@ -252,13 +252,14 @@ CountLabel.SetLabel(Strings.Items.Count(items.Count));
 var saveLabel = Strings.Contexts.Toolbar.Action.Save;
 ```
 
-During build and publish (`dotnet build` / `dotnet publish`), `Giral.Build` compiles every `*.po` file in `translationsDirectory` to `<translationsDirectory>/<lang>/LC_MESSAGES/<domain>.mo` via `msgfmt` (or embeds them into the assembly when `embedTranslations: true` is passed to `UseLocalization` for single-binary distribution, extracting to `$XDG_CACHE_HOME` at runtime), filling missing, `msgstr ""`, and `#, fuzzy` entries in non-source `.po` files from `sourcePoFile` so `Gtk.Builder` never displays raw semantic keys. `Giral.Generator` validates `_("...")` and `C_("...", "...")` keys in `.blp` files against `sourcePoFile` (`GIRAL050`) and generates `Giral.Strings` with dot-separated nesting, keyword/identifier sanitization, XML documentation comments, compile-time format-argument arity checking, typed pluralization, and NativeAOT-compatible source-language fallbacks in both `Strings` and `NativeLocalization` (including under the `C` locale).
+During editing in stock IDEs and during build/publish (`dotnet build` / `dotnet publish`), `.po` and `.blp` files are supplied directly as `AdditionalFiles` so `Giral.Generator` validates `_("...")` and `C_("...", "...")` keys (`GIRAL050`) and updates `Giral.Strings` incrementally as files change—without waiting for a full build or reloading the project. On build/publish, `Giral.Build` compiles every `*.po` file in `translationsDirectory` to `<translationsDirectory>/<lang>/LC_MESSAGES/<domain>.mo` via `msgfmt` (or embeds them into the assembly when `embedTranslations: true` is passed to `UseLocalization` for single-binary distribution, extracting to `$XDG_CACHE_HOME` at runtime), filling missing, `msgstr ""`, and `#, fuzzy` entries in non-source `.po` files from `sourcePoFile` so `Gtk.Builder` never displays raw semantic keys. `Giral.Strings` provides dot-separated nesting, keyword/identifier sanitization, XML documentation comments, compile-time format-argument arity checking, typed pluralization, and NativeAOT-compatible source-language fallbacks in both `Strings` and `NativeLocalization` (including under the `C` locale).
 
 ## Verification
 
 The targeted scripts are:
 
 ```sh
+bash tests/ide-smoke.sh
 bash tests/blueprint-smoke.sh
 bash tests/localization-smoke.sh
 bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Debug/net10.0/Giral.Gallery \
@@ -276,4 +277,4 @@ dotnet publish tests/Giral.MvvmTests -c Release -r linux-x64 -p:PublishAot=true
 bash tests/mvvm-smoke.sh tests/Giral.MvvmTests/bin/Release/net10.0/linux-x64/publish/Giral.MvvmTests
 ```
 
-GTK smoke runs require `dbus-run-session`, `gtk4-broadwayd`, and `timeout`. Live portal file selection and external URI launch have not been verified. IDE Blueprint tooling, live editor support, and hot reload are not provided.
+GTK smoke runs require `dbus-run-session`, `gtk4-broadwayd`, and `timeout`. Live portal file selection and external URI launch have not been verified. Stock IDE C# design-time generation (live `.blp`, `.po`, native model, component, and view host generation without plugins or reloads) is covered by `tests/ide-smoke.sh`; bundled `.blp` editor LSP completion and hot reload are not provided (use `GiralDescribeBlueprint` to configure external `GI_TYPELIB_PATH`).
