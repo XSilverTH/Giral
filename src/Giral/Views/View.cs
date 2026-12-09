@@ -13,9 +13,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     private BindingScope? bindingScope;
     private BindingScope? viewBindingScope;
     private BindingScope? activationBindingScope;
-    private AsyncScope? asyncScope;
-    private AsyncScope? viewAsyncScope;
-    private AsyncScope? activationAsyncScope;
+    private volatile AsyncScope? asyncScope;
+    private volatile AsyncScope? viewAsyncScope;
+    private volatile AsyncScope? activationAsyncScope;
     private Dictionary<string, ActionScope>? actionScopes;
     private Shortcuts? viewShortcuts;
     private Shortcuts? activationShortcuts;
@@ -47,14 +47,23 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         Context.Dispatcher,
         context);
 
-    protected AsyncScope Async => asyncScope ??= new AsyncScope(BindingLifetime, Context.Dispatcher, ErrorSubsystem.View);
+    protected AsyncScope Async => asyncScope ?? EnsureAsyncScope();
 
-    protected AsyncScope ViewAsync => viewAsyncScope ??= new AsyncScope(Lifetime, Context.Dispatcher, ErrorSubsystem.View);
+    protected AsyncScope ViewAsync => viewAsyncScope ?? EnsureViewAsyncScope();
 
-    protected AsyncScope ActivationAsync => activationAsyncScope ??= new AsyncScope(
-        ActivationLifetime ?? throw new InvalidOperationException("The view is not currently active."),
-        Context.Dispatcher,
-        ErrorSubsystem.View);
+    protected AsyncScope ActivationAsync => activationAsyncScope ?? EnsureActivationAsyncScope();
+
+    private AsyncScope EnsureAsyncScope() =>
+        asyncScope ??= new AsyncScope(BindingLifetime, Context.Dispatcher, ErrorSubsystem.View);
+
+    private AsyncScope EnsureViewAsyncScope() =>
+        viewAsyncScope ??= new AsyncScope(Lifetime, Context.Dispatcher, ErrorSubsystem.View);
+
+    private AsyncScope EnsureActivationAsyncScope() =>
+        activationAsyncScope ??= new AsyncScope(
+            ActivationLifetime ?? throw new InvalidOperationException("The view is not currently active."),
+            Context.Dispatcher,
+            ErrorSubsystem.View);
 
     protected string DefaultActionPrefix => this is IWindowSource ? "win" : ItemContext is not null ? "item" : "view";
 
@@ -183,6 +192,8 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         activationCoordinator = coordinator;
         this.context = new ViewContext(context, owned).WithActivationCoordinator(coordinator);
         bindingLifetime = owned.CreateChild();
+        viewAsyncScope = new AsyncScope(owned, context.Dispatcher, ErrorSubsystem.View);
+        asyncScope = new AsyncScope(bindingLifetime, context.Dispatcher, ErrorSubsystem.View);
     }
 
     protected abstract void BindBlueprint(Gtk.Builder builder);
@@ -345,8 +356,8 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         var scope = EnsureLifetime();
         var previous = EnsureBindingLifetime();
         bindingScope = null;
-        asyncScope = null;
         bindingLifetime = scope.CreateChild();
+        asyncScope = context is { } ctx ? new AsyncScope(bindingLifetime, ctx.Dispatcher, ErrorSubsystem.View) : null;
         previous.Retire();
         return previous.IsExecutingWithin() ? ValueTask.CompletedTask : previous.DisposeAsync();
     }
@@ -357,8 +368,8 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         var scope = EnsureLifetime();
         var previous = EnsureBindingLifetime();
         bindingScope = null;
-        asyncScope = null;
         bindingLifetime = scope.CreateChild();
+        asyncScope = context is { } ctx ? new AsyncScope(bindingLifetime, ctx.Dispatcher, ErrorSubsystem.View) : null;
         previous.Retire();
     }
 
@@ -370,7 +381,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             return;
         var activation = scope.CreateChild();
         activationBindingScope = null;
-        activationAsyncScope = null;
+        activationAsyncScope = context is { } ctx ? new AsyncScope(activation, ctx.Dispatcher, ErrorSubsystem.View) : null;
         activation.OnRetire(() =>
         {
             if (ReferenceEquals(ActivationLifetime, activation))
@@ -613,8 +624,6 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         bindingScope = null;
         viewBindingScope = null;
         activationBindingScope = null;
-        asyncScope = null;
-        viewAsyncScope = null;
         activationAsyncScope = null;
         actionScopes?.Clear();
         actionScopes = null;

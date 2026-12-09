@@ -1537,6 +1537,19 @@ internal static class BindingChecks
             Require(view.ServiceEvents[^1] == "FromWorker" && view.NestedEvents[^1] == "Beta-Worker",
                 "Observe did not marshal background-thread PropertyChanged onto the UI thread.");
 
+            // GIRAL-014: Background-thread ViewAsync.Post and Async.Post must work even when
+            // ViewAsync/Async were never previously accessed on the UI thread.
+            var bgViewPostedOnUi = false;
+            var bgBindingPostedOnUi = false;
+            await Task.Run(() =>
+            {
+                view.PostToViewAsync(() => bgViewPostedOnUi = dispatcher.CheckAccess());
+                view.PostToBindingAsync(() => bgBindingPostedOnUi = dispatcher.CheckAccess());
+            });
+            await DrainAsync(dispatcher);
+            Require(bgViewPostedOnUi && bgBindingPostedOnUi,
+                "Background-thread ViewAsync.Post / Async.Post did not marshal onto the UI thread.");
+
             // ViewModel replacement (ReplaceViewModelAsync): old vm1 stops notifying, new vm2 notifies cleanly
             await view.ReplaceViewModelAsync(vm2);
             await DrainAsync(dispatcher);
@@ -1577,6 +1590,15 @@ internal static class BindingChecks
             var serviceCountBeforeRetire = view.ServiceEvents.Count;
             var activationCountBeforeRetire = view.ActivationCounterEvents.Count;
             await owner.DisposeAsync();
+            // GIRAL-014: Late background-thread ViewAsync.Post / Async.Post after retirement must drop cleanly without throwing.
+            var postAfterRetireRan = false;
+            await Task.Run(() =>
+            {
+                view.PostToViewAsync(() => postAfterRetireRan = true);
+                view.PostToBindingAsync(() => postAfterRetireRan = true);
+            });
+            await DrainAsync(dispatcher);
+            Require(!postAfterRetireRan, "ViewAsync.Post / Async.Post ran after view retirement.");
             service.Status = "AfterRetire";
             service.LiveCounter = 99;
             vm2.State = "AfterRetireVm";

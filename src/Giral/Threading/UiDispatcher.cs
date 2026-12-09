@@ -123,7 +123,7 @@ internal sealed class UiDispatcher(ErrorReporter reporter) : IUiDispatcher
         Enqueue(new Work(() => RunGuarded(action, operation)), applicationWork: false);
     }
 
-    private bool IsAccepting()
+    internal bool IsAccepting()
     {
         lock (gate)
             return accepting;

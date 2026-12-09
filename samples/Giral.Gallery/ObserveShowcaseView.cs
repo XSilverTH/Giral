@@ -141,6 +141,9 @@ internal sealed partial class ObserveShowcaseView(ObserveShowcaseVm viewModel, O
     internal Gtk.Label MultiThreeControl => MultiThreeLabel;
     internal Gtk.Label MultiExplicitControl => MultiExplicitLabel;
 
+    internal void PostToViewAsync(Action action) => ViewAsync.Post(action);
+    internal void PostToBindingAsync(Action action) => Async.Post(action);
+
     protected override void BindActions()
     {
         // GIRAL-012 regression: non-intercepted AddToggle(string, bool, Action<bool>, ...) with Blueprint-generated

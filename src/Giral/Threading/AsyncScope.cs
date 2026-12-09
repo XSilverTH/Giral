@@ -342,7 +342,7 @@ public sealed class AsyncScope
                     action();
             });
         }
-        catch (InvalidOperationException) when (!Lifetime.IsActive)
+        catch (InvalidOperationException) when (!Lifetime.IsActive || (Dispatcher is UiDispatcher ui && !ui.IsAccepting()))
         {
         }
     }
