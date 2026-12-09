@@ -64,17 +64,20 @@ public sealed class BindingGenerator : IIncrementalGenerator
             static (node, _) => IsCandidateInvocation(node),
             static (ctx, _) => (InvocationExpressionSyntax)ctx.Node);
 
-        var input = context.CompilationProvider.Combine(context.AdditionalTextsProvider.Collect());
+        var input = context.CompilationProvider
+            .Combine(context.AdditionalTextsProvider.Collect())
+            .Combine(context.AnalyzerConfigOptionsProvider);
         context.RegisterSourceOutput(candidates.Collect().Combine(input), static (spc, pair) =>
         {
             var invocations = pair.Left;
             if (invocations.IsDefaultOrEmpty)
                 return;
 
-            var compilation = pair.Right.Left;
-            var additionalTexts = pair.Right.Right;
+            var compilation = pair.Right.Left.Left;
+            var additionalTexts = pair.Right.Left.Right;
+            var optionsProvider = pair.Right.Right;
             var ct = spc.CancellationToken;
-            var blueprintLookup = BlueprintMetadataLookup.Create(compilation, additionalTexts, ct);
+            var blueprintLookup = BlueprintMetadataLookup.Create(compilation, additionalTexts, optionsProvider, ct);
             var semanticModels = new Dictionary<SyntaxTree, SemanticModel>();
             var items = ImmutableArray.CreateBuilder<SiteItem>(invocations.Length);
 
@@ -444,20 +447,27 @@ public sealed class BindingGenerator : IIncrementalGenerator
         }
         else if (args.Count == 1)
         {
-            var argType = ResolveExpressionType(args[0].Expression, bindInv, model, blueprintLookup, ct) as INamedTypeSymbol;
-            if (argType?.OriginalDefinition.MetadataName == "BindingEndpoint`1")
+            if (blueprintLookup.ResolveViewModelHostValueType(args[0].Expression, bindInv, model, ct) is { } vmHostType)
             {
-                targetValType = argType.TypeArguments[0];
+                targetValType = vmHostType;
             }
-            else if (argType is not null)
+            else
             {
-                var vmHostIface = argType.AllInterfaces.FirstOrDefault(i =>
-                    i.OriginalDefinition.MetadataName == "IViewModelHost`1" &&
-                    i.ContainingNamespace?.ToDisplayString() == "Giral");
-                if (vmHostIface is not null)
-                    targetValType = vmHostIface.TypeArguments[0];
-                else if (argType.OriginalDefinition.MetadataName == "ItemSelection`1")
+                var argType = ResolveExpressionType(args[0].Expression, bindInv, model, blueprintLookup, ct) as INamedTypeSymbol;
+                if (argType?.OriginalDefinition.MetadataName == "BindingEndpoint`1")
+                {
                     targetValType = argType.TypeArguments[0];
+                }
+                else if (argType is not null)
+                {
+                    var vmHostIface = argType.AllInterfaces.FirstOrDefault(i =>
+                        i.OriginalDefinition.MetadataName == "IViewModelHost`1" &&
+                        i.ContainingNamespace?.ToDisplayString() == "Giral");
+                    if (vmHostIface is not null)
+                        targetValType = vmHostIface.TypeArguments[0];
+                    else if (argType.OriginalDefinition.MetadataName == "ItemSelection`1")
+                        targetValType = argType.TypeArguments[0];
+                }
             }
         }
 
@@ -3431,6 +3441,11 @@ public sealed class BindingGenerator : IIncrementalGenerator
                 var targetType = ResolveExpressionType(args[0].Expression, bindInvocation, model, blueprintLookup, ct);
                 if (TryExtractTargetProperty(args[1].Expression, targetType, model, ct, out var property, out _))
                     return property!.Type;
+            }
+            else if (args.Count == 1 &&
+                     blueprintLookup.ResolveViewModelHostValueType(args[0].Expression, bindInvocation, model, ct) is { } vmHostType)
+            {
+                return vmHostType;
             }
         }
 

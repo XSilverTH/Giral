@@ -8,7 +8,9 @@
     <GiralBuildTaskAssembly Condition="'$(GiralBuildTaskAssembly)' == ''">$(MSBuildThisFileDirectory)../tools/net10.0/Giral.Build.dll</GiralBuildTaskAssembly>
     <DisableFastUpToDateCheck Condition="'$(GiralBlueprint)' == 'true'">true</DisableFastUpToDateCheck>
     <GiralNativeModelsOutputDirectory Condition="'$(GiralNativeModelsOutputDirectory)' == ''">$(IntermediateOutputPath)giral-native</GiralNativeModelsOutputDirectory>
-    <GiralNativeModelsEnabled Condition="'$(GiralNativeModels)' != 'false' and '$(GiralBlueprint)' == 'true'">true</GiralNativeModelsEnabled>
+    <GiralNativeModelsEnabled Condition="'$(GiralNativeModelsEnabled)' == '' and '$(GiralNativeModels)' != 'false' and '$(GiralBlueprint)' == 'true'">true</GiralNativeModelsEnabled>
+    <GiralNativeModelsEnabled Condition="'$(GiralNativeModelsEnabled)' == ''">false</GiralNativeModelsEnabled>
+    <GiralResourcePrefix Condition="'$(GiralResourcePrefix)' == '' and '$(GiralBlueprint)' == 'true' and '$(AssemblyName)' != ''">/giral/$(AssemblyName)</GiralResourcePrefix>
     <GiralGirCompiler Condition="'$(GiralGirCompiler)' == ''">g-ir-compiler</GiralGirCompiler>
     <AllowUnsafeBlocks Condition="'$(GiralBlueprint)' == 'true'">true</AllowUnsafeBlocks>
     <InterceptorsNamespaces>$(InterceptorsNamespaces);Giral.Generated</InterceptorsNamespaces>
@@ -39,6 +41,11 @@
                 Condition="'@(GiralAsset)' == ''" />
     <CompilerVisibleProperty Include="DesignTimeBuild" />
     <CompilerVisibleProperty Include="MSBuildProjectDirectory" />
+    <CompilerVisibleProperty Include="GiralBlueprint" />
+    <CompilerVisibleProperty Include="GiralNativeModels" />
+    <CompilerVisibleProperty Include="GiralNativeModelsEnabled" />
+    <CompilerVisibleProperty Include="GiralNativeNamespace" />
+    <CompilerVisibleProperty Include="GiralResourcePrefix" />
     <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="GiralLocalizationSourcePo" />
     <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="GiralLocalizationDomain" />
   </ItemGroup>
@@ -101,21 +108,10 @@
                          Sources="@(Compile)"
                          References="@(ReferencePath)"
                          ReferencedTypelibFiles="@(_GiralReferencedTypelib)">
-      <Output TaskParameter="CompileFiles" ItemName="Compile" />
       <Output TaskParameter="TypeMapFiles" ItemName="_GiralNativeTypeMap" />
       <Output TaskParameter="TypelibFiles" ItemName="_GiralNativeTypelib" />
       <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
     </PrepareNativeModels>
-  </Target>
-
-  <Target Name="GiralNativeModelsDesignTime"
-          BeforeTargets="GenerateMSBuildEditorConfigFileShouldRun;CoreCompile"
-          Condition="'$(GiralNativeModelsEnabled)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' == 'true'">
-    <ItemGroup>
-      <Compile Include="$(GiralNativeModelsOutputDirectory)/NativeModels.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/NativeModels.g.cs')" />
-      <Compile Include="$(GiralNativeModelsOutputDirectory)/TemplateFactories.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/TemplateFactories.g.cs')" />
-      <Compile Include="$(GiralNativeModelsOutputDirectory)/ViewHosts.g.cs" Condition="Exists('$(GiralNativeModelsOutputDirectory)/ViewHosts.g.cs')" />
-    </ItemGroup>
   </Target>
   <Target Name="GiralPrepareBlueprint"
           BeforeTargets="SplitResourcesByCulture;GenerateMSBuildEditorConfigFileCore;_GenerateCompileDependencyCache;CoreCompile"

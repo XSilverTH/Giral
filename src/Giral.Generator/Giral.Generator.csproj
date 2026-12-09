@@ -18,6 +18,7 @@
   <ItemGroup>
     <Compile Include="../Giral.Build/PoCatalog.cs" Link="Shared/PoCatalog.cs" />
     <Compile Include="../Giral.Build/LocalizationConfig.cs" Link="Shared/LocalizationConfig.cs" />
+    <Compile Include="../Giral.Build/NativeSchemaDiscovery.cs" Link="Shared/NativeSchemaDiscovery.cs" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" PrivateAssets="all" />
   </ItemGroup>
 </Project>

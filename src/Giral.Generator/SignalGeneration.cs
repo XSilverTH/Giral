@@ -9,14 +9,14 @@ namespace Giral.Generator;
 
 public sealed partial class ViewGenerator
 {
-    private static bool GenerateSignals(SourceProductionContext context, INamedTypeSymbol view, Compilation compilation, XElement root, List<string> emitted)
+    private static bool GenerateSignals(SourceProductionContext context, INamedTypeSymbol view, Compilation compilation, NativeTypeCatalog nativeCatalog, XElement root, List<string> emitted)
     {
-        var objects = new Dictionary<string, ITypeSymbol>(StringComparer.Ordinal);
+        var objects = new Dictionary<string, ResolvedObjectType>(StringComparer.Ordinal);
         foreach (var element in root.DescendantsAndSelf().Where(e => e.Name.LocalName == "object"))
         {
             var id = (string?)element.Attribute("id");
-            if (!string.IsNullOrEmpty(id) && TryResolveObjectType(element, compilation, out var type))
-                objects[id!] = type;
+            if (!string.IsNullOrEmpty(id) && TryResolveObjectType(element, compilation, nativeCatalog, out var resolved))
+                objects[id!] = resolved;
         }
 
         var success = true;
@@ -52,7 +52,7 @@ public sealed partial class ViewGenerator
                     signalName = signalName.Substring(0, separator);
                 }
             }
-            if (string.IsNullOrEmpty(signalName) || !TryResolveSignal(emitter, signalName!, out var descriptor, out var descriptorKind, out var descriptorSender, out var signalArgs, out var returnType))
+            if (string.IsNullOrEmpty(signalName) || !TryResolveSignal(emitter, signalName!, out var descriptorContainerType, out var descriptorMemberName, out var descriptorKind, out var descriptorSender, out var signalArgs, out var returnType))
             {
                 ReportUnsupported(context, view, "signal '" + (signalName ?? "(missing name)") + "' (no unique public Gir descriptor)", id);
                 success = false;
@@ -60,33 +60,37 @@ public sealed partial class ViewGenerator
             }
 
             var peerId = (string?)element.Attribute("object");
-            ITypeSymbol? peerType = null;
-            if (peerId is not null && !objects.TryGetValue(peerId, out peerType))
+            ResolvedObjectType? peerResolved = null;
+            if (peerId is not null)
             {
-                ReportUnsupported(context, view, "signal connect-object '" + peerId + "'", id);
-                success = false;
-                continue;
+                if (!objects.TryGetValue(peerId, out var foundPeer) || foundPeer.EffectiveSymbol is null)
+                {
+                    ReportUnsupported(context, view, "signal connect-object '" + peerId + "'", id);
+                    success = false;
+                    continue;
+                }
+                peerResolved = foundPeer;
             }
-            var hasPeer = peerType is not null;
+            var hasPeer = peerResolved.HasValue;
             var peerVariable = hasPeer ? "__giral_peer_" + emitted.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
-            if (peerType is not null)
-                emitted.Add("var " + peerVariable + " = GetObject<" + peerType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) + ">(builder, " + Literal(peerId!) + ");");
+            if (peerResolved.HasValue)
+                emitted.Add("var " + peerVariable + " = GetObject<" + peerResolved.Value.TypeFullName + ">(builder, " + Literal(peerId!) + ");");
             var after = XmlBoolean((string?)element.Attribute("after"));
             var swappedAttribute = (string?)element.Attribute("swapped");
             var swapped = swappedAttribute is null ? hasPeer : XmlBoolean(swappedAttribute);
-            if ((swapped && !hasPeer) ||
-                !TryResolveHandler(compilation, view, handlerName!, descriptorKind, emitter, signalArgs, returnType,
-                    peerType, peerVariable, swapped, out var invocation, out var isAsync))
+            if ((swapped && !hasPeer) || emitter.EffectiveSymbol is null ||
+                !TryResolveHandler(compilation, view, handlerName!, descriptorKind, emitter.EffectiveSymbol, signalArgs, returnType,
+                    peerResolved?.EffectiveSymbol, peerVariable, swapped, out var invocation, out var isAsync))
             {
                 ReportUnsupported(context, view, "signal handler '" + handlerName + "' for '" + signalName + "'", id);
                 success = false;
                 continue;
             }
 
-            var actualEmitterType = emitter.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            var actualEmitterType = emitter.TypeFullName;
             var descriptorSenderType = descriptorSender!.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
             var senderExpression = "(" + descriptorSenderType + ")GetObject<" + actualEmitterType + ">(builder, " + Literal(id!) + ")";
-            var memberExpression = descriptor.ContainingType!.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) + "." + Escape(descriptor.Name);
+            var memberExpression = descriptorContainerType + "." + Escape(descriptorMemberName);
             var detailArg = detail == null ? "null" : Literal(detail);
             if (isAsync)
             {
@@ -106,14 +110,15 @@ public sealed partial class ViewGenerator
         return success;
     }
 
-    private static bool TryResolveSignal(ITypeSymbol emitter, string signalName, out ISymbol descriptor, out SignalDescriptorKind kind, out ITypeSymbol? sender, out ITypeSymbol? args, out ITypeSymbol? result)
+    private static bool TryResolveSignal(ResolvedObjectType emitter, string signalName, out string descriptorContainerType, out string descriptorMemberName, out SignalDescriptorKind kind, out ITypeSymbol? sender, out ITypeSymbol? args, out ITypeSymbol? result)
     {
-        descriptor = null!;
+        descriptorContainerType = "";
+        descriptorMemberName = "";
         sender = args = result = null;
         kind = SignalDescriptorKind.Void;
         var expectedName = ToPascalCase(signalName) + "Signal";
         var matches = new List<(ISymbol Member, INamedTypeSymbol Type, SignalDescriptorKind Kind)>();
-        for (var type = emitter as INamedTypeSymbol; type != null; type = type.BaseType)
+        for (var type = emitter.EffectiveSymbol as INamedTypeSymbol; type != null; type = type.BaseType)
         {
             foreach (var member in type.GetMembers(expectedName))
             {
@@ -136,23 +141,39 @@ public sealed partial class ViewGenerator
                     matches.Add((member, named, SignalDescriptorKind.Returning));
             }
         }
-        if (matches.Count != 1)
-            return false;
-        descriptor = matches[0].Member;
-        kind = matches[0].Kind;
-        var arguments = matches[0].Type.TypeArguments;
-        sender = arguments[0];
-        if (arguments.Length == (kind == SignalDescriptorKind.Void ? 2 : 3))
+        if (matches.Count == 1)
         {
-            args = arguments[1];
-            if (kind == SignalDescriptorKind.Returning)
-                result = arguments[2];
+            var descriptor = matches[0].Member;
+            descriptorContainerType = descriptor.ContainingType!.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            descriptorMemberName = descriptor.Name;
+            kind = matches[0].Kind;
+            var arguments = matches[0].Type.TypeArguments;
+            sender = arguments[0];
+            if (arguments.Length == (kind == SignalDescriptorKind.Void ? 2 : 3))
+            {
+                args = arguments[1];
+                if (kind == SignalDescriptorKind.Returning)
+                    result = arguments[2];
+            }
+            else if (kind == SignalDescriptorKind.Returning)
+            {
+                result = arguments[1];
+            }
+            return true;
         }
-        else if (kind == SignalDescriptorKind.Returning)
+
+        if (matches.Count == 0 &&
+            emitter.NativeEntry is { Kind: NativeTypeKind.Component, ComponentSignals: { } compSignals, ComponentSymbol: { } compSym } &&
+            compSignals.Contains(signalName, StringComparer.Ordinal))
         {
-            result = arguments[1];
+            descriptorContainerType = compSym.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            descriptorMemberName = expectedName;
+            kind = SignalDescriptorKind.Void;
+            sender = compSym;
+            return true;
         }
-        return true;
+
+        return false;
     }
 
     private static bool TryResolveHandler(Compilation compilation, INamedTypeSymbol view, string name, SignalDescriptorKind kind, ITypeSymbol senderType, ITypeSymbol? argsType, ITypeSymbol? resultType, ITypeSymbol? peerType, string? peerVariable, bool swapped, out string invocation, out bool async)

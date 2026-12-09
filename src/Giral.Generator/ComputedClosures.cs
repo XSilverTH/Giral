@@ -57,7 +57,7 @@ internal static class ComputedClosures
     }
 
     internal static bool TryCreate(SourceProductionContext context, INamedTypeSymbol owner, XElement root,
-        Func<XElement, ITypeSymbol?> resolveType, out List<Callback> callbacks)
+        Func<XElement, (ITypeSymbol? Type, NativeTypeEntry? NativeEntry)> resolveType, out List<Callback> callbacks)
     {
         callbacks = new List<Callback>();
         var success = true;
@@ -98,8 +98,10 @@ internal static class ComputedClosures
                         : root.DescendantsAndSelf().FirstOrDefault(element =>
                             (element.Name.LocalName == "object" && string.Equals((string?)element.Attribute("id"), id, StringComparison.Ordinal) ||
                              element.Name.LocalName == "template" && string.Equals((string?)element.Attribute("class"), id, StringComparison.Ordinal)));
-                    var sourceType = objectElement == null ? null : resolveType(objectElement);
-                    if (objectElement == null || sourceType == null)
+                    var resolvedTarget = objectElement == null ? (Type: (ITypeSymbol?)null, NativeEntry: (NativeTypeEntry?)null) : resolveType(objectElement);
+                    var sourceType = resolvedTarget.Type;
+                    var nativeEntry = resolvedTarget.NativeEntry;
+                    if (objectElement == null || (sourceType == null && nativeEntry == null))
                     {
                         Report(context, owner, "Computed closure '" + handler + "' lookup '" + id + "' refers to an unknown object or native type.");
                         valid = false;
@@ -115,7 +117,7 @@ internal static class ComputedClosures
                         valid = false;
                         continue;
                     }
-                    if (!TryResolveLookup(sourceType, propertyName!, out var memberType) ||
+                    if (!TryResolveLookup(sourceType, nativeEntry, propertyName!, out var memberType) ||
                         !TryInferScalar(memberType!, out var checkedScalar))
                     {
                         Report(context, owner, "Computed closure '" + handler + "' lookup '" + id + "." + propertyName + "' has no unique public supported scalar getter or matching component property.");
@@ -252,9 +254,26 @@ internal static class ComputedClosures
             (nullable == NullableAnnotation.Annotated ? "" : " ?? global::System.String.Empty") + ")";
     }
 
-    private static bool TryResolveLookup(ITypeSymbol sourceType, string propertyName, out ITypeSymbol? result)
+    private static bool TryResolveLookup(ITypeSymbol? sourceType, NativeTypeEntry? nativeEntry, string propertyName, out ITypeSymbol? result)
     {
         result = null;
+        if (nativeEntry is { Kind: NativeTypeKind.Projection, ModelProperties: { } modelProps })
+        {
+            foreach (var p in modelProps)
+            {
+                if (string.Equals(p.NativeName, propertyName, StringComparison.Ordinal))
+                {
+                    if (TryInferScalar(p.TypeSymbol, out _))
+                    {
+                        result = p.TypeSymbol;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        if (sourceType is null)
+            return false;
         var getterName = "Get" + ToPascalCase(propertyName);
         var members = new List<ITypeSymbol>();
         var invalid = false;

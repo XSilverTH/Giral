@@ -35,14 +35,30 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             .Combine(context.AnalyzerConfigOptionsProvider);
         context.RegisterSourceOutput(views.Combine(input), static (spc, pair) =>
         {
-            var options = pair.Right.Right.GlobalOptions;
+            var optionsProvider = pair.Right.Right;
+            var options = optionsProvider.GlobalOptions;
             var designTime = options.TryGetValue("build_property.DesignTimeBuild", out var value) &&
                 string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
-            Generate(spc, pair.Left, pair.Right.Left.Left, pair.Right.Left.Right, designTime);
+            Generate(spc, pair.Left, pair.Right.Left.Left, pair.Right.Left.Right, optionsProvider, designTime);
         });
     }
 
-    private static void Generate(SourceProductionContext context, INamedTypeSymbol view, Compilation compilation, ImmutableArray<AdditionalText> files, bool designTime)
+    internal readonly struct ResolvedObjectType
+    {
+        public ResolvedObjectType(string typeFullName, ITypeSymbol? symbol, NativeTypeEntry? nativeEntry)
+        {
+            TypeFullName = typeFullName;
+            Symbol = symbol;
+            NativeEntry = nativeEntry;
+        }
+
+        public string TypeFullName { get; }
+        public ITypeSymbol? Symbol { get; }
+        public NativeTypeEntry? NativeEntry { get; }
+        public ITypeSymbol? EffectiveSymbol => Symbol ?? NativeEntry?.EffectiveBaseSymbol;
+    }
+
+    private static void Generate(SourceProductionContext context, INamedTypeSymbol view, Compilation compilation, ImmutableArray<AdditionalText> files, Microsoft.CodeAnalysis.Diagnostics.AnalyzerConfigOptionsProvider optionsProvider, bool designTime)
     {
         var location = view.Locations.FirstOrDefault() ?? Location.None;
         if (view.TypeKind != TypeKind.Class || view.Arity != 0 || view.ContainingType != null || !IsPartial(view))
@@ -80,6 +96,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             context.ReportDiagnostic(Diagnostic.Create(InvalidView, location, $"'{view.ToDisplayString()}' with Composable = true must be a non-abstract, non-static partial class."));
             return;
         }
+        var nativeCatalog = NativeTypeCatalog.Create(compilation, optionsProvider);
         var metadata = ParseMetadata(context, files);
 
         if (metadata.Count == 0)
@@ -113,7 +130,8 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         else
         {
             foreach (var element in topLevel)
-                if (TryResolveObjectType(element, compilation, out var type) && IsAssignable(type, rootType))
+                if (TryResolveObjectType(element, compilation, nativeCatalog, out var resolved) &&
+                    IsRootTypeCompatible(resolved, rootType))
                     rootCandidates.Add(element);
             if (rootCandidates.Count != 1)
             {
@@ -131,13 +149,14 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             context.ReportDiagnostic(Diagnostic.Create(RootError, location, $"The selected root in '{selected.Source}' must have a native ID."));
             return;
         }
-        if (!TryResolveObjectType(root, compilation, out var nativeRoot) || !IsAssignable(nativeRoot, rootType))
+        if (!TryResolveObjectType(root, compilation, nativeCatalog, out var nativeRoot) ||
+            !IsRootTypeCompatible(nativeRoot, rootType))
         {
             context.ReportDiagnostic(Diagnostic.Create(RootError, location, $"Root '{rootId}' has type '{(string?)root.Attribute("class")}', which is not compatible with '{rootType.ToDisplayString()}'."));
             return;
         }
 
-        var members = new List<(string Id, string Name, ITypeSymbol Type)>();
+        var members = new List<(string Id, string Name, string TypeFullName, ITypeSymbol? Type, NativeTypeEntry? NativeEntry)>();
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var member in view.GetMembers())
             names[member.Name.TrimStart('@')] = member.Name;
@@ -151,11 +170,14 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             var id = (string?)element.Attribute("id");
             if (id is null || id.Length == 0 || id.StartsWith("__giral_", StringComparison.Ordinal) || ReferenceEquals(element, root))
                 continue;
-            if (!TryResolveObjectType(element, compilation, out var objectType))
+            if (!TryResolveObjectType(element, compilation, nativeCatalog, out var resolvedObject))
             {
-                if (element.Attribute("giral-managed") != null)
-                    objectType = compilation.GetTypeByMetadataName("GObject.Object")!;
-                if (objectType == null)
+                if (element.Attribute("giral-managed") != null &&
+                    compilation.GetTypeByMetadataName("GObject.Object") is { } fallbackObj)
+                {
+                    resolvedObject = new ResolvedObjectType("global::GObject.Object", fallbackObj, null);
+                }
+                else
                 {
                     context.ReportDiagnostic(Diagnostic.Create(UnsupportedType, location, id, (string?)element.Attribute("class") ?? "(missing class)"));
                     failed = true;
@@ -171,7 +193,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             else
             {
                 names.Add(memberName, id);
-                members.Add((id, memberName, objectType));
+                members.Add((id, memberName, resolvedObject.TypeFullName, resolvedObject.EffectiveSymbol, resolvedObject.NativeEntry));
             }
         }
         var gioMenuType = compilation.GetTypeByMetadataName("Gio.Menu");
@@ -191,36 +213,34 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
                 else
                 {
                     names.Add(memberName, id);
-                    members.Add((id, memberName, gioMenuType));
+                    members.Add((id, memberName, gioMenuType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), gioMenuType, null));
                 }
             }
         }
-        var projectionsValid = ProjectionGeneration.TryCreate(context, view, compilation, selected.Root, members, out var projections);
+        var projectionsValid = ProjectionGeneration.TryCreate(context, view, compilation, nativeCatalog, selected.Root, members, out var projections);
         var signals = new List<string>();
-        if (!GenerateSignals(context, view, compilation, selected.Root, signals))
+        if (!GenerateSignals(context, view, compilation, nativeCatalog, selected.Root, signals))
             failed = true;
         var closuresValid = ComputedClosures.TryCreate(context, view, selected.Root,
-            element => TryResolveObjectType(element, compilation, out var type) ? type : null, out var closures);
-        var actionsValid = ActionGeneration.TryCreate(context, view, compilation, selected.Root, isWindow, viewModelType, members, out var actionPlan);
+            element => TryResolveObjectType(element, compilation, nativeCatalog, out var resolved)
+                ? (resolved.EffectiveSymbol, resolved.NativeEntry)
+                : (null, null),
+            out var closures);
+        var actionsValid = ActionGeneration.TryCreate(context, view, compilation, nativeCatalog, selected.Root, isWindow, viewModelType, members, out var actionPlan);
         if (!projectionsValid || failed || !closuresValid || !actionsValid)
             return;
 
         var components = selected.Root.Descendants("object")
-            .Select(element => (string?)element.Attribute("giral-managed"))
+            .Select(element => ResolveNativeTypeNameForRegistration(element, compilation, nativeCatalog))
             .OfType<string>()
-            .Where(name =>
-            {
-                var symbol = compilation.GetTypeByMetadataName(name);
-                return IsNativeComponent(symbol) || IsViewHost(symbol, compilation);
-            })
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
         var contextFactories = selected.Root.Descendants("object")
-            .Select(element => (Id: (string?)element.Attribute("id"), Managed: (string?)element.Attribute("giral-managed")))
-            .Where(pair => !string.IsNullOrEmpty(pair.Id) && !string.IsNullOrEmpty(pair.Managed) &&
-                           compilation.GetTypeByMetadataName(pair.Managed!) is { } managedSymbol &&
-                           (IsContextAttachedFactory(managedSymbol, compilation) || IsViewHost(managedSymbol, compilation)))
+            .Select(element => (
+                Id: (string?)element.Attribute("id"),
+                Managed: ResolveContextFactoryTypeName(element, compilation, nativeCatalog)))
+            .Where(pair => !string.IsNullOrEmpty(pair.Id) && !string.IsNullOrEmpty(pair.Managed))
             .Select(pair => (Id: pair.Id!, Managed: pair.Managed!))
             .ToArray();
         var implementsFeatureScope = !view.IsAbstract && !view.IsStatic && IsFeatureScope(view, compilation);
@@ -380,7 +400,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
 
     private static bool IsPartial(INamedTypeSymbol type) => type.DeclaringSyntaxReferences.Length > 0 && type.DeclaringSyntaxReferences.All(r => r.GetSyntax() is ClassDeclarationSyntax c && c.Modifiers.Any(SyntaxKind.PartialKeyword));
 
-    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, ITypeSymbol Type)> members, List<string> signals, List<ProjectionGeneration.Binding> projections, string[] components, (string Id, string Managed)[] contextFactories, List<ComputedClosures.Callback> closures, ActionGeneration.Plan actionPlan, bool implementsFeatureScope)
+    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, string TypeFullName, ITypeSymbol? Type, NativeTypeEntry? NativeEntry)> members, List<string> signals, List<ProjectionGeneration.Binding> projections, string[] components, (string Id, string Managed)[] contextFactories, List<ComputedClosures.Callback> closures, ActionGeneration.Plan actionPlan, bool implementsFeatureScope)
     {
         var builder = new StringBuilder();
         builder.AppendLine("// <auto-generated />");
@@ -413,7 +433,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         builder.AppendLine("    protected override void BindBlueprint(global::Gtk.Builder builder)");
         builder.AppendLine("    {");
         foreach (var member in members)
-            builder.Append("        _giral_").Append(member.Name).Append(" = GetObject<").Append(member.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(">(builder, ").Append(Literal(member.Id)).AppendLine(");");
+            builder.Append("        _giral_").Append(member.Name).Append(" = GetObject<").Append(member.TypeFullName).Append(">(builder, ").Append(Literal(member.Id)).AppendLine(");");
         foreach (var extra in actionPlan.ExtraFields)
             builder.Append("        ").Append(extra.FieldName).Append(" = GetObject<").Append(extra.TypeName).Append(">(builder, ").Append(Literal(extra.Id)).AppendLine(");");
         foreach (var factory in contextFactories)
@@ -477,7 +497,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         builder.AppendLine("    }");
         foreach (var member in members)
         {
-            var type = member.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            var type = member.TypeFullName;
             builder.Append("    private ").Append(type).Append(" _giral_").Append(member.Name).AppendLine(" = null!;");
             builder.Append("    private ").Append(type).Append(' ').Append(Escape(member.Name)).Append(" => _giral_").Append(member.Name).AppendLine(";");
         }
@@ -501,15 +521,93 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
     private static string Literal(string value) => Microsoft.CodeAnalysis.CSharp.SymbolDisplay.FormatLiteral(value, true);
     private static string Escape(string name) => SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None || SyntaxFacts.GetContextualKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
 
-    private static bool TryResolveObjectType(XElement element, Compilation compilation, out ITypeSymbol symbol)
+    private static bool IsRootTypeCompatible(ResolvedObjectType resolved, ITypeSymbol expected)
     {
-        symbol = null!;
-        var mappedName = (string?)element.Attribute("giral-managed");
-        if (mappedName is not null && compilation.GetTypeByMetadataName(mappedName) is { } mapped &&
-            DerivesFromGObject(mapped, compilation))
-        {
-            symbol = mapped;
+        if (resolved.EffectiveSymbol is { } effective && IsAssignable(effective, expected))
             return true;
+        if (expected.TypeKind == TypeKind.Error && resolved.NativeEntry is not null)
+        {
+            var expectedFull = expected.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            return string.Equals(expectedFull, resolved.TypeFullName, StringComparison.Ordinal);
+        }
+        return false;
+    }
+
+    private static string? ResolveNativeTypeNameForRegistration(XElement element, Compilation compilation, NativeTypeCatalog nativeCatalog)
+    {
+        var mapped = (string?)element.Attribute("giral-managed");
+        if (!string.IsNullOrEmpty(mapped))
+        {
+            var normalized = mapped!.StartsWith("global::", StringComparison.Ordinal)
+                ? mapped.Substring("global::".Length)
+                : mapped;
+            var symbol = compilation.GetTypeByMetadataName(normalized);
+            if (IsNativeComponent(symbol) || IsViewHost(symbol, compilation))
+                return normalized;
+            if (nativeCatalog.TryGetByManagedType(normalized, out var entry) &&
+                entry!.Kind is NativeTypeKind.Component or NativeTypeKind.ViewHost)
+            {
+                return entry.ManagedType;
+            }
+        }
+        var nativeClass = (string?)element.Attribute("class");
+        if (!string.IsNullOrEmpty(nativeClass) &&
+            nativeCatalog.TryGetByNativeType(nativeClass!, out var byNative) &&
+            byNative!.Kind is NativeTypeKind.Component or NativeTypeKind.ViewHost)
+        {
+            return byNative.ManagedType;
+        }
+        return null;
+    }
+
+    private static string? ResolveContextFactoryTypeName(XElement element, Compilation compilation, NativeTypeCatalog nativeCatalog)
+    {
+        var mapped = (string?)element.Attribute("giral-managed");
+        if (!string.IsNullOrEmpty(mapped))
+        {
+            var normalized = mapped!.StartsWith("global::", StringComparison.Ordinal)
+                ? mapped.Substring("global::".Length)
+                : mapped;
+            var symbol = compilation.GetTypeByMetadataName(normalized);
+            if (symbol is not null && (IsContextAttachedFactory(symbol, compilation) || IsViewHost(symbol, compilation)))
+                return normalized;
+            if (nativeCatalog.TryGetByManagedType(normalized, out var entry) &&
+                entry!.Kind is NativeTypeKind.TemplateFactory or NativeTypeKind.ViewHost)
+            {
+                return entry.ManagedType;
+            }
+        }
+        var nativeClass = (string?)element.Attribute("class");
+        if (!string.IsNullOrEmpty(nativeClass) &&
+            nativeCatalog.TryGetByNativeType(nativeClass!, out var byNative) &&
+            byNative!.Kind is NativeTypeKind.TemplateFactory or NativeTypeKind.ViewHost)
+        {
+            return byNative.ManagedType;
+        }
+        return null;
+    }
+
+    private static bool TryResolveObjectType(XElement element, Compilation compilation, NativeTypeCatalog nativeCatalog, out ResolvedObjectType resolved)
+    {
+        resolved = default;
+        var mappedName = (string?)element.Attribute("giral-managed");
+        if (mappedName is not null)
+        {
+            var normalized = mappedName.StartsWith("global::", StringComparison.Ordinal)
+                ? mappedName.Substring("global::".Length)
+                : mappedName;
+            nativeCatalog.TryGetByManagedType(normalized, out var entry);
+            if (compilation.GetTypeByMetadataName(normalized) is { } mapped &&
+                DerivesFromGObject(mapped, compilation))
+            {
+                resolved = new ResolvedObjectType(mapped.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), mapped, entry);
+                return true;
+            }
+            if (entry is not null && entry.EffectiveBaseSymbol is { } effective && DerivesFromGObject(effective, compilation))
+            {
+                resolved = new ResolvedObjectType(entry.FullyQualifiedManagedType, entry.ResolvedSymbol, entry);
+                return true;
+            }
         }
         var nativeName = (string?)element.Attribute("class");
         if (nativeName is null || nativeName.Length == 0)
@@ -525,9 +623,16 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             var candidate = compilation.GetTypeByMetadataName(managedName);
             if (candidate is not null && DerivesFromGObject(candidate, compilation))
             {
-                symbol = candidate;
+                resolved = new ResolvedObjectType(candidate.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), candidate, null);
                 return true;
             }
+        }
+        if (nativeCatalog.TryGetByNativeType(nativeName, out var byNative) &&
+            byNative!.EffectiveBaseSymbol is { } nativeEffective &&
+            DerivesFromGObject(nativeEffective, compilation))
+        {
+            resolved = new ResolvedObjectType(byNative.FullyQualifiedManagedType, byNative.ResolvedSymbol, byNative);
+            return true;
         }
         return false;
     }

@@ -32,17 +32,14 @@ internal static class ProjectionGeneration
         SourceProductionContext context,
         INamedTypeSymbol view,
         Compilation compilation,
+        NativeTypeCatalog nativeCatalog,
         XElement documentRoot,
-        List<(string Id, string Name, ITypeSymbol Type)> members,
+        List<(string Id, string Name, string TypeFullName, ITypeSymbol? Type, NativeTypeEntry? NativeEntry)> members,
         out List<Binding> bindings)
     {
         bindings = new List<Binding>();
         var mapped = documentRoot.DescendantsAndSelf()
-            .Where(e => e.Name.LocalName == "object" && (string?)e.Attribute("giral-managed") is { } name &&
-                        compilation.GetTypeByMetadataName(name) is var symbol &&
-                        !ViewGenerator.IsNativeComponent(symbol) &&
-                        !ViewGenerator.IsContextAttachedFactory(symbol, compilation) &&
-                        !ViewGenerator.IsViewHost(symbol, compilation))
+            .Where(e => e.Name.LocalName == "object" && IsModelProjectionCandidate(e, compilation, nativeCatalog))
             .ToArray();
         if (mapped.Length == 0)
             return true;
@@ -61,9 +58,7 @@ internal static class ProjectionGeneration
         foreach (var element in mapped)
         {
             var id = (string?)element.Attribute("id") ?? "(missing id)";
-            var adapterName = ((string?)element.Attribute("giral-managed") ?? string.Empty).Trim();
-            if (adapterName.StartsWith("global::", StringComparison.Ordinal))
-                adapterName = adapterName.Substring("global::".Length);
+            var adapterName = ResolveAdapterName(element, nativeCatalog);
             if (!IsQualifiedName(adapterName))
             {
                 Report(context, view, $"Object '{id}' has an invalid managed projection name '{adapterName}'.");
@@ -90,6 +85,19 @@ internal static class ProjectionGeneration
                 }
                 modelType = projection.TypeArguments[0];
             }
+            else if (nativeCatalog.TryGetByManagedType(adapterName, out var entry) &&
+                     entry!.Kind == NativeTypeKind.Projection &&
+                     entry.ModelTypeSymbol is { } catalogModelType)
+            {
+                if (!SymbolEqualityComparer.Default.Equals(catalogModelType, viewModel))
+                {
+                    Report(context, view, $"Mapped type '{adapterName}' on object '{id}' projects '{catalogModelType.ToDisplayString()}', but view '{view.Name}' declares view model '{viewModel.ToDisplayString()}'.");
+                    valid = false;
+                    continue;
+                }
+                modelType = catalogModelType;
+            }
+
             if (!memberById.TryGetValue(id, out var member))
             {
                 Report(context, view, $"Mapped object '{id}' must be a non-root Builder object with an ID so its projection can be attached.");
@@ -114,6 +122,43 @@ internal static class ProjectionGeneration
 
         bindings = candidates;
         return true;
+    }
+
+    private static bool IsModelProjectionCandidate(XElement element, Compilation compilation, NativeTypeCatalog nativeCatalog)
+    {
+        var managedName = (string?)element.Attribute("giral-managed");
+        if (managedName is null)
+        {
+            var nativeClass = (string?)element.Attribute("class");
+            if (!string.IsNullOrEmpty(nativeClass) && nativeCatalog.TryGetByNativeType(nativeClass!, out var byClass))
+                return byClass!.Kind == NativeTypeKind.Projection;
+            return false;
+        }
+
+        var normalized = managedName.StartsWith("global::", StringComparison.Ordinal)
+            ? managedName.Substring("global::".Length)
+            : managedName;
+        if (nativeCatalog.TryGetByManagedType(normalized, out var entry))
+            return entry!.Kind == NativeTypeKind.Projection;
+
+        var symbol = compilation.GetTypeByMetadataName(normalized);
+        return !ViewGenerator.IsNativeComponent(symbol) &&
+               !ViewGenerator.IsContextAttachedFactory(symbol, compilation) &&
+               !ViewGenerator.IsViewHost(symbol, compilation);
+    }
+
+    private static string ResolveAdapterName(XElement element, NativeTypeCatalog nativeCatalog)
+    {
+        var raw = ((string?)element.Attribute("giral-managed") ?? string.Empty).Trim();
+        if (raw.Length == 0)
+        {
+            var nativeClass = (string?)element.Attribute("class");
+            if (!string.IsNullOrEmpty(nativeClass) && nativeCatalog.TryGetByNativeType(nativeClass!, out var byClass))
+                return byClass!.ManagedType;
+        }
+        return raw.StartsWith("global::", StringComparison.Ordinal)
+            ? raw.Substring("global::".Length)
+            : raw;
     }
 
     private static ITypeSymbol? GetViewModelType(INamedTypeSymbol view)

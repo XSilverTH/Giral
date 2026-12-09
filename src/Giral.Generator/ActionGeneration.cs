@@ -72,16 +72,17 @@ internal static class ActionGeneration
         SourceProductionContext context,
         INamedTypeSymbol view,
         Compilation compilation,
+        NativeTypeCatalog nativeCatalog,
         XElement root,
         bool isWindow,
         ITypeSymbol? viewModelType,
-        List<(string Id, string Name, ITypeSymbol Type)> members,
+        List<(string Id, string Name, string TypeFullName, ITypeSymbol? Type, NativeTypeEntry? NativeEntry)> members,
         out Plan plan)
     {
         plan = new Plan();
         var success = true;
         var defaultPrefix = isWindow ? "win" : "view";
-        var refs = CollectBlueprintActionRefs(root, compilation);
+        var refs = CollectBlueprintActionRefs(root, compilation, nativeCatalog);
         var registered = new Dictionary<RegisteredActionKey, (bool IsViewModel, string? ParamExpr)>();
         var existingMemberIds = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var member in members)
@@ -877,7 +878,7 @@ internal static class ActionGeneration
         return true;
     }
 
-    private static List<BlueprintActionRef> CollectBlueprintActionRefs(XElement root, Compilation compilation)
+    private static List<BlueprintActionRef> CollectBlueprintActionRefs(XElement root, Compilation compilation, NativeTypeCatalog nativeCatalog)
     {
         var result = new List<BlueprintActionRef>();
         foreach (var obj in root.Descendants("object"))
@@ -895,7 +896,7 @@ internal static class ActionGeneration
             var targetText = targetProp?.Value?.Trim();
             var prefix = actionName.Substring(0, dot);
             var name = actionName.Substring(dot + 1);
-            var resolvedType = ResolveObjectTypeName(obj, className, compilation);
+            var resolvedType = ResolveObjectTypeName(obj, className, compilation, nativeCatalog);
             result.Add(new BlueprintActionRef(id, resolvedType, prefix, name, targetText));
         }
 
@@ -923,11 +924,19 @@ internal static class ActionGeneration
         return result;
     }
 
-    private static string? ResolveObjectTypeName(XElement element, string? nativeName, Compilation compilation)
+    private static string? ResolveObjectTypeName(XElement element, string? nativeName, Compilation compilation, NativeTypeCatalog nativeCatalog)
     {
         var mapped = (string?)element.Attribute("giral-managed");
-        if (!string.IsNullOrEmpty(mapped) && compilation.GetTypeByMetadataName(mapped!) is { } mappedSym)
-            return mappedSym.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        if (!string.IsNullOrEmpty(mapped))
+        {
+            var normalized = mapped!.StartsWith("global::", StringComparison.Ordinal)
+                ? mapped.Substring("global::".Length)
+                : mapped;
+            if (compilation.GetTypeByMetadataName(normalized) is { } mappedSym)
+                return mappedSym.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            if (nativeCatalog.TryGetByManagedType(normalized, out var entry))
+                return entry!.FullyQualifiedManagedType;
+        }
         if (string.IsNullOrEmpty(nativeName))
             return null;
         foreach (var ns in new[] { "Gtk", "Adw", "Gio" })
@@ -939,6 +948,8 @@ internal static class ActionGeneration
                     return sym.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
             }
         }
+        if (nativeCatalog.TryGetByNativeType(nativeName!, out var byNative))
+            return byNative!.FullyQualifiedManagedType;
         return null;
     }
 

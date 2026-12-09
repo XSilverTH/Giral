@@ -7,6 +7,8 @@ using System.Text;
 using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Diagnostics;
 
 namespace Giral.Generator;
 
@@ -19,19 +21,38 @@ internal sealed class BlueprintMetadataLookup
         "Gtk", "Adw", "Gio", "Gdk", "Gsk", "Pango", "GObject", "GLib", "GdkPixbuf", "Graphene", "Atk", "Soup", "Cairo"
     };
 
+    internal readonly struct ResolvedMember
+    {
+        public ResolvedMember(ITypeSymbol? type, NativeTypeEntry? nativeEntry)
+        {
+            Type = type;
+            NativeEntry = nativeEntry;
+        }
+
+        public ITypeSymbol? Type { get; }
+        public NativeTypeEntry? NativeEntry { get; }
+    }
+
     private readonly Compilation compilation;
+    private readonly NativeTypeCatalog nativeCatalog;
     private readonly List<MetadataEntry> entries;
-    private readonly Dictionary<INamedTypeSymbol, Dictionary<string, ITypeSymbol>> typeCache =
+    private readonly Dictionary<INamedTypeSymbol, Dictionary<string, ResolvedMember>> typeCache =
         new(SymbolEqualityComparer.Default);
 
-    private BlueprintMetadataLookup(Compilation compilation, List<MetadataEntry> entries)
+    private BlueprintMetadataLookup(Compilation compilation, NativeTypeCatalog nativeCatalog, List<MetadataEntry> entries)
     {
         this.compilation = compilation;
+        this.nativeCatalog = nativeCatalog;
         this.entries = entries;
     }
 
-    internal static BlueprintMetadataLookup Create(Compilation compilation, ImmutableArray<AdditionalText> files, CancellationToken ct)
+    internal static BlueprintMetadataLookup Create(
+        Compilation compilation,
+        ImmutableArray<AdditionalText> files,
+        AnalyzerConfigOptionsProvider? optionsProvider,
+        CancellationToken ct)
     {
+        var nativeCatalog = NativeTypeCatalog.Create(compilation, optionsProvider);
         var entries = new List<MetadataEntry>();
         foreach (var file in files)
         {
@@ -53,22 +74,108 @@ internal sealed class BlueprintMetadataLookup
             {
             }
         }
-        return new BlueprintMetadataLookup(compilation, entries);
+        return new BlueprintMetadataLookup(compilation, nativeCatalog, entries);
     }
 
-    internal ITypeSymbol? ResolveGeneratedMemberType(INamedTypeSymbol enclosingType, string memberName)
+    internal ITypeSymbol? ResolveGeneratedMemberType(INamedTypeSymbol enclosingType, string memberName) =>
+        TryResolveGeneratedMember(enclosingType, memberName, out var member) ? member.Type : null;
+
+    internal bool TryResolveGeneratedMember(INamedTypeSymbol enclosingType, string memberName, out ResolvedMember member)
     {
         if (!typeCache.TryGetValue(enclosingType, out var members))
         {
             members = BuildMembersMap(enclosingType);
             typeCache[enclosingType] = members;
         }
-        return members.TryGetValue(memberName, out var type) ? type : null;
+        return members.TryGetValue(memberName, out member);
     }
 
-    private Dictionary<string, ITypeSymbol> BuildMembersMap(INamedTypeSymbol type)
+    internal ITypeSymbol? ResolveViewModelHostValueType(
+        ExpressionSyntax expr,
+        SyntaxNode contextNode,
+        SemanticModel model,
+        CancellationToken ct)
     {
-        var result = new Dictionary<string, ITypeSymbol>(StringComparer.Ordinal);
+        while (expr is ParenthesizedExpressionSyntax paren)
+            expr = paren.Expression;
+
+        var infoType = model.GetTypeInfo(expr, ct).Type;
+        if (infoType is INamedTypeSymbol named && named.TypeKind != TypeKind.Error)
+        {
+            if (ExtractViewModelHostArg(named) is { } vm)
+                return vm;
+            if (nativeCatalog.TryFindViewHostByType(named, out var byNamed) && byNamed!.ViewModelTypeSymbol is { } catalogVm)
+                return catalogVm;
+        }
+        else if (infoType is { TypeKind: TypeKind.Error })
+        {
+            if (nativeCatalog.TryFindViewHostByType(infoType, out var byErr) && byErr!.ViewModelTypeSymbol is { } errVm)
+                return errVm;
+        }
+
+        var enclosing = model.GetEnclosingSymbol(contextNode.SpanStart, ct)?.ContainingType;
+        if (expr is IdentifierNameSyntax id)
+        {
+            for (var current = enclosing; current is not null; current = current.ContainingType)
+            {
+                if (TryResolveGeneratedMember(current, id.Identifier.ValueText, out var member))
+                {
+                    if (member.NativeEntry is { Kind: NativeTypeKind.ViewHost, ViewModelTypeSymbol: { } vm })
+                        return vm;
+                    if (member.Type is INamedTypeSymbol memberNamed && ExtractViewModelHostArg(memberNamed) is { } ifaceVm)
+                        return ifaceVm;
+                }
+            }
+        }
+        else if (expr is MemberAccessExpressionSyntax ma)
+        {
+            ITypeSymbol? leftType = ma.Expression is ThisExpressionSyntax
+                ? enclosing
+                : model.GetTypeInfo(ma.Expression, ct).Type;
+            if (leftType is INamedTypeSymbol leftNamed)
+            {
+                if (TryResolveGeneratedMember(leftNamed, ma.Name.Identifier.ValueText, out var member))
+                {
+                    if (member.NativeEntry is { Kind: NativeTypeKind.ViewHost, ViewModelTypeSymbol: { } vm })
+                        return vm;
+                    if (member.Type is INamedTypeSymbol memberNamed && ExtractViewModelHostArg(memberNamed) is { } ifaceVm)
+                        return ifaceVm;
+                }
+                for (var cur = leftNamed; cur is not null; cur = cur.BaseType)
+                {
+                    var prop = cur.GetMembers(ma.Name.Identifier.ValueText).OfType<IPropertySymbol>().FirstOrDefault();
+                    if (prop is not null)
+                    {
+                        if (prop.Type is INamedTypeSymbol propNamed && propNamed.TypeKind != TypeKind.Error && ExtractViewModelHostArg(propNamed) is { } propVm)
+                            return propVm;
+                        if (nativeCatalog.TryFindViewHostByType(prop.Type, out var byProp) && byProp!.ViewModelTypeSymbol is { } propCatalogVm)
+                            return propCatalogVm;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static ITypeSymbol? ExtractViewModelHostArg(INamedTypeSymbol type)
+    {
+        foreach (var iface in type.AllInterfaces)
+        {
+            if (iface.OriginalDefinition.MetadataName == "IViewModelHost`1" &&
+                iface.ContainingNamespace?.ToDisplayString() == "Giral" &&
+                iface.TypeArguments.Length == 1)
+            {
+                return iface.TypeArguments[0];
+            }
+        }
+        return null;
+    }
+
+    private Dictionary<string, ResolvedMember> BuildMembersMap(INamedTypeSymbol type)
+    {
+        var result = new Dictionary<string, ResolvedMember>(StringComparer.Ordinal);
         if (entries.Count == 0)
             return result;
 
@@ -93,8 +200,8 @@ internal sealed class BlueprintMetadataLookup
                 var id = (string?)element.Attribute("id");
                 if (string.IsNullOrEmpty(id))
                     continue;
-                if (TryResolveObjectType(element, out var objType))
-                    result[ToPascalCase(id!)] = objType;
+                if (TryResolveObjectType(element, out var objType, out var nativeEntry))
+                    result[ToPascalCase(id!)] = new ResolvedMember(objType, nativeEntry);
             }
             return result;
         }
@@ -111,7 +218,7 @@ internal sealed class BlueprintMetadataLookup
         {
             foreach (var el in topLevel)
             {
-                if (TryResolveObjectType(el, out var objType) && IsAssignable(objType, rootType))
+                if (TryResolveObjectType(el, out var objType, out _) && objType is not null && IsAssignable(objType, rootType))
                 {
                     rootObj = el;
                     break;
@@ -124,8 +231,8 @@ internal sealed class BlueprintMetadataLookup
             var id = (string?)element.Attribute("id");
             if (string.IsNullOrEmpty(id) || id!.StartsWith("__giral_", StringComparison.Ordinal) || ReferenceEquals(element, rootObj))
                 continue;
-            if (TryResolveObjectType(element, out var objType))
-                result[ToPascalCase(id)] = objType;
+            if (TryResolveObjectType(element, out var objType, out var nativeEntry))
+                result[ToPascalCase(id)] = new ResolvedMember(objType, nativeEntry);
         }
 
         return result;
@@ -171,15 +278,28 @@ internal sealed class BlueprintMetadataLookup
         return entries.Where(e => string.Equals(Path.GetFileName(e.Source), normalized, StringComparison.Ordinal)).ToList();
     }
 
-    private bool TryResolveObjectType(XElement element, out ITypeSymbol symbol)
+    private bool TryResolveObjectType(XElement element, out ITypeSymbol? symbol, out NativeTypeEntry? nativeEntry)
     {
-        symbol = null!;
+        symbol = null;
+        nativeEntry = null;
         var mappedName = (string?)element.Attribute("giral-managed");
-        if (mappedName is not null && compilation.GetTypeByMetadataName(mappedName) is { } mapped &&
-            DerivesFromGObject(mapped))
+        if (mappedName is not null)
         {
-            symbol = mapped;
-            return true;
+            var normalized = mappedName.StartsWith("global::", StringComparison.Ordinal)
+                ? mappedName.Substring("global::".Length)
+                : mappedName;
+            nativeCatalog.TryGetByManagedType(normalized, out nativeEntry);
+            if (compilation.GetTypeByMetadataName(normalized) is { } mapped &&
+                DerivesFromGObject(mapped))
+            {
+                symbol = mapped;
+                return true;
+            }
+            if (nativeEntry is not null && nativeEntry.EffectiveBaseSymbol is { } effective && DerivesFromGObject(effective))
+            {
+                symbol = effective;
+                return true;
+            }
         }
         var nativeName = (string?)element.Attribute("class");
         if (string.IsNullOrEmpty(nativeName))
@@ -195,6 +315,14 @@ internal sealed class BlueprintMetadataLookup
                 symbol = candidate;
                 return true;
             }
+        }
+        if (nativeCatalog.TryGetByNativeType(nativeName!, out var byNative) &&
+            byNative!.EffectiveBaseSymbol is { } nativeEffective &&
+            DerivesFromGObject(nativeEffective))
+        {
+            nativeEntry = byNative;
+            symbol = nativeEffective;
+            return true;
         }
         return false;
     }

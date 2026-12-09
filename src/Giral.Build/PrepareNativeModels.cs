@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml.Linq;
+using Giral.NativeSchema;
 using Microsoft.Build.Framework;
 using Microsoft.Build.Utilities;
 using Microsoft.CodeAnalysis;
@@ -37,6 +38,11 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             Directory.CreateDirectory(output);
             Directory.CreateDirectory(typelibDirectory);
             var compilePath = Path.Combine(output, "NativeModels.g.cs");
+            var templateFactoryCompilePath = Path.Combine(output, "TemplateFactories.g.cs");
+            var viewHostCompilePath = Path.Combine(output, "ViewHosts.g.cs");
+            foreach (var stalePath in new[] { compilePath, templateFactoryCompilePath, viewHostCompilePath })
+                if (File.Exists(stalePath)) File.Delete(stalePath);
+
             var mapPath = Path.Combine(output, "NativeModels.giral-types");
             var sourcePaths = Sources.Select(item => ResolveItem(item, project)).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
             var referencePaths = References.Select(item => ResolveItem(item, project)).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
@@ -54,10 +60,19 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             var assemblyName = string.IsNullOrWhiteSpace(AssemblyName) ? "Giral.NativeModels" : AssemblyName;
             var compilation = CSharpCompilation.Create(assemblyName, syntaxTrees, metadataReferences,
                 new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-            var models = NativeModelSchema.Read(compilation, NativeNamespace);
-            var components = NativeComponentSchema.Read(compilation, NativeNamespace);
-            var templateFactories = NativeComponentSchema.ReadTemplateFactories(compilation, NativeNamespace);
-            var viewHosts = NativeComponentSchema.ReadViewHosts(compilation, NativeNamespace);
+
+            var schemaErrors = new List<NativeSchemaError>();
+            var models = NativeSchemaDiscovery.ReadModels(compilation, NativeNamespace, schemaErrors);
+            var components = NativeSchemaDiscovery.ReadComponents(compilation, NativeNamespace, schemaErrors);
+            var templateFactories = NativeSchemaDiscovery.ReadTemplateFactories(compilation, NativeNamespace, schemaErrors);
+            var viewHosts = NativeSchemaDiscovery.ReadViewHosts(compilation, NativeNamespace, schemaErrors);
+            if (schemaErrors.Count > 0)
+            {
+                foreach (var error in schemaErrors)
+                    LogRoslynError("GIRAL002", error.Location, error.Message);
+                return false;
+            }
+
             var expected = new HashSet<string>(PathComparer);
             var typelibPaths = new List<string>();
             var includedDirectories = referencedTypelibPaths.Select(path => Path.GetDirectoryName(path)!).Distinct(PathComparer).OrderBy(path => path, PathComparer).ToArray();
@@ -65,41 +80,10 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
                 path + ":" + Hash(File.ReadAllBytes(path)) + ":" +
                 (File.Exists(Path.ChangeExtension(path, ".gir")) ? Hash(File.ReadAllBytes(Path.ChangeExtension(path, ".gir"))) : "missing")));
 
-            var templateFactoryCompilePath = Path.Combine(output, "TemplateFactories.g.cs");
-            var viewHostCompilePath = Path.Combine(output, "ViewHosts.g.cs");
-            var compileOutput = new List<ITaskItem>();
+            CompileFiles = [];
             if (models.Count != 0 || components.Count != 0 || templateFactories.Count != 0 || viewHosts.Count != 0)
             {
-                if (models.Count != 0)
-                {
-                    StableWrite(compilePath, Encoding.UTF8.GetBytes(NativeModelEmitter.Emit(models)));
-                    expected.Add(compilePath);
-                    compileOutput.Add(new TaskItem(compilePath));
-                }
-                else if (File.Exists(compilePath))
-                    File.Delete(compilePath);
-
-                if (templateFactories.Count != 0)
-                {
-                    StableWrite(templateFactoryCompilePath, Encoding.UTF8.GetBytes(NativeComponentSchema.EmitTemplateFactories(templateFactories)));
-                    expected.Add(templateFactoryCompilePath);
-                    compileOutput.Add(new TaskItem(templateFactoryCompilePath));
-                }
-                else if (File.Exists(templateFactoryCompilePath))
-                    File.Delete(templateFactoryCompilePath);
-
-                if (viewHosts.Count != 0)
-                {
-                    StableWrite(viewHostCompilePath, Encoding.UTF8.GetBytes(NativeComponentSchema.EmitViewHosts(viewHosts)));
-                    expected.Add(viewHostCompilePath);
-                    compileOutput.Add(new TaskItem(viewHostCompilePath));
-                }
-                else if (File.Exists(viewHostCompilePath))
-                    File.Delete(viewHostCompilePath);
-
-                CompileFiles = compileOutput.ToArray();
-
-                var typeMapEntries = models.Select(model => ($"Giral{model.Namespace}{model.Name}", $"Giral.Generated.{model.Namespace}.{model.Name}Projection"))
+                var typeMapEntries = models.Select(model => (model.NativeType, model.ManagedType))
                     .Concat(components.Select(component => (component.NativeType, component.ManagedType)))
                     .Concat(templateFactories.Select(factory => (factory.NativeType, factory.ManagedType)))
                     .Concat(viewHosts.Select(host => (host.NativeType, host.ManagedType)))
@@ -156,8 +140,7 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             }
             else
             {
-                foreach (var path in new[] { compilePath, templateFactoryCompilePath, viewHostCompilePath, mapPath })
-                    if (File.Exists(path)) File.Delete(path);
+                if (File.Exists(mapPath)) File.Delete(mapPath);
             }
 
             foreach (var path in Directory.EnumerateFiles(typelibDirectory, "*", SearchOption.AllDirectories).ToArray())
@@ -170,6 +153,29 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             Log.LogError($"GIRAL002: {ex.Message}");
             return false;
         }
+    }
+
+    private void LogRoslynError(string code, Location? location, string message)
+    {
+        if (location is not null && location.IsInSource)
+        {
+            var span = location.GetLineSpan();
+            if (span.IsValid && !string.IsNullOrEmpty(span.Path))
+            {
+                Log.LogError(
+                    null,
+                    code,
+                    null,
+                    span.Path,
+                    span.StartLinePosition.Line + 1,
+                    span.StartLinePosition.Character + 1,
+                    span.EndLinePosition.Line + 1,
+                    span.EndLinePosition.Character + 1,
+                    message);
+                return;
+            }
+        }
+        Log.LogError($"{code}: {message}");
     }
 
     private static string MergeGirs(string girNamespace, string firstText, string secondText)
@@ -204,7 +210,6 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
         return first.ToString(SaveOptions.DisableFormatting) + "\n";
     }
 
-
     private void RunCompiler(string gir, string typelib, string workingDirectory, IReadOnlyList<string> includedDirectories)
     {
         var start = new ProcessStartInfo(GirCompiler) { WorkingDirectory = workingDirectory, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
@@ -216,7 +221,7 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
             start.ArgumentList.Add(directory);
         }
         start.ArgumentList.Add(gir);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start g-ir-compiler '{GirCompiler}'.");
+        using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start '{GirCompiler}'.");
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
         var stderrTask = process.StandardError.ReadToEndAsync();
         process.WaitForExit();
@@ -258,6 +263,8 @@ public sealed class PrepareNativeModels : Microsoft.Build.Utilities.Task
     {
         if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes)) return;
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllBytes(path, bytes);
+        var temp = path + ".tmp";
+        File.WriteAllBytes(temp, bytes);
+        File.Move(temp, path, true);
     }
 }

@@ -34,15 +34,17 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             .Combine(context.AnalyzerConfigOptionsProvider);
         context.RegisterSourceOutput(components.Combine(input), static (spc, pair) =>
         {
-            var options = pair.Right.Right.GlobalOptions;
+            var optionsProvider = pair.Right.Right;
+            var options = optionsProvider.GlobalOptions;
             var designTime = options.TryGetValue("build_property.DesignTimeBuild", out var value) &&
                 string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
-            Generate(spc, pair.Left, pair.Right.Left.Left, pair.Right.Left.Right, designTime);
+            Generate(spc, pair.Left, pair.Right.Left.Left, pair.Right.Left.Right, optionsProvider, designTime);
         });
     }
 
-    private static void Generate(SourceProductionContext context, INamedTypeSymbol component, Compilation compilation, ImmutableArray<AdditionalText> files, bool designTime)
+    private static void Generate(SourceProductionContext context, INamedTypeSymbol component, Compilation compilation, ImmutableArray<AdditionalText> files, Microsoft.CodeAnalysis.Diagnostics.AnalyzerConfigOptionsProvider optionsProvider, bool designTime)
     {
+        var nativeCatalog = NativeTypeCatalog.Create(compilation, optionsProvider);
         var location = component.Locations.FirstOrDefault() ?? Location.None;
         if (component.TypeKind != TypeKind.Class || component.Arity != 0 || component.ContainingType != null ||
             component.IsStatic || component.IsAbstract || !IsPartial(component))
@@ -151,7 +153,7 @@ public sealed class ComponentGeneration : IIncrementalGenerator
                 context.ReportDiagnostic(Diagnostic.Create(Invalid, location, $"Template child ID '{id}' is declared more than once."));
                 return;
             }
-            if (!TryResolveObjectType(element, compilation, out var type))
+            if (!TryResolveObjectType(element, compilation, nativeCatalog, out var childTypeFullName, out _, out _))
             {
                 context.ReportDiagnostic(Diagnostic.Create(UnsupportedType, location, id, (string?)element.Attribute("class") ?? "(missing class)"));
                 return;
@@ -163,12 +165,12 @@ public sealed class ComponentGeneration : IIncrementalGenerator
                 context.ReportDiagnostic(Diagnostic.Create(Invalid, location, $"Template child '{id}' generates invalid or conflicting property name '{name}'."));
                 return;
             }
-            children.Add(new Child(id, name, type));
+            children.Add(new Child(id, name, childTypeFullName));
         }
         var callbacks = new List<Callback>();
         foreach (var signal in template.Descendants().Where(e => e.Name.LocalName == "signal"))
         {
-            if (!TryCreateCallback(context, component, signal, compilation, callbacks.Count, out var callback))
+            if (!TryCreateCallback(context, component, signal, compilation, nativeCatalog, callbacks.Count, out var callback))
                 return;
             var existingCallback = callbacks.FirstOrDefault(c => string.Equals(c.Handler, callback.Handler, StringComparison.Ordinal));
             if (existingCallback != null)
@@ -184,8 +186,11 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             callbacks.Add(callback);
         }
         if (!ComputedClosures.TryCreate(context, component, template,
-                element => ReferenceEquals(element, template) ? component :
-                    TryResolveObjectType(element, compilation, out var resolved) ? resolved : null,
+                element => ReferenceEquals(element, template)
+                    ? (component, null)
+                    : TryResolveObjectType(element, compilation, nativeCatalog, out _, out var resolved, out var entry)
+                        ? (resolved, entry)
+                        : (null, null),
                 out var closures))
             return;
         if (closures.Any(closure => callbacks.Any(callback => callback.Handler == closure.Handler)))
@@ -194,13 +199,9 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             return;
         }
 
-        var nestedComponents = objects.Select(e => (string?)e.Attribute("giral-managed"))
+        var nestedComponents = objects
+            .Select(e => ResolveNestedComponentTypeName(e, compilation, nativeCatalog))
             .OfType<string>()
-            .Where(name =>
-            {
-                var symbol = compilation.GetTypeByMetadataName(name);
-                return IsNativeComponent(symbol) || ViewGenerator.IsViewHost(symbol, compilation);
-            })
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
@@ -262,7 +263,7 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         return matches;
     }
 
-    private static bool TryCreateCallback(SourceProductionContext context, INamedTypeSymbol component, XElement signal, Compilation compilation, int index, out Callback callback)
+    private static bool TryCreateCallback(SourceProductionContext context, INamedTypeSymbol component, XElement signal, Compilation compilation, NativeTypeCatalog nativeCatalog, int index, out Callback callback)
     {
         callback = null!;
         var location = component.Locations.FirstOrDefault() ?? Location.None;
@@ -279,7 +280,7 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         }
 
         var senderElement = signal.Ancestors().FirstOrDefault(e => e.Name.LocalName == "object");
-        if (senderElement == null || !TryResolveObjectType(senderElement, compilation, out var senderType))
+        if (senderElement == null || !TryResolveObjectType(senderElement, compilation, nativeCatalog, out _, out var senderType, out _) || senderType is null)
         {
             context.ReportDiagnostic(Diagnostic.Create(UnsupportedCallback, location, component.Name, signal.ToString(SaveOptions.DisableFormatting)));
             return false;
@@ -388,7 +389,7 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         builder.AppendLine("    partial void CompositeTemplateInitialize()");
         builder.AppendLine("    {");
         foreach (var child in children)
-            builder.Append("        ").Append(Escape(child.Name)).Append(" = (").Append(child.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(")GetTemplateChild(GetGType(), ").Append(Literal(child.Id)).AppendLine(")!;");
+            builder.Append("        ").Append(Escape(child.Name)).Append(" = (").Append(child.TypeFullName).Append(")GetTemplateChild(GetGType(), ").Append(Literal(child.Id)).AppendLine(")!;");
         builder.AppendLine("    }");
         foreach (var callback in callbacks)
         {
@@ -455,7 +456,7 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         builder.AppendLine("        return global::Giral.NativeComponentMembers.NormalizeFloating(NewWithProperties(arguments));");
         builder.AppendLine("    }");
         foreach (var child in children)
-            builder.Append("    public ").Append(child.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append(' ')
+            builder.Append("    public ").Append(child.TypeFullName).Append(' ')
                 .Append(Escape(child.Name)).AppendLine(" { get; private set; } = null!;");
         builder.AppendLine("}");
         context.AddSource(HintName(component), SourceText.From(builder.ToString(), Encoding.UTF8));
@@ -563,15 +564,55 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         public string DescriptorName { get; }
     }
 
-    private static bool TryResolveObjectType(XElement element, Compilation compilation, out ITypeSymbol type)
+    private static string? ResolveNestedComponentTypeName(XElement element, Compilation compilation, NativeTypeCatalog nativeCatalog)
     {
-        type = null!;
+        var mapped = (string?)element.Attribute("giral-managed");
+        if (!string.IsNullOrEmpty(mapped))
+        {
+            var normalized = mapped!.StartsWith("global::", StringComparison.Ordinal)
+                ? mapped.Substring("global::".Length)
+                : mapped;
+            var symbol = compilation.GetTypeByMetadataName(normalized);
+            if (IsNativeComponent(symbol) || ViewGenerator.IsViewHost(symbol, compilation))
+                return normalized;
+            if (nativeCatalog.TryGetByManagedType(normalized, out var entry) &&
+                entry!.Kind is NativeTypeKind.Component or NativeTypeKind.ViewHost)
+            {
+                return entry.ManagedType;
+            }
+        }
+        var nativeClass = (string?)element.Attribute("class");
+        if (!string.IsNullOrEmpty(nativeClass) &&
+            nativeCatalog.TryGetByNativeType(nativeClass!, out var byNative) &&
+            byNative!.Kind is NativeTypeKind.Component or NativeTypeKind.ViewHost)
+        {
+            return byNative.ManagedType;
+        }
+        return null;
+    }
+
+    private static bool TryResolveObjectType(XElement element, Compilation compilation, NativeTypeCatalog nativeCatalog, out string typeFullName, out ITypeSymbol? type, out NativeTypeEntry? entry)
+    {
+        typeFullName = "";
+        type = null;
+        entry = null;
         var mappedName = (string?)element.Attribute("giral-managed");
         if (mappedName != null)
         {
-            if (compilation.GetTypeByMetadataName(mappedName) is { } mapped && DerivesFromGObject(mapped, compilation))
+            var normalized = mappedName.StartsWith("global::", StringComparison.Ordinal)
+                ? mappedName.Substring("global::".Length)
+                : mappedName;
+            nativeCatalog.TryGetByManagedType(normalized, out entry);
+            if (compilation.GetTypeByMetadataName(normalized) is { } mapped && DerivesFromGObject(mapped, compilation))
             {
                 type = mapped;
+                typeFullName = mapped.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                return true;
+            }
+            if (entry is not null && entry.EffectiveBaseSymbol is { } effective && DerivesFromGObject(effective, compilation))
+            {
+                type = effective;
+                typeFullName = entry.FullyQualifiedManagedType;
                 return true;
             }
             return false;
@@ -588,8 +629,18 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             if (candidate != null && DerivesFromGObject(candidate, compilation))
             {
                 type = candidate;
+                typeFullName = candidate.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                 return true;
             }
+        }
+        if (nativeCatalog.TryGetByNativeType(nativeName, out var byNative) &&
+            byNative!.EffectiveBaseSymbol is { } nativeEffective &&
+            DerivesFromGObject(nativeEffective, compilation))
+        {
+            entry = byNative;
+            type = nativeEffective;
+            typeFullName = byNative.FullyQualifiedManagedType;
+            return true;
         }
         return false;
     }
@@ -722,10 +773,10 @@ public sealed class ComponentGeneration : IIncrementalGenerator
     }
     private sealed class Child
     {
-        public Child(string id, string name, ITypeSymbol type) { Id = id; Name = name; Type = type; }
+        public Child(string id, string name, string typeFullName) { Id = id; Name = name; TypeFullName = typeFullName; }
         public string Id { get; }
         public string Name { get; }
-        public ITypeSymbol Type { get; }
+        public string TypeFullName { get; }
     }
     private sealed class Callback
     {
