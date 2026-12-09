@@ -59,7 +59,17 @@ internal sealed class CommandCheckViewModel : INotifyPropertyChanged
     [Action("view.ping")]
     public void Ping() => PingCount++;
 
-    [Action("view.play-toggle", Shortcut = "space", ActiveOnly = true, AllowBareKeys = true)]
+    [Action(
+        "view.play-toggle",
+        Title = "Play / Pause",
+        Description = "Toggle media playback",
+        Category = "Playback",
+        CategoryOrder = 1,
+        Order = 1,
+        Shortcut = "space|k",
+        ActiveOnly = true,
+        AllowBareKeys = true,
+        ContextGroup = "player")]
     public void TogglePlay() => PlayToggleCount++;
 
     [Action("view.run-async")]

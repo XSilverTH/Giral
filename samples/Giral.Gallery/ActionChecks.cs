@@ -1,5 +1,6 @@
 using System.Windows.Input;
 using Giral;
+using Giral.Adwaita;
 
 internal static class ActionChecks
 {
@@ -17,6 +18,7 @@ internal static class ActionChecks
         await CheckRecycledCollectionCommandsAsync(window, dispatcher);
         await CheckMainWindowDeclarativeMenusAndActionsAsync(window, dispatcher);
         await CheckErgonomicActionAndAsyncCommandsAsync(window, dispatcher);
+        await CheckMultiTriggerShortcutsAndRegistryAsync(window, dispatcher);
     }
 
     private static async Task CheckCoreActionScopeAsync(Gtk.Window window, IUiDispatcher dispatcher)
@@ -215,7 +217,11 @@ internal static class ActionChecks
             gate.TrySetResult();
             Require(await asyncDone.Task.WaitAsync(TimeSpan.FromSeconds(5)) == "async-value",
                 "Async action did not execute its typed request.");
-            await dispatcher.InvokeAsync(static () => { });
+            for (var i = 0; i < 20 && !asyncAction.Enabled; i++)
+            {
+                await Task.Delay(10);
+                await dispatcher.InvokeAsync(static () => { });
+            }
             Require(asyncAction.Enabled, "Exclusive async action did not re-enable after completion.");
 
             var asyncBoom = new InvalidOperationException("async-action-error");
@@ -332,25 +338,31 @@ internal static class ActionChecks
             var shortcut = activeController.GetObject(0) as Gtk.Shortcut
                 ?? throw new InvalidOperationException("Active-view shortcut was missing from ShortcutController.");
 
-            // Focus non-editable button -> playback shortcut ("space") must activate
+            // Focus non-editable button -> playback shortcut ("space|k") must have 2 leaves and BOTH must activate
+            Require(activeController.GetNItems() == 2,
+                $"Expected 2 leaf shortcuts for 'space|k', got {activeController.GetNItems()}.");
             view.PingButtonControl.GrabFocus();
             await dispatcher.InvokeAsync(static () => { });
             var firedOnButton = shortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, root, shortcut.GetArguments());
-            Require(firedOnButton && vm1.PlayToggleCount == 1,
-                $"Active-view playback shortcut did not fire when button had focus (fired={firedOnButton}, count={vm1.PlayToggleCount}).");
+            var secondShortcut = (Gtk.Shortcut)activeController.GetObject(1)!;
+            var firedSecondOnButton = secondShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, root, secondShortcut.GetArguments());
+            Require(firedOnButton && firedSecondOnButton && vm1.PlayToggleCount == 2,
+                $"Active-view multi-trigger playback shortcut did not fire both leaves when button had focus (first={firedOnButton}, second={firedSecondOnButton}, count={vm1.PlayToggleCount}).");
 
-            // Focus Gtk.Entry -> playback shortcut MUST NOT interfere with typing!
+            // Focus Gtk.Entry -> NEITHER 'space' NOR 'k' may interfere with typing!
             view.EditorEntryControl.GrabFocus();
             await dispatcher.InvokeAsync(static () => { });
             var firedInEntry = shortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, root, shortcut.GetArguments());
-            Require(!firedInEntry && vm1.PlayToggleCount == 1,
+            var firedSecondInEntry = secondShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, root, secondShortcut.GetArguments());
+            Require(!firedInEntry && !firedSecondInEntry && vm1.PlayToggleCount == 2,
                 "Playback shortcut fired while a Gtk.Entry had focus!");
 
-            // Focus Gtk.TextView -> playback shortcut MUST NOT interfere with typing!
+            // Focus Gtk.TextView -> NEITHER 'space' NOR 'k' may interfere with typing!
             view.EditorTextViewControl.GrabFocus();
             await dispatcher.InvokeAsync(static () => { });
             var firedInTextView = shortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, root, shortcut.GetArguments());
-            Require(!firedInTextView && vm1.PlayToggleCount == 1,
+            var firedSecondInTextView = secondShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, root, secondShortcut.GetArguments());
+            Require(!firedInTextView && !firedSecondInTextView && vm1.PlayToggleCount == 2,
                 "Playback shortcut fired while a Gtk.TextView had focus!");
 
             // Deactivate view -> active-view shortcut controller must be removed!
@@ -366,7 +378,7 @@ internal static class ActionChecks
             var reController = FindManagedShortcutController(root)
                 ?? throw new InvalidOperationException("Active-view shortcut controller did not reattach on Activate().");
             var reShortcut = (Gtk.Shortcut)reController.GetObject(0)!;
-            Require(reShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, root, reShortcut.GetArguments()) && vm1.PlayToggleCount == 2,
+            Require(reShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, root, reShortcut.GetArguments()) && vm1.PlayToggleCount == 3,
                 "Active-view shortcut did not fire after re-activation.");
 
             // Verify ViewModel replacement tears down old VM actions & cancels old VM async command!
@@ -601,6 +613,316 @@ internal static class ActionChecks
         Require(receivedText == "from-context", "AsyncActionCommand<T>(ViewContext, ...) did not execute.");
 
         await lifetime.DisposeAsync();
+    }
+
+    private static async Task CheckMultiTriggerShortcutsAndRegistryAsync(Gtk.Window parentWindow, IUiDispatcher dispatcher)
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "giral-shortcuts-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var overridePath = Path.Combine(tempDir, "shortcuts.json");
+
+        await using var lifetime = new LifetimeScope();
+        var store = new JsonShortcutOverrideStore(overridePath);
+        var registry = new CommandRegistry(store, includeCatalog: false);
+        var context = new ViewContext(EmptyServices.Instance, lifetime, dispatcher).With(registry);
+
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(parentWindow);
+        var box = Gtk.Box.New(Gtk.Orientation.Vertical, 4);
+        var button = Gtk.Button.NewWithLabel("Focus Target");
+        var entry = Gtk.Entry.New();
+        var textView = Gtk.TextView.New();
+        box.Append(button);
+        box.Append(entry);
+        box.Append(textView);
+        testWindow.SetChild(box);
+        testWindow.Present();
+
+        try
+        {
+            await dispatcher.InvokeAsync(static () => { });
+
+            // 1. Multi-trigger validation matrix (bare alphanumerics, multi bare, mixed, Shift-only, navigation, function, malformed)
+            var actions = ActionScope.ForWidget(box, "sc", lifetime, dispatcher, registry);
+            var hitCount = 0;
+            actions.Add("hit", () => hitCount++);
+
+            var shortcuts = new Shortcuts(box, lifetime, Gtk.ShortcutScope.Local, registry, CommandScopeKind.View, typeof(ActionChecks));
+
+            static void AssertRejected(Action action, string label)
+            {
+                var threw = false;
+                try { action(); }
+                catch (ArgumentException) { threw = true; }
+                Require(threw, $"Expected ArgumentException for {label}.");
+            }
+
+            AssertRejected(() => shortcuts.Set("k1", "k", "sc.hit"), "single bare alphanumeric 'k'");
+            AssertRejected(() => shortcuts.Set("k2", "0", "sc.hit"), "single bare digit '0'");
+            AssertRejected(() => shortcuts.Set("k3", "space|k", "sc.hit"), "multi bare 'space|k' without AllowBareKeys");
+            AssertRejected(() => shortcuts.Set("k4", "j|k", "sc.hit"), "multi bare 'j|k' without AllowBareKeys");
+            AssertRejected(() => shortcuts.Set("k5", "<Control>r|k", "sc.hit"), "mixed '<Control>r|k' without AllowBareKeys");
+            AssertRejected(() => shortcuts.Set("k6", "<Shift>k", "sc.hit"), "Shift-only alphanumeric '<Shift>k' without AllowBareKeys");
+            AssertRejected(() => shortcuts.Set("k7", "space", "sc.hit"), "bare 'space' without AllowBareKeys");
+            AssertRejected(() => shortcuts.Set("k8", "slash", "sc.hit"), "bare punctuation 'slash' without AllowBareKeys");
+            AssertRejected(() => shortcuts.Set("k9", "<Control>r|", "sc.hit"), "trailing pipe '<Control>r|'");
+            AssertRejected(() => shortcuts.Set("k10", "|k", "sc.hit"), "leading pipe '|k'");
+            AssertRejected(() => shortcuts.Set("k11", "a||b", "sc.hit"), "empty segment 'a||b'");
+            AssertRejected(() => shortcuts.Set("k12", "not a shortcut", "sc.hit"), "malformed trigger");
+            AssertRejected(() => shortcuts.Set("k13", "<Control>", "sc.hit"), "modifier-only trigger");
+
+            // Navigation keys, Shift+navigation, and function keys allowed without AllowBareKeys
+            shortcuts.Set("nav", "Left|<Shift>Right|F5", "sc.hit");
+            var localController = FindLocalShortcutController(box)
+                ?? throw new InvalidOperationException("Local shortcut controller missing.");
+            Require(localController.GetNItems() == 3, $"Expected 3 leaf shortcuts for 'Left|<Shift>Right|F5', got {localController.GetNItems()}.");
+
+            // Verify per-leaf editing guard on nav + function key:
+            // Under Auto, Left & <Shift>Right are blocked in Entry/TextView, while F5 STILL fires!
+            entry.GrabFocus();
+            await dispatcher.InvokeAsync(static () => { });
+            var navLeft = FindShortcutByTrigger(localController, "Left");
+            var navShiftRight = FindShortcutByTrigger(localController, "<Shift>Right");
+            var navF5 = FindShortcutByTrigger(localController, "F5");
+            Require(!navLeft.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, navLeft.GetArguments()),
+                "'Left' fired while Entry had focus!");
+            Require(!navShiftRight.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, navShiftRight.GetArguments()),
+                "'<Shift>Right' fired while Entry had focus!");
+            Require(navF5.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, navF5.GetArguments()) && hitCount == 1,
+                "'F5' did not fire while Entry had focus!");
+            shortcuts.Remove("nav");
+
+            // 2. Mixed modified + bare trigger ('<Control>r|k') with AllowBareKeys = true and EditingPolicy.Auto:
+            //    '<Control>r' MUST still work while editing; 'k' MUST be blocked while editing; BOTH work on Button!
+            shortcuts.Set(
+                "sc.hit",
+                "<Control>r|k",
+                "sc.hit",
+                new ShortcutOptions(Gtk.ShortcutScope.Local, AllowBareKeys: true, ShortcutEditingPolicy.Auto),
+                new CommandMetadata
+                {
+                    Id = "sc.hit",
+                    Title = "Refresh Or Hit",
+                    Description = "Test mixed modified and bare alternatives",
+                    Category = "Playback",
+                    CategoryOrder = 1,
+                    Order = 1,
+                    AllowBareKeys = true,
+                    ContextGroup = "player"
+                });
+
+            var ctrlR = FindShortcutByTrigger(localController, "<Control>r");
+            var bareK = FindShortcutByTrigger(localController, "k");
+
+            button.GrabFocus();
+            await dispatcher.InvokeAsync(static () => { });
+            Require(ctrlR.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, ctrlR.GetArguments()) && hitCount == 2,
+                "'<Control>r' did not activate when button had focus.");
+            Require(bareK.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, bareK.GetArguments()) && hitCount == 3,
+                "Bare 'k' did not activate when button had focus.");
+
+            entry.GrabFocus();
+            await dispatcher.InvokeAsync(static () => { });
+            Require(ctrlR.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, ctrlR.GetArguments()) && hitCount == 4,
+                "Modified '<Control>r' alternative was erroneously blocked in Entry!");
+            Require(!bareK.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, bareK.GetArguments()) && hitCount == 4,
+                "Bare 'k' alternative leaked into Entry under mixed '<Control>r|k'!");
+
+            textView.GrabFocus();
+            await dispatcher.InvokeAsync(static () => { });
+            Require(ctrlR.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, ctrlR.GetArguments()) && hitCount == 5,
+                "Modified '<Control>r' alternative was erroneously blocked in TextView!");
+            Require(!bareK.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, bareK.GetArguments()) && hitCount == 5,
+                "Bare 'k' alternative leaked into TextView under mixed '<Control>r|k'!");
+
+            // 3. Command discovery, deduplication across multiple instances, and scope-aware conflict detection
+            var defHit = registry.Commands.Single(c => c.Id == "sc.hit");
+            Require(defHit.InstantiatedScopeCount == 1 && defHit.ActiveShortcutCount == 1,
+                $"Expected scope=1, active=1 for sc.hit, got scope={defHit.InstantiatedScopeCount}, active={defHit.ActiveShortcutCount}.");
+            Require(defHit.DisplayAccelerators == "<Control>r k" && defHit.PrimaryDisplayAccelerator == "<Control>r",
+                $"Unexpected display accelerators: '{defHit.DisplayAccelerators}' / '{defHit.PrimaryDisplayAccelerator}'.");
+
+            // Register a second window/view instance with the same command ID -> MUST NOT duplicate definition!
+            var secondBox = Gtk.Box.New(Gtk.Orientation.Vertical, 4);
+            var secondWindow = Gtk.Window.New();
+            secondWindow.SetTransientFor(parentWindow);
+            secondWindow.SetChild(secondBox);
+            await using var secondLifetime = lifetime.CreateChild();
+            var secondActions = ActionScope.ForWidget(secondBox, "sc", secondLifetime, dispatcher, registry);
+            secondActions.Add("hit", () => hitCount++);
+            var secondShortcuts = new Shortcuts(secondBox, secondLifetime, Gtk.ShortcutScope.Local, registry, CommandScopeKind.View, typeof(ActionChecks));
+            secondShortcuts.Set("sc.hit", "<Control>r|k", "sc.hit", new ShortcutOptions(Gtk.ShortcutScope.Local, AllowBareKeys: true), new CommandMetadata { Id = "sc.hit", Title = "Refresh Or Hit", Category = "Playback", AllowBareKeys = true, ContextGroup = "player" });
+
+            Require(registry.Commands.Count(c => c.Id == "sc.hit") == 1, "CommandDefinition was duplicated across multiple windows!");
+            Require(defHit.InstantiatedScopeCount == 2 && defHit.ActiveShortcutCount == 2,
+                $"Expected scope=2, active=2 across two windows, got scope={defHit.InstantiatedScopeCount}, active={defHit.ActiveShortcutCount}.");
+
+            // Register mutually exclusive ContextGroup command with SAME shortcut 'k' -> MUST NOT conflict!
+            registry.RegisterDefinition(
+                "view.editor-mark",
+                new CommandMetadata
+                {
+                    Id = "view.editor-mark",
+                    Title = "Editor Mark",
+                    Category = "Editor",
+                    DefaultShortcut = "k",
+                    AllowBareKeys = true,
+                    ActiveOnly = true,
+                    ContextGroup = "editor"
+                },
+                CommandScopeKind.Activation,
+                typeof(string));
+            Require(registry.GetConflicts("view.editor-mark", "k").Count == 0,
+                "Mutually exclusive ContextGroup views were falsely reported as conflicting!");
+
+            // Register overlapping window command -> MUST detect conflict with '<Control>r'!
+            registry.RegisterDefinition(
+                "win.reload",
+                new CommandMetadata
+                {
+                    Id = "win.reload",
+                    Title = "Reload Window",
+                    Category = "General",
+                    DefaultShortcut = "<Control>l"
+                },
+                CommandScopeKind.Window,
+                typeof(ActionChecks));
+            var conflicts = registry.GetConflicts("win.reload", "<Control>r");
+            Require(conflicts.Count == 1 && conflicts[0].ConflictingCommand.Id == "sc.hit",
+                $"Expected conflict with 'sc.hit' for '<Control>r', got {conflicts.Count}.");
+            var conflictAttempt = registry.TrySetShortcut("win.reload", "<Control>r", allowConflicts: false);
+            Require(!conflictAttempt.Succeeded && conflictAttempt.Conflicts.Count == 1,
+                "TrySetShortcut should reject conflicting trigger when allowConflicts=false.");
+
+            // GTK canonical modifier & case normalization conflict check: '<Primary>l' == '<Control>l', '<Control><Shift>K' == '<Control><Shift>k'
+            Require(registry.GetConflicts("sc.hit", "<Primary>l").Any(c => c.ConflictingCommand.Id == "win.reload"),
+                "Normalized conflict detection failed between '<Control>l' and '<Primary>l'.");
+            registry.RegisterDefinition(
+                "win.shift-a",
+                new CommandMetadata { Id = "win.shift-a", Title = "Shift A", Category = "General", DefaultShortcut = "<Control><Shift>k" },
+                CommandScopeKind.Window);
+            registry.RegisterDefinition(
+                "win.shift-b",
+                new CommandMetadata { Id = "win.shift-b", Title = "Shift B", Category = "General" },
+                CommandScopeKind.Window);
+            Require(registry.GetConflicts("win.shift-b", "<Control><Shift>K").Any(c => c.ConflictingCommand.Id == "win.shift-a"),
+                "Normalized conflict detection failed between '<Control><Shift>k' and '<Control><Shift>K'.");
+
+            // 4. Menu accelerator synchronization (pure Gio.MenuItem 'accel', NEVER leaking to Gtk.Application.SetAccelsForAction!)
+            var syncedMenu = NativeMenu.Create(registry)
+                .Item("Hit", "sc.hit")
+                .Item("Reload", "win.reload")
+                .Menu;
+            using var menuSync = NativeMenu.SyncAccelerators(syncedMenu, registry, lifetime, dispatcher);
+
+            static string? ReadMenuAccel(Gio.Menu m, int idx)
+            {
+                using var vt = GLib.VariantType.New("s");
+                using var v = m.GetItemAttributeValue(idx, "accel", vt);
+                return v?.GetString(out _);
+            }
+
+            Require(ReadMenuAccel(syncedMenu, 0) == "<Control>r", $"Initial synced menu accel was '{ReadMenuAccel(syncedMenu, 0)}', expected '<Control>r'.");
+            Require(ReadMenuAccel(syncedMenu, 1) == "<Control>l", $"Initial synced menu accel was '{ReadMenuAccel(syncedMenu, 1)}', expected '<Control>l'.");
+
+            var gtkApp = parentWindow.GetApplication();
+            if (gtkApp is not null)
+            {
+                Require(gtkApp.GetAccelsForAction("sc.hit").Length == 0,
+                    "View-local shortcut leaked into Gtk.Application.SetAccelsForAction!");
+                Require(gtkApp.GetAccelsForAction("win.reload").Length == 0,
+                    "Window-local shortcut leaked into Gtk.Application.SetAccelsForAction!");
+            }
+
+            // 5. Runtime remapping, observable notifications, multi-window live update, menu sync, persistence, clear, reset
+            var observedChanges = 0;
+            var observedInpc = new List<string>();
+            registry.ShortcutChanged += (_, _) => observedChanges++;
+            defHit.PropertyChanged += (_, e) => { if (e.PropertyName is not null) observedInpc.Add(e.PropertyName); };
+
+            registry.SetShortcut("sc.hit", "<Control><Shift>r|j");
+            Require(observedChanges == 1 && observedInpc.Contains(nameof(CommandDefinition.EffectiveShortcut)),
+                "Remapping did not raise ShortcutChanged and INotifyPropertyChanged.");
+            Require(defHit.HasOverride && defHit.EffectiveShortcut == "<Control><Shift>r|j" && defHit.DisplayAccelerators == "<Shift><Control>r j",
+                $"Remapped definition mismatch: effective='{defHit.EffectiveShortcut}', display='{defHit.DisplayAccelerators}'.");
+            Require(ReadMenuAccel(syncedMenu, 0) == "<Shift><Control>r",
+                $"Menu accel did not update on remap (got '{ReadMenuAccel(syncedMenu, 0)}').");
+            // Both windows updated!
+            Require(shortcuts.TryGetTrigger("sc.hit", out var w1Trig) && w1Trig == "<Control><Shift>r|j",
+                "Window 1 Shortcuts did not live-update on CommandRegistry remap.");
+            Require(secondShortcuts.TryGetTrigger("sc.hit", out var w2Trig) && w2Trig == "<Control><Shift>r|j",
+                "Window 2 Shortcuts did not live-update on CommandRegistry remap.");
+            var newJ = FindShortcutByTrigger(localController, "j");
+            button.GrabFocus();
+            await dispatcher.InvokeAsync(static () => { });
+            Require(newJ.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, newJ.GetArguments()) && hitCount == 6,
+                "Remapped 'j' trigger did not activate on Window 1.");
+
+            // Persistence round-trip check
+            var reloadedRegistry = new CommandRegistry(new JsonShortcutOverrideStore(overridePath), includeCatalog: false);
+            reloadedRegistry.RegisterDefinition("sc.hit", new CommandMetadata { Id = "sc.hit", Title = "Refresh Or Hit", DefaultShortcut = "<Control>r|k", AllowBareKeys = true });
+            Require(reloadedRegistry.TryGetCommand("sc.hit", out var reloadedDef) && reloadedDef!.EffectiveShortcut == "<Control><Shift>r|j" && reloadedDef.HasOverride,
+                "JsonShortcutOverrideStore did not persist and reload remapped shortcut.");
+
+            // Clear shortcut -> removes native shortcuts and menu accel
+            registry.ClearShortcut("sc.hit");
+            Require(defHit.HasOverride && defHit.EffectiveShortcut is null && localController.GetNItems() == 0,
+                "ClearShortcut did not detach native shortcuts.");
+            Require(ReadMenuAccel(syncedMenu, 0) is null, "ClearShortcut did not clear menu item 'accel'.");
+
+            // Reset shortcut -> restores default '<Control>r|k'
+            Require(registry.ResetShortcut("sc.hit") && !defHit.HasOverride && defHit.EffectiveShortcut == "<Control>r|k",
+                "ResetShortcut did not restore default shortcut.");
+            Require(localController.GetNItems() == 2 && ReadMenuAccel(syncedMenu, 0) == "<Control>r",
+                "ResetShortcut did not re-attach native shortcuts and menu accel.");
+
+            // Close second window -> counts drop cleanly to 1
+            secondWindow.Close();
+            await secondLifetime.DisposeAsync();
+            Require(defHit.InstantiatedScopeCount == 1 && defHit.ActiveShortcutCount == 1,
+                $"Closing second window did not decrement counts (scope={defHit.InstantiatedScopeCount}, active={defHit.ActiveShortcutCount}).");
+
+            // 6. Native Libadwaita Adw.ShortcutsDialog generation, localization, effective triggers & presentation
+            var localizedDialog = testWindow.CreateShortcutsDialog(context, new Giral.Adwaita.AdwaitaShortcutsOptions
+            {
+                Localize = text => "[L]" + text
+            });
+            Require(localizedDialog is Adw.ShortcutsDialog, "CreateShortcutsDialog did not produce a native Adw.ShortcutsDialog.");
+            var presentedDialog = testWindow.PresentShortcutsDialog(context);
+            await dispatcher.InvokeAsync(static () => { });
+            presentedDialog.ForceClose();
+            await dispatcher.InvokeAsync(static () => { });
+        }
+        finally
+        {
+            testWindow.Close();
+            try { Directory.Delete(tempDir, recursive: true); }
+            catch { }
+        }
+    }
+
+    private static Gtk.ShortcutController? FindLocalShortcutController(Gtk.Widget widget)
+    {
+        var list = widget.ObserveControllers();
+        for (uint i = 0; i < list.GetNItems(); i++)
+        {
+            if (list.GetObject(i) is Gtk.ShortcutController sc && sc.GetScope() == Gtk.ShortcutScope.Local)
+                return sc;
+        }
+        return null;
+    }
+
+    private static Gtk.Shortcut FindShortcutByTrigger(Gtk.ShortcutController controller, string expectedTrigger)
+    {
+        for (uint i = 0; i < controller.GetNItems(); i++)
+        {
+            if (controller.GetObject(i) is Gtk.Shortcut sc &&
+                string.Equals(sc.GetTrigger()?.ToString(), expectedTrigger, StringComparison.Ordinal))
+            {
+                return sc;
+            }
+        }
+        throw new InvalidOperationException($"Expected shortcut with trigger '{expectedTrigger}' in ShortcutController.");
     }
 
     private static T? FindDescendant<T>(Gtk.Widget root, Func<T, bool> predicate) where T : Gtk.Widget

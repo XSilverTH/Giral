@@ -33,6 +33,7 @@ public sealed class RunningApplication
     private UiDispatcher? dispatcher;
     private ServiceProvider? root;
     private ActionScope? actions;
+    private CommandRegistry? commands;
     private ApplicationResources? resources;
     private State state;
     private bool held;
@@ -55,7 +56,10 @@ public sealed class RunningApplication
         : throw new InvalidOperationException("The UI dispatcher is available after application startup.");
 
     /// <summary>Application-scoped native Gio actions (<c>app.*</c>).</summary>
-    public ActionScope Actions => actions ??= ActionScope.ForApplication(NativeApplication, Lifetime, dispatcher!);
+    public ActionScope Actions => actions ??= ActionScope.ForApplication(NativeApplication, Lifetime, dispatcher!, Commands);
+
+    /// <summary>Application-wide discoverable command and shortcut registry.</summary>
+    public CommandRegistry Commands => commands ?? throw new InvalidOperationException("The command registry is available after the primary application has started.");
 
     /// <summary>Application-wide GResource loader for CSS stylesheets, icons, and assets.</summary>
     public ApplicationResources Resources => resources ??= new ApplicationResources(
@@ -269,20 +273,30 @@ public sealed class RunningApplication
         {
             application!.Hold();
             held = true;
-            root = builder.Services.AddSingleton<IUiDispatcher>(dispatcher!).BuildServiceProvider(new ServiceProviderOptions
+            builder.Services.AddSingleton<IUiDispatcher>(dispatcher!);
+            builder.Services.AddSingleton<CommandRegistry>(sp =>
+            {
+                var store = builder.ShortcutOverrideStoreFactory?.Invoke(sp) ?? sp.GetService<IShortcutOverrideStore>();
+                return new CommandRegistry(store, includeCatalog: true, errorReporter);
+            });
+            root = builder.Services.BuildServiceProvider(new ServiceProviderOptions
             {
                 ValidateScopes = true,
                 ValidateOnBuild = true
             });
             errorReporter.AttachServices(root);
+            commands = root.GetRequiredService<CommandRegistry>();
             lifetime = new LifetimeScope(errorReporter);
-            startupContext = new ViewContext(root, lifetime, dispatcher!).WithRuntimeFeature(this);
+            startupContext = new ViewContext(root, lifetime, dispatcher!)
+                .WithRuntimeFeature(this)
+                .With(commands);
             if (root.GetService<NativeLocalization>() is { } localization)
                 startupContext = startupContext.With(localization);
             if (!string.Equals(Metadata.ApplicationName, builder.ApplicationId, StringComparison.Ordinal))
                 GLib.Functions.SetApplicationName(Metadata.ApplicationName);
             foreach (var configureResource in builder.ResourceConfigurators)
                 configureResource(this);
+            builder.CommandConfigurator?.Invoke(commands, startupContext);
             builder.ActionConfigurator?.Invoke(Actions, startupContext);
             builder.AcceleratorConfigurator?.Invoke(this);
             startupLifetime = lifetime.CreateChild();
@@ -583,6 +597,7 @@ public sealed class RunningApplication
                 catch (Exception ex) { ReportShutdownFailure(ex, ErrorSubsystem.Lifetime, "ApplicationTeardown"); }
                 lifetime = null;
                 actions = null;
+                commands = null;
                 resources = null;
                 startupContext = null;
             }

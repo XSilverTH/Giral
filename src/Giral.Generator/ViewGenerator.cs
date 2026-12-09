@@ -167,7 +167,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var member in view.GetMembers())
             names[member.Name.TrimStart('@')] = member.Name;
-        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "RegisterGeneratedActions", "RegisterGeneratedActivationShortcuts", "BindActions", "BindActivationShortcuts", "BindViewModel", "OnViewModelBound", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "Bindings", "ViewBindings", "Async", "ViewAsync", "ActivationAsync", "Actions", "ActionsFor", "DefaultActionPrefix", "ViewShortcuts", "ActivationShortcuts", "BindMenu", "BindMenuItems", "BindSensitivity", "BindActionableSensitivity", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "HasViewModel", "TryGetViewModel", "BindItem", "UnbindItem", "ItemContext", "ItemActions", "CreateWidget", "CreateWindow", "OnInitialized", "OnActivated", "OnDeactivated", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState", "_giral_RegisterFeatureScope" })
+        foreach (var reserved in new[] { view.Name, "Blueprint", "BindBlueprint", "RegisterBlueprintTypes", "RegisterGeneratedActions", "RegisterGeneratedActivationShortcuts", "BindActions", "BindActivationShortcuts", "BindViewModel", "OnViewModelBound", "ClearBlueprint", "GetObject", "Root", "Lifetime", "BindingLifetime", "ActivationLifetime", "Bindings", "ViewBindings", "Async", "ViewAsync", "ActivationAsync", "Commands", "Actions", "ActionsFor", "DefaultActionPrefix", "ViewShortcuts", "ActivationShortcuts", "BindMenu", "BindMenuItems", "SyncMenuAccelerators", "BindSensitivity", "BindActionableSensitivity", "IsInitialized", "IsRetired", "ReplaceViewModelAsync", "ReplaceBindingLifetimeAsync", "RetireBindingLifetime", "ViewModel", "HasViewModel", "TryGetViewModel", "BindItem", "UnbindItem", "ItemContext", "ItemActions", "CreateWidget", "CreateWindow", "OnInitialized", "OnActivated", "OnDeactivated", "Activate", "Deactivate", "DeactivateAsync", "Retire", "DisposeAsync", "ReleaseViewState", "_giral_RegisterFeatureScope", "_giral_RegisterCommandDefinitions" })
             names[reserved] = reserved;
         names["Context"] = "Context";
         names["AttachContext"] = "AttachContext";
@@ -203,6 +203,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
                 members.Add((id, memberName, resolvedObject.TypeFullName, resolvedObject.EffectiveSymbol, resolvedObject.NativeEntry));
             }
         }
+        var topLevelMenuMembers = new List<string>();
         var gioMenuType = compilation.GetTypeByMetadataName("Gio.Menu");
         if (gioMenuType is not null)
         {
@@ -221,6 +222,8 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
                 {
                     names.Add(memberName, id);
                     members.Add((id, memberName, gioMenuType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), gioMenuType, null));
+                    if (element.Name.LocalName == "menu")
+                        topLevelMenuMembers.Add(memberName);
                 }
             }
         }
@@ -251,7 +254,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             .Select(pair => (Id: pair.Id!, Managed: pair.Managed!))
             .ToArray();
         var implementsFeatureScope = !view.IsAbstract && !view.IsStatic && IsFeatureScope(view, compilation);
-        Emit(context, view, selected.Resource, rootId, members, signals, projections, components, contextFactories, closures, actionPlan, implementsFeatureScope);
+        Emit(context, view, selected.Resource, rootId, members, topLevelMenuMembers, signals, projections, components, contextFactories, closures, actionPlan, implementsFeatureScope);
     }
 
     private static BlueprintDocument? SelectMetadata(List<BlueprintDocument> files, string? requestedPath, INamedTypeSymbol view, SourceProductionContext context, Location location, bool designTime)
@@ -376,7 +379,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
 
     private static bool IsPartial(INamedTypeSymbol type) => type.DeclaringSyntaxReferences.Length > 0 && type.DeclaringSyntaxReferences.All(r => r.GetSyntax() is ClassDeclarationSyntax c && c.Modifiers.Any(SyntaxKind.PartialKeyword));
 
-    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, string TypeFullName, ITypeSymbol? Type, NativeTypeEntry? NativeEntry)> members, List<string> signals, List<ProjectionGeneration.Binding> projections, string[] components, (string Id, string Managed)[] contextFactories, List<ComputedClosures.Callback> closures, ActionGeneration.Plan actionPlan, bool implementsFeatureScope)
+    private static void Emit(SourceProductionContext context, INamedTypeSymbol view, string resource, string rootId, List<(string Id, string Name, string TypeFullName, ITypeSymbol? Type, NativeTypeEntry? NativeEntry)> members, List<string> topLevelMenuMembers, List<string> signals, List<ProjectionGeneration.Binding> projections, string[] components, (string Id, string Managed)[] contextFactories, List<ComputedClosures.Callback> closures, ActionGeneration.Plan actionPlan, bool implementsFeatureScope)
     {
         var builder = new StringBuilder();
         builder.AppendLine("// <auto-generated />");
@@ -424,7 +427,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         foreach (var extra in actionPlan.ExtraFields)
             builder.Append("        ").Append(extra.FieldName).AppendLine(" = null!;");
         builder.AppendLine("    }");
-        if (actionPlan.ViewBindings.Count > 0 || actionPlan.ViewShortcuts.Count > 0 || actionPlan.ItemViewBindings.Count > 0)
+        if (actionPlan.ViewBindings.Count > 0 || actionPlan.ViewShortcuts.Count > 0 || actionPlan.ItemViewBindings.Count > 0 || topLevelMenuMembers.Count > 0)
         {
             builder.AppendLine("    protected override void RegisterGeneratedActions()");
             builder.AppendLine("    {");
@@ -440,6 +443,8 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             }
             foreach (var shortcut in actionPlan.ViewShortcuts)
                 builder.Append("        ").AppendLine(shortcut);
+            foreach (var menuName in topLevelMenuMembers)
+                builder.Append("        SyncMenuAccelerators(_giral_").Append(menuName).AppendLine(");");
             builder.AppendLine("    }");
         }
         if (actionPlan.ActivationShortcuts.Count > 0)
@@ -488,6 +493,16 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             builder.AppendLine("    [global::System.Runtime.CompilerServices.ModuleInitializer]");
             builder.AppendLine("    internal static void _giral_RegisterFeatureScope() =>");
             builder.Append("        global::Giral.FeatureScopeRegistry.Register<").Append(viewType).Append(">(").Append(viewType).AppendLine(".ConfigureServices);");
+        }
+        if (actionPlan.CatalogRegistrations.Count > 0)
+        {
+            builder.AppendLine("    [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
+            builder.AppendLine("    [global::System.Runtime.CompilerServices.ModuleInitializer]");
+            builder.AppendLine("    internal static void _giral_RegisterCommandDefinitions()");
+            builder.AppendLine("    {");
+            foreach (var reg in actionPlan.CatalogRegistrations)
+                builder.Append("        ").AppendLine(reg);
+            builder.AppendLine("    }");
         }
         builder.AppendLine("}");
         context.AddSource(HintName(view), SourceText.From(builder.ToString(), Encoding.UTF8));

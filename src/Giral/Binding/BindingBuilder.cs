@@ -985,8 +985,11 @@ public sealed class MenuBindingBuilder<TValue>
     {
         ArgumentNullException.ThrowIfNull(populate);
         var currentMenu = menu;
+        var registry = scope.TryGetCommandRegistry();
+        if (registry is not null)
+            NativeMenu.SyncAccelerators(currentMenu, registry, scope.Lifetime, scope.Dispatcher);
         var target = BindingEndpoint<TValue>.WriteOnly(
-            value => NativeMenu.Rebuild(currentMenu, builder => populate(builder, value)));
+            value => NativeMenu.Rebuild(currentMenu, builder => populate(builder, value), registry));
         return new TargetBinding<TValue>(scope, target).CreateBuilder(source);
     }
 }

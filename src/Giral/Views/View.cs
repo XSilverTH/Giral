@@ -52,6 +52,9 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
 
     protected string DefaultActionPrefix => this is IWindowSource ? "win" : ItemContext is not null ? "item" : "view";
 
+    protected CommandRegistry? Commands =>
+        context is not null && context.TryGet<CommandRegistry>(out var registry) ? registry : null;
+
     protected ActionScope Actions => ActionsFor(DefaultActionPrefix);
 
     protected ActionScope ActionsFor(string prefix)
@@ -61,20 +64,26 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         if (ItemContext is { } itemContext && string.Equals(prefix, "item", StringComparison.Ordinal))
         {
             if (itemContext.IsBound)
-                return itemContext.Actions("item");
+                return itemContext.Actions("item", Commands, GetType());
             throw new InvalidOperationException("Item-scoped actions can only be accessed while an item is bound.");
         }
         actionScopes ??= new Dictionary<string, ActionScope>(StringComparer.Ordinal);
         if (actionScopes.TryGetValue(prefix, out var existing))
             return existing;
         var scope = this is IWindowSource && string.Equals(prefix, "win", StringComparison.Ordinal)
-            ? ActionScope.ForWindow((Gtk.Window)(object)Root, Lifetime, Context.Dispatcher)
-            : ActionScope.ForWidget(Root, prefix, Lifetime, Context.Dispatcher);
+            ? ActionScope.ForWindow((Gtk.Window)(object)Root, Lifetime, Context.Dispatcher, Commands, GetType())
+            : ActionScope.ForWidget(Root, prefix, Lifetime, Context.Dispatcher, Commands, GetType());
         actionScopes.Add(prefix, scope);
         return scope;
     }
 
-    protected Shortcuts ViewShortcuts => viewShortcuts ??= new Shortcuts(Root, Lifetime);
+    protected Shortcuts ViewShortcuts => viewShortcuts ??= new Shortcuts(
+        Root,
+        Lifetime,
+        Gtk.ShortcutScope.Local,
+        Commands,
+        this is IWindowSource ? CommandScopeKind.Window : CommandScopeKind.View,
+        GetType());
 
     protected NavigationController Navigation => Context.Get<NavigationController>();
 
@@ -111,7 +120,10 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     protected Shortcuts ActivationShortcuts => activationShortcuts ??= new Shortcuts(
         Root,
         ActivationLifetime ?? throw new InvalidOperationException("Activation shortcuts are only available while the view is active."),
-        Gtk.ShortcutScope.Managed);
+        Gtk.ShortcutScope.Managed,
+        Commands,
+        CommandScopeKind.Activation,
+        GetType());
 
     BindingScope IBindingHost.BindingScope => Bindings;
 
@@ -265,6 +277,22 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     protected IDisposable BindMenuItems<T>(Gtk.MenuButton button, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
         Bindings.BindMenuItems(button, items, buildItem);
 
+    protected IDisposable? SyncMenuAccelerators(Gio.Menu menu)
+    {
+        ArgumentNullException.ThrowIfNull(menu);
+        return Commands is { } registry
+            ? NativeMenu.SyncAccelerators(menu, registry, Lifetime, Context.Dispatcher)
+            : null;
+    }
+
+    protected IDisposable? SyncMenuAccelerators(Gtk.MenuButton button)
+    {
+        ArgumentNullException.ThrowIfNull(button);
+        return Commands is { } registry
+            ? NativeMenu.SyncAccelerators(button, registry, Lifetime, Context.Dispatcher)
+            : null;
+    }
+
     protected IDisposable BindSensitivity<T>(
         Gtk.Widget widget,
         string actionName,
@@ -282,8 +310,8 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     protected ActionScope ItemActions(string prefix = "item")
     {
         if (ItemContext is { } itemContext)
-            return itemContext.Actions(prefix);
-        return ActionScope.ForWidget(Root, prefix, BindingLifetime, Context.Dispatcher);
+            return itemContext.Actions(prefix, Commands, GetType());
+        return ActionScope.ForWidget(Root, prefix, BindingLifetime, Context.Dispatcher, Commands, GetType());
     }
 
     protected ValueTask ReplaceBindingLifetimeAsync()

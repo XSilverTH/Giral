@@ -33,6 +33,7 @@ internal static class ActionGeneration
         public List<string> ItemViewBindings { get; } = [];
         public List<string> ViewShortcuts { get; } = [];
         public List<string> ActivationShortcuts { get; } = [];
+        public List<string> CatalogRegistrations { get; } = [];
     }
 
     private sealed class BlueprintActionRef
@@ -723,14 +724,41 @@ internal static class ActionGeneration
         var detailed = $"{prefix}.{actionName}";
 
         var actionAttr = member.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == ActionAttrName);
-        if (GetNamedString(actionAttr, "Shortcut") is { Length: > 0 } trigger)
+        var actionShortcut = GetNamedString(actionAttr, "Shortcut");
+        var actionTitle = GetNamedString(actionAttr, "Title");
+        var actionDesc = GetNamedString(actionAttr, "Description");
+        var actionCat = GetNamedString(actionAttr, "Category");
+        var actionCatOrder = GetNamedInt(actionAttr, "CategoryOrder") ?? 0;
+        var actionOrder = GetNamedInt(actionAttr, "Order") ?? 0;
+        var actionShortcutId = GetNamedString(actionAttr, "ShortcutId");
+        var actionRemappable = GetNamedBool(actionAttr, "Remappable") ?? true;
+        var actionVisible = GetNamedBool(actionAttr, "VisibleInOverview") ?? true;
+        var actionContextGroup = GetNamedString(actionAttr, "ContextGroup");
+        var actionActiveOnly = GetNamedBool(actionAttr, "ActiveOnly") == true;
+        var actionAllowWhenEditing = GetNamedBool(actionAttr, "AllowWhenEditing") == true;
+        var actionAllowBareKeys = GetNamedBool(actionAttr, "AllowBareKeys") == true;
+        var actionEditingPolicyInt = actionAllowWhenEditing ? 2 : (GetNamedInt(actionAttr, "EditingPolicy") ?? 0);
+
+        if (actionShortcut is { Length: > 0 } trigger)
         {
-            var activeOnly = GetNamedBool(actionAttr, "ActiveOnly") == true;
-            var allowWhenEditing = GetNamedBool(actionAttr, "AllowWhenEditing") == true;
-            var allowBareKeys = GetNamedBool(actionAttr, "AllowBareKeys") == true;
-            var scopeInt = activeOnly ? 1 : 0; // Managed = 1, Local = 0
-            if (!TryAddShortcut(context, GetLocation(member, view), trigger, detailed, detailed, activeOnly, allowWhenEditing, allowBareKeys, scopeInt, plan, viewShortcutKeys, activeShortcutKeys))
+            var key = string.IsNullOrWhiteSpace(actionShortcutId) ? detailed : actionShortcutId!.Trim();
+            var scopeInt = actionActiveOnly ? 1 : 0; // Managed = 1, Local = 0
+            var metaExpr = BuildMetadataExpr(
+                key, actionTitle, actionDesc, actionCat, actionCatOrder, actionOrder,
+                trigger, actionRemappable, actionVisible, actionAllowBareKeys,
+                actionEditingPolicyInt, scopeInt, actionActiveOnly, actionContextGroup);
+            if (!TryAddShortcut(context, view, GetLocation(member, view), trigger, detailed, key, actionActiveOnly, actionAllowBareKeys, actionEditingPolicyInt, scopeInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys))
                 success = false;
+        }
+        else if (actionAttr is not null && (actionTitle is not null || actionDesc is not null || actionCat is not null || actionShortcutId is not null || !actionVisible || !actionRemappable || actionContextGroup is not null))
+        {
+            var key = string.IsNullOrWhiteSpace(actionShortcutId) ? detailed : actionShortcutId!.Trim();
+            var scopeInt = actionActiveOnly ? 1 : 0;
+            var metaExpr = BuildMetadataExpr(
+                key, actionTitle, actionDesc, actionCat, actionCatOrder, actionOrder,
+                defaultShortcut: null, actionRemappable, actionVisible, actionAllowBareKeys,
+                actionEditingPolicyInt, scopeInt, actionActiveOnly, actionContextGroup);
+            EmitCatalogRegistration(plan, view, detailed, prefix, actionActiveOnly, metaExpr);
         }
 
         foreach (var attr in member.GetAttributes().Where(a => a.AttributeClass?.ToDisplayString() == ShortcutAttrName))
@@ -742,6 +770,7 @@ internal static class ActionGeneration
             var activeOnly = GetNamedBool(attr, "ActiveOnly") == true;
             var allowWhenEditing = GetNamedBool(attr, "AllowWhenEditing") == true;
             var allowBareKeys = GetNamedBool(attr, "AllowBareKeys") == true;
+            var editingPolicyInt = allowWhenEditing ? 2 : (GetNamedInt(attr, "EditingPolicy") ?? 0);
             var scopeInt = GetNamedInt(attr, "Scope") ?? (activeOnly ? 1 : 0);
             if (string.IsNullOrWhiteSpace(scTrigger))
             {
@@ -750,7 +779,22 @@ internal static class ActionGeneration
                 success = false;
                 continue;
             }
-            if (!TryAddShortcut(context, GetLocation(member, view), scTrigger!, targetAction, key, activeOnly, allowWhenEditing, allowBareKeys, scopeInt, plan, viewShortcutKeys, activeShortcutKeys))
+            var metaExpr = BuildMetadataExpr(
+                key,
+                GetNamedString(attr, "Title") ?? actionTitle,
+                GetNamedString(attr, "Description") ?? actionDesc,
+                GetNamedString(attr, "Category") ?? actionCat,
+                GetNamedInt(attr, "CategoryOrder") ?? actionCatOrder,
+                GetNamedInt(attr, "Order") ?? actionOrder,
+                scTrigger!,
+                GetNamedBool(attr, "Remappable") ?? actionRemappable,
+                GetNamedBool(attr, "VisibleInOverview") ?? actionVisible,
+                allowBareKeys,
+                editingPolicyInt,
+                scopeInt,
+                activeOnly,
+                GetNamedString(attr, "ContextGroup") ?? actionContextGroup);
+            if (!TryAddShortcut(context, view, GetLocation(member, view), scTrigger!, targetAction, key, activeOnly, allowBareKeys, editingPolicyInt, scopeInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys))
                 success = false;
         }
 
@@ -780,28 +824,53 @@ internal static class ActionGeneration
         var activeOnly = GetNamedBool(attr, "ActiveOnly") == true;
         var allowWhenEditing = GetNamedBool(attr, "AllowWhenEditing") == true;
         var allowBareKeys = GetNamedBool(attr, "AllowBareKeys") == true;
+        var editingPolicyInt = allowWhenEditing ? 2 : (GetNamedInt(attr, "EditingPolicy") ?? 0);
         var scopeInt = GetNamedInt(attr, "Scope") ?? (activeOnly ? 1 : 0);
-        return TryAddShortcut(context, location, trigger!, action!, key, activeOnly, allowWhenEditing, allowBareKeys, scopeInt, plan, viewShortcutKeys, activeShortcutKeys);
+        var metaExpr = BuildMetadataExpr(
+            key,
+            GetNamedString(attr, "Title"),
+            GetNamedString(attr, "Description"),
+            GetNamedString(attr, "Category"),
+            GetNamedInt(attr, "CategoryOrder") ?? 0,
+            GetNamedInt(attr, "Order") ?? 0,
+            trigger!,
+            GetNamedBool(attr, "Remappable") ?? true,
+            GetNamedBool(attr, "VisibleInOverview") ?? true,
+            allowBareKeys,
+            editingPolicyInt,
+            scopeInt,
+            activeOnly,
+            GetNamedString(attr, "ContextGroup"));
+        return TryAddShortcut(context, view, location, trigger!, action!, key, activeOnly, allowBareKeys, editingPolicyInt, scopeInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys);
     }
 
     private static bool TryAddShortcut(
         SourceProductionContext context,
+        INamedTypeSymbol view,
         Location location,
         string trigger,
         string detailedAction,
         string key,
         bool activeOnly,
-        bool allowWhenEditing,
         bool allowBareKeys,
+        int editingPolicyInt,
         int scopeInt,
+        string metadataExpr,
         Plan plan,
         HashSet<string> viewKeys,
         HashSet<string> activeKeys)
     {
-        if (!allowBareKeys && IsBareAlphanumeric(trigger))
+        if (HasMalformedTriggerSegment(trigger))
         {
             context.ReportDiagnostic(Diagnostic.Create(InvalidShortcut, location,
-                $"Shortcut trigger '{trigger}' must include a modifier (or set AllowBareKeys = true for playback shortcuts)."));
+                $"Shortcut trigger '{trigger}' contains an empty or malformed alternative segment."));
+            return false;
+        }
+
+        if (!allowBareKeys && HasDisallowedBareAlternative(trigger))
+        {
+            context.ReportDiagnostic(Diagnostic.Create(InvalidShortcut, location,
+                $"Shortcut trigger '{trigger}' must include a non-Shift modifier on every printable alternative (or set AllowBareKeys = true for playback shortcuts)."));
             return false;
         }
 
@@ -809,17 +878,77 @@ internal static class ActionGeneration
         if (!usedKeys.Add(key))
             key = $"{key}#{usedKeys.Count.ToString(CultureInfo.InvariantCulture)}";
 
-        var editingPolicy = allowWhenEditing
-            ? "global::Giral.ShortcutEditingPolicy.AllowWhenEditing"
-            : allowBareKeys
-                ? "global::Giral.ShortcutEditingPolicy.IgnoreWhenEditing"
-                : "global::Giral.ShortcutEditingPolicy.Auto";
+        var editingPolicy = $"(global::Giral.ShortcutEditingPolicy){editingPolicyInt.ToString(CultureInfo.InvariantCulture)}";
         var scopeExpr = $"(global::Gtk.ShortcutScope){scopeInt.ToString(CultureInfo.InvariantCulture)}";
         var optionsExpr = $"new global::Giral.ShortcutOptions({scopeExpr}, {(allowBareKeys ? "true" : "false")}, {editingPolicy})";
         var targetList = activeOnly ? plan.ActivationShortcuts : plan.ViewShortcuts;
         var hostExpr = activeOnly ? "ActivationShortcuts" : "ViewShortcuts";
-        targetList.Add($"{hostExpr}.Set({Literal(key)}, {Literal(trigger)}, {Literal(detailedAction)}, {optionsExpr});");
+        targetList.Add($"{hostExpr}.Set({Literal(key)}, {Literal(trigger)}, {Literal(detailedAction)}, {optionsExpr}, {metadataExpr});");
+
+        var dot = detailedAction.IndexOf('.');
+        var actionPrefix = dot > 0 ? detailedAction.Substring(0, dot) : "view";
+        EmitCatalogRegistration(plan, view, detailedAction, actionPrefix, activeOnly, metadataExpr);
         return true;
+    }
+
+    private static void EmitCatalogRegistration(
+        Plan plan,
+        INamedTypeSymbol view,
+        string detailedAction,
+        string prefix,
+        bool activeOnly,
+        string metadataExpr)
+    {
+        if (view.IsAbstract || view.IsStatic)
+            return;
+        var scopeKindExpr = activeOnly
+            ? "global::Giral.CommandScopeKind.Activation"
+            : prefix switch
+            {
+                "app" => "global::Giral.CommandScopeKind.Application",
+                "win" => "global::Giral.CommandScopeKind.Window",
+                "view" => "global::Giral.CommandScopeKind.View",
+                "item" => "global::Giral.CommandScopeKind.Item",
+                _ => "global::Giral.CommandScopeKind.Custom"
+            };
+        var ownerTypeExpr = $"typeof({view.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})";
+        plan.CatalogRegistrations.Add(
+            $"global::Giral.CommandCatalog.Register({Literal(detailedAction)}, {metadataExpr}, {scopeKindExpr}, {ownerTypeExpr});");
+    }
+
+    private static string BuildMetadataExpr(
+        string id,
+        string? title,
+        string? description,
+        string? category,
+        int categoryOrder,
+        int order,
+        string? defaultShortcut,
+        bool remappable,
+        bool visibleInOverview,
+        bool allowBareKeys,
+        int editingPolicyInt,
+        int scopeInt,
+        bool activeOnly,
+        string? contextGroup)
+    {
+        var sb = new StringBuilder();
+        sb.Append("new global::Giral.CommandMetadata { Id = ").Append(Literal(id));
+        if (title is not null) sb.Append(", Title = ").Append(Literal(title));
+        if (description is not null) sb.Append(", Description = ").Append(Literal(description));
+        if (category is not null) sb.Append(", Category = ").Append(Literal(category));
+        if (categoryOrder != 0) sb.Append(", CategoryOrder = ").Append(categoryOrder.ToString(CultureInfo.InvariantCulture));
+        if (order != 0) sb.Append(", Order = ").Append(order.ToString(CultureInfo.InvariantCulture));
+        if (defaultShortcut is not null) sb.Append(", DefaultShortcut = ").Append(Literal(defaultShortcut));
+        if (!remappable) sb.Append(", Remappable = false");
+        if (!visibleInOverview) sb.Append(", VisibleInOverview = false");
+        if (allowBareKeys) sb.Append(", AllowBareKeys = true");
+        if (editingPolicyInt != 0) sb.Append(", EditingPolicy = (global::Giral.ShortcutEditingPolicy)").Append(editingPolicyInt.ToString(CultureInfo.InvariantCulture));
+        if (scopeInt != 0) sb.Append(", ShortcutScope = (global::Gtk.ShortcutScope)").Append(scopeInt.ToString(CultureInfo.InvariantCulture));
+        if (activeOnly) sb.Append(", ActiveOnly = true");
+        if (contextGroup is not null) sb.Append(", ContextGroup = ").Append(Literal(contextGroup));
+        sb.Append(" }");
+        return sb.ToString();
     }
 
     private static void AddRegistration(Plan plan, bool isViewModel, string prefix, string statement)
@@ -1280,17 +1409,95 @@ internal static class ActionGeneration
     private static Location GetLocation(ISymbol symbol, INamedTypeSymbol fallback) =>
         symbol.Locations.FirstOrDefault(l => l.IsInSource) ?? fallback.Locations.FirstOrDefault() ?? Location.None;
 
-    private static bool IsBareAlphanumeric(string trigger)
+    private static bool HasMalformedTriggerSegment(string trigger)
     {
-        var value = trigger.Trim();
-        if (value.Length == 0)
-            return false;
-        if ((value[0] == 'F' || value[0] == 'f') && value.Length is >= 2 and <= 3 &&
-            int.TryParse(value.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var num) &&
-            num is >= 1 and <= 24)
-            return false;
-        return value.All(char.IsLetterOrDigit);
+        if (string.IsNullOrWhiteSpace(trigger))
+            return true;
+        foreach (var part in trigger.Trim().Split('|'))
+        {
+            if (string.IsNullOrWhiteSpace(part))
+                return true;
+        }
+        return false;
     }
+
+    private static bool HasDisallowedBareAlternative(string trigger)
+    {
+        foreach (var rawPart in trigger.Trim().Split('|'))
+        {
+            var part = rawPart.Trim();
+            if (part.Length == 0 || string.Equals(part, "never", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var hasNonShiftMod = false;
+            var pos = 0;
+            while (pos < part.Length && part[pos] == '<')
+            {
+                var close = part.IndexOf('>', pos + 1);
+                if (close < 0)
+                    break;
+                var mod = part.Substring(pos + 1, close - pos - 1);
+                if (!string.Equals(mod, "Shift", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(mod, "Release", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasNonShiftMod = true;
+                }
+                pos = close + 1;
+            }
+
+            if (hasNonShiftMod)
+                continue;
+
+            var keyToken = part.Substring(pos).Trim();
+            if (keyToken.Length == 0)
+                continue;
+            if (IsFunctionKeyToken(keyToken) || IsNonPrintableNavigationOrMediaKey(keyToken))
+                continue;
+
+            // Single character alphanumeric, space, or printable punctuation without non-Shift modifier
+            if (keyToken.Length == 1 && !char.IsControl(keyToken[0]))
+                return true;
+            if (string.Equals(keyToken, "space", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "plus", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "minus", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "equal", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "slash", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "backslash", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "question", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "comma", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "period", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "bracketleft", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "bracketright", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "less", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "greater", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "exclam", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "colon", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "semicolon", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "apostrophe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "quotedbl", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "grave", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(keyToken, "asciitilde", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsFunctionKeyToken(string token) =>
+        (token[0] == 'F' || token[0] == 'f') &&
+        token.Length is >= 2 and <= 3 &&
+        int.TryParse(token.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var num) &&
+        num is >= 1 and <= 35;
+
+    private static bool IsNonPrintableNavigationOrMediaKey(string token) =>
+        token.StartsWith("XF86", StringComparison.OrdinalIgnoreCase) ||
+        token.StartsWith("Audio", StringComparison.OrdinalIgnoreCase) ||
+        token.StartsWith("KP_", StringComparison.OrdinalIgnoreCase) ||
+        token is "Left" or "Right" or "Up" or "Down" or
+            "Home" or "End" or "Page_Up" or "Page_Down" or "Prior" or "Next" or
+            "Escape" or "Return" or "Tab" or "ISO_Left_Tab" or "BackSpace" or "Delete" or "Insert" or
+            "Menu" or "Pause" or "Print" or "Help";
 
     private static string ToKebabCase(string name)
     {

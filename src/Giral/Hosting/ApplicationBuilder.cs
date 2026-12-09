@@ -37,7 +37,9 @@ public sealed class ApplicationBuilder
     internal Func<ViewContext, CancellationToken, Task>? Startup { get; private set; }
     internal Func<ViewContext, Task>? Shutdown { get; private set; }
     internal Action<ActionScope, ViewContext>? ActionConfigurator { get; private set; }
+    internal Action<CommandRegistry, ViewContext>? CommandConfigurator { get; private set; }
     internal Action<RunningApplication>? AcceleratorConfigurator { get; private set; }
+    internal Func<IServiceProvider, IShortcutOverrideStore?>? ShortcutOverrideStoreFactory { get; private set; }
     internal ErrorHandlingBuilder ErrorHandling => errorHandling;
     internal Gio.ApplicationFlags Flags { get; private set; }
 
@@ -259,6 +261,38 @@ public sealed class ApplicationBuilder
         ArgumentNullException.ThrowIfNull(configure);
         ActionConfigurator += (actions, _) => configure(actions);
         return this;
+    }
+
+    /// <summary>Configures command metadata and defaults in the application's <see cref="CommandRegistry"/>.</summary>
+    public ApplicationBuilder ConfigureCommands(Action<CommandRegistry, ViewContext> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        CommandConfigurator += configure;
+        return this;
+    }
+
+    /// <summary>Configures command metadata and defaults in the application's <see cref="CommandRegistry"/>.</summary>
+    public ApplicationBuilder ConfigureCommands(Action<CommandRegistry> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        CommandConfigurator += (commands, _) => configure(commands);
+        return this;
+    }
+
+    /// <summary>Configures persistent user shortcut override storage for the application's <see cref="CommandRegistry"/>.</summary>
+    public ApplicationBuilder UseShortcutOverrides(IShortcutOverrideStore store)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        Services.AddSingleton(store);
+        ShortcutOverrideStoreFactory = _ => store;
+        return this;
+    }
+
+    /// <summary>Configures JSON-backed user shortcut override persistence at <paramref name="filePath"/>.</summary>
+    public ApplicationBuilder UseShortcutOverrides(string filePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        return UseShortcutOverrides(new JsonShortcutOverrideStore(filePath));
     }
 
     /// <summary>Configures application-wide keyboard accelerators once the primary application starts.</summary>

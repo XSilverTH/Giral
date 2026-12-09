@@ -35,7 +35,18 @@ builder.UseMainWindow<MainWindow>()
     })
     .ConfigureActions(static actions =>
     {
-        actions.Add("app-ping", static () => Console.WriteLine("app: ping"), shortcut: "<Control><Shift>p");
+        actions.Add(
+            "app-ping",
+            static () => Console.WriteLine("app: ping"),
+            shortcut: "<Control><Shift>p",
+            metadata: new CommandMetadata
+            {
+                Title = "Application Ping",
+                Description = "Trigger an application-wide diagnostic ping",
+                Category = "General",
+                CategoryOrder = 0,
+                Order = 10
+            });
     })
     .UseCommandLine(RouteCommand);
 return builder.Build().Run();
@@ -108,7 +119,13 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
             StartQuitWhileRetiring(quitApp);
     }
 
-    [Action("view.preview", Shortcut = "<Alt>p")]
+    [Action(
+        "view.preview",
+        Title = "Refresh Preview",
+        Description = "Recompute the asynchronous preview label",
+        Category = "General",
+        Order = 20,
+        Shortcut = "<Alt>p")]
     private async Task PreviewAsync(CancellationToken cancellationToken)
     {
         var query = ViewModel.Query;
@@ -116,6 +133,15 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
         if (!cancellationToken.IsCancellationRequested)
             GalleryStatus.SetLabel(Strings.Gallery.Status.ActionPreview(query));
     }
+
+    [Action(
+        "win.shortcuts",
+        Title = "Keyboard Shortcuts",
+        Description = "Open the native Libadwaita shortcuts overview",
+        Category = "General",
+        Order = 30,
+        Shortcut = "<Control>question")]
+    private void ShowShortcuts() => Root.PresentShortcutsDialog(Context);
 
     [Action("view.apply-preset", CanExecute = nameof(CanApplyPreset))]
     private void ApplyPreset(string preset)

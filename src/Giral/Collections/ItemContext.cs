@@ -60,7 +60,10 @@ public sealed class ItemContext : INotifyPropertyChanged, IDisposable
     public event PropertyChangedEventHandler? PropertyChanged;
 
     /// <summary>Gets or creates a per-bind <see cref="ActionScope"/> attached to the item root widget.</summary>
-    public ActionScope Actions(string prefix = "item")
+    public ActionScope Actions(string prefix = "item") =>
+        Actions(prefix, registry: null, ownerType: null);
+
+    internal ActionScope Actions(string prefix, CommandRegistry? registry, Type? ownerType)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
         ObjectDisposedException.ThrowIf(disposed, this);
@@ -72,7 +75,7 @@ public sealed class ItemContext : INotifyPropertyChanged, IDisposable
         if (actionScopes.TryGetValue(prefix, out var existing))
             return existing;
 
-        var scope = ActionScope.ForWidget(rootWidget, prefix, bindLifetime, dispatcher);
+        var scope = ActionScope.ForWidget(rootWidget, prefix, bindLifetime, dispatcher, registry, ownerType);
         actionScopes.Add(prefix, scope);
         return scope;
     }
