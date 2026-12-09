@@ -43,9 +43,22 @@ internal static class Program
             var generators = LoadGenerators();
             var baseReferences = GetBaseReferences();
 
-            var controlsResult = TestControlsDesignTime(repoRoot, generators, baseReferences);
-            var galleryResult = TestGalleryDesignTime(repoRoot, generators, baseReferences, controlsResult.CompilationReference);
+            var controlsSubclasses = args.Length == 5
+                ? Path.GetFullPath(args[3])
+                : args.Length == 3
+                    ? Path.GetFullPath(Path.Combine(args[1], "..", "..", "giral-native", "NativeSubclasses.g.cs"))
+                    : Path.Combine(repoRoot, "samples", "Giral.Controls", "obj", "Debug", "net10.0", "giral-native", "NativeSubclasses.g.cs");
+            var gallerySubclasses = args.Length == 5
+                ? Path.GetFullPath(args[4])
+                : args.Length == 3
+                    ? Path.GetFullPath(Path.Combine(args[2], "..", "..", "giral-native", "NativeSubclasses.g.cs"))
+                    : Path.Combine(repoRoot, "samples", "Giral.Gallery", "obj", "Debug", "net10.0", "giral-native", "NativeSubclasses.g.cs");
 
+            TestCleanCheckoutDesignTime(repoRoot, generators, baseReferences);
+            var controlsResult = TestControlsDesignTime(repoRoot, generators, baseReferences, controlsSubclasses);
+            var galleryResult = TestGalleryDesignTime(repoRoot, generators, baseReferences, controlsResult.CompilationReference, gallerySubclasses);
+
+            TestPreBuildHybridSafety(generators, baseReferences);
             TestIncrementalLocalizationEdits(generators, baseReferences);
             TestIncrementalBlueprintEdits(generators, baseReferences);
             TestIncrementalComposableViewAndHostEdits(generators, baseReferences);
@@ -54,7 +67,7 @@ internal static class Program
             TestMidEditMalformedBlueprintRecovery(generators, baseReferences);
             TestCustomNativeNamespaceAndLogicalPathMetadata(generators, baseReferences);
 
-            if (args.Length == 3 && string.Equals(args[0], "--parity", StringComparison.Ordinal))
+            if ((args.Length == 3 || args.Length == 5) && string.Equals(args[0], "--parity", StringComparison.Ordinal))
             {
                 VerifyParity(
                     Path.Combine(repoRoot, "samples", "Giral.Controls"),
@@ -74,7 +87,7 @@ internal static class Program
             }
             else if (args.Length != 0)
             {
-                Console.Error.WriteLine("Usage: Giral.IdeTests [--parity <controlsMetadataDir> <galleryMetadataDir>]");
+                Console.Error.WriteLine("Usage: Giral.IdeTests [--parity <controlsMetadataDir> <galleryMetadataDir> [<controlsSubclassesFile> <gallerySubclassesFile>]]");
                 return 2;
             }
 
@@ -93,16 +106,54 @@ internal static class Program
         MetadataReference CompilationReference,
         AnalyzerConfigOptionsProvider OptionsProvider);
 
-    private static ProjectSimulationResult TestControlsDesignTime(
+    private static void TestCleanCheckoutDesignTime(
         string repoRoot,
         ImmutableArray<ISourceGenerator> generators,
         ImmutableArray<MetadataReference> baseReferences)
     {
+        var helloDir = Path.Combine(repoRoot, "samples", "Giral.Hello");
+        var helloComp = CreateCompilation(
+            "Giral.Hello",
+            OutputKind.ConsoleApplication,
+            LoadSyntaxTrees(helloDir),
+            baseReferences);
+        var helloOptions = new TestOptionsProvider(CreateGlobalOptions(helloDir, "/giral/Giral.Hello", designTime: true));
+        var (_, helloOut, helloDiag) = RunGenerators(helloComp, generators, LoadAdditionalTexts(helloDir, true, true), helloOptions);
+        AssertNoErrors("Giral.Hello clean-checkout DTB", helloOut, helloDiag);
+        var helloWin = RequireType(helloOut, "HelloWindow");
+        AssertHasMember(helloWin, "BindBlueprint");
+        RequireType(helloOut, "Giral.Generated.BlueprintInventory");
+        AssertDelegatedToGirCore(helloOut);
+
+        var locDir = Path.Combine(repoRoot, "tests", "Giral.LocalizationTests");
+        var sharedPoCatalog = Path.Combine(repoRoot, "src", "Giral.Build", "PoCatalog.cs");
+        var locTrees = LoadSyntaxTrees(locDir).Concat([ParseTree(File.ReadAllText(sharedPoCatalog), sharedPoCatalog)]).ToArray();
+        var locComp = CreateCompilation("Giral.LocalizationTests", OutputKind.ConsoleApplication, locTrees, baseReferences);
+        var locOptions = new TestOptionsProvider(CreateGlobalOptions(locDir, "/giral/Giral.LocalizationTests", designTime: true));
+        var (_, locOut, locDiag) = RunGenerators(locComp, generators, LoadAdditionalTexts(locDir, true, true), locOptions);
+        AssertNoErrors("Giral.LocalizationTests clean-checkout DTB", locOut, locDiag);
+        var stringsApp = RequireType(locOut, "Giral.Strings+App");
+        AssertHasMember(stringsApp, "Title");
+        AssertDelegatedToGirCore(locOut);
+
+        Console.WriteLine("  [pass] Clean-checkout DTB (0 obj files) for Giral.Hello and Giral.LocalizationTests");
+    }
+
+    private static ProjectSimulationResult TestControlsDesignTime(
+        string repoRoot,
+        ImmutableArray<ISourceGenerator> generators,
+        ImmutableArray<MetadataReference> baseReferences,
+        string controlsSubclassesPath)
+    {
+        Require(File.Exists(controlsSubclassesPath), $"Expected NativeSubclasses.g.cs at '{controlsSubclassesPath}'. Run dotnet build on Giral.Controls first.");
         var controlsDir = Path.Combine(repoRoot, "samples", "Giral.Controls");
+        var trees = LoadSyntaxTrees(controlsDir)
+            .Concat([ParseTree(File.ReadAllText(controlsSubclassesPath), controlsSubclassesPath)])
+            .ToArray();
         var compilation = CreateCompilation(
             "Giral.Controls",
             OutputKind.DynamicallyLinkedLibrary,
-            LoadSyntaxTrees(controlsDir),
+            trees,
             baseReferences);
 
         var additionalTexts = LoadAdditionalTexts(controlsDir, includeBlueprints: true, includeLocalization: true);
@@ -114,6 +165,12 @@ internal static class Program
 
         var (_, outputCompilation, diagnostics) = RunGenerators(compilation, generators, additionalTexts, options);
         AssertNoErrors("Giral.Controls DTB", outputCompilation, diagnostics);
+        AssertDelegatedToGirCore(
+            outputCompilation,
+            "Giral.Controls.Badge",
+            "Giral.Controls.FeaturedBadge",
+            "Giral.Controls.NativeHostCard",
+            "Giral.Generated.GiralControls.RemoteStatusPanelHost");
 
         var badge = RequireType(outputCompilation, "Giral.Controls.Badge");
         AssertHasMember(badge, "Caption");
@@ -131,7 +188,7 @@ internal static class Program
         AssertHasNativeTypeExport(outputCompilation, "GiralControls", "RemoteStatusPanel", Giral.Internal.GiralNativeTypeKind.ViewHost);
 
         var metadataReference = outputCompilation.ToMetadataReference();
-        Console.WriteLine("  [pass] Giral.Controls design-time Roslyn simulation (0 obj files)");
+        Console.WriteLine("  [pass] Giral.Controls hybrid DTB (NativeSubclasses.g.cs + Gir.Core Subclass.g.cs + live .blp)");
         return new ProjectSimulationResult(outputCompilation, metadataReference, options);
     }
 
@@ -139,13 +196,18 @@ internal static class Program
         string repoRoot,
         ImmutableArray<ISourceGenerator> generators,
         ImmutableArray<MetadataReference> baseReferences,
-        MetadataReference controlsReference)
+        MetadataReference controlsReference,
+        string gallerySubclassesPath)
     {
+        Require(File.Exists(gallerySubclassesPath), $"Expected NativeSubclasses.g.cs at '{gallerySubclassesPath}'. Run dotnet build on Giral.Gallery first.");
         var galleryDir = Path.Combine(repoRoot, "samples", "Giral.Gallery");
+        var trees = LoadSyntaxTrees(galleryDir)
+            .Concat([ParseTree(File.ReadAllText(gallerySubclassesPath), gallerySubclassesPath)])
+            .ToArray();
         var compilation = CreateCompilation(
             "Giral.Gallery",
             OutputKind.ConsoleApplication,
-            LoadSyntaxTrees(galleryDir),
+            trees,
             baseReferences.Add(controlsReference));
 
         var additionalTexts = LoadAdditionalTexts(galleryDir, includeBlueprints: true, includeLocalization: true);
@@ -157,6 +219,12 @@ internal static class Program
 
         var (_, outputCompilation, diagnostics) = RunGenerators(compilation, generators, additionalTexts, options);
         AssertNoErrors("Giral.Gallery DTB", outputCompilation, diagnostics);
+        AssertDelegatedToGirCore(
+            outputCompilation,
+            "Giral.Generated.GalleryModels.FormProjection",
+            "Giral.Generated.GalleryModels.RecordCardFactoryFactory",
+            "Giral.Generated.GiralGallery.PlayerViewHost",
+            "Giral.Generated.GiralGallery.InspectorCardViewHost");
 
         var stringsStatus = RequireType(outputCompilation, "Giral.Strings+Gallery+Status");
         AssertHasMember(stringsStatus, "Ready");
@@ -184,8 +252,74 @@ internal static class Program
         AssertHasMember(showcaseWindow, "PlayerViewHost");
 
         RequireType(outputCompilation, "Giral.Generated.BlueprintInventory");
-        Console.WriteLine("  [pass] Giral.Gallery design-time Roslyn simulation with cross-assembly Giral.Controls");
+        Console.WriteLine("  [pass] Giral.Gallery hybrid DTB with cross-assembly Giral.Controls");
         return new ProjectSimulationResult(outputCompilation, outputCompilation.ToMetadataReference(), options);
+    }
+
+    private static void TestPreBuildHybridSafety(
+        ImmutableArray<ISourceGenerator> generators,
+        ImmutableArray<MetadataReference> baseReferences)
+    {
+        const string projectDir = "/virtual/prebuild-safety";
+        const string code = """
+            using Giral;
+
+            namespace SampleApp;
+
+            [ProjectModel("AppModels", "Settings")]
+            public sealed class SettingsModel
+            {
+                public string Title { get; set; } = "";
+            }
+
+            public sealed record CardItem(string Label);
+
+            [View(Composable = true)]
+            [TemplateFactory(NativeNamespace = "AppModels")]
+            public sealed partial class CardView(CardItem item) : View<Gtk.Box, CardItem>(item)
+            {
+            }
+            """;
+        const string cardBlp = """
+            using Gtk 4.0;
+            Gtk.Box {}
+            """;
+
+        const string subclasses = """
+            namespace Giral.Generated.AppModels
+            {
+                [global::GObject.Subclass<global::GObject.Object>("GiralAppModelsSettings")]
+                internal sealed unsafe partial class SettingsProjection : global::GObject.Object { }
+
+                [global::GObject.Subclass<global::Gtk.SignalListItemFactory>("GiralAppModelsCardViewFactory")]
+                public sealed partial class CardViewFactory : global::Gtk.SignalListItemFactory { }
+            }
+            namespace Giral.Generated.SampleApp
+            {
+                [global::GObject.Subclass<global::Giral.ViewHost>("GiralSampleAppCardView")]
+                public sealed partial class CardViewHost : global::Giral.ViewHost { }
+            }
+            """;
+
+        var blpText = new TestAdditionalText($"{projectDir}/CardView.blp", cardBlp);
+        var options = new TestOptionsProvider(CreateGlobalOptions(projectDir, "/giral/SampleApp", designTime: true));
+
+        // Before NativeSubclasses.g.cs exists, NativeTypesGenerator must not emit orphaned partial bodies.
+        var compBefore = CreateCompilation("SampleApp", OutputKind.DynamicallyLinkedLibrary, [ParseTree(code, $"{projectDir}/App.cs")], baseReferences);
+        var (_, outBefore, diagBefore) = RunGenerators(compBefore, generators, [blpText], options);
+        AssertNoErrors("Pre-build hybrid safety (no NativeSubclasses.g.cs)", outBefore, diagBefore);
+        AssertDelegatedToGirCore(outBefore);
+
+        // Once NativeSubclasses.g.cs exists, Gir.Core generates Subclass.g.cs and NativeTypesGenerator emits partial bodies.
+        var compAfter = compBefore.AddSyntaxTrees(ParseTree(subclasses, $"{projectDir}/obj/giral-native/NativeSubclasses.g.cs"));
+        var (_, outAfter, diagAfter) = RunGenerators(compAfter, generators, [blpText], options);
+        AssertNoErrors("Post-build hybrid completion", outAfter, diagAfter);
+        AssertDelegatedToGirCore(
+            outAfter,
+            "Giral.Generated.AppModels.SettingsProjection",
+            "Giral.Generated.AppModels.CardViewFactory",
+            "Giral.Generated.SampleApp.CardViewHost");
+        Console.WriteLine("  [pass] Pre-build hybrid safety skips missing prerequisites cleanly, then delegates to Gir.Core");
     }
 
     private static void TestIncrementalLocalizationEdits(
@@ -429,20 +563,31 @@ internal static class Program
         driver = driver.RunGeneratorsAndUpdateCompilation(comp1, out var out1, out var diag1);
         AssertNoErrors("Composable view v1", out1, diag1);
 
+        const string cardSubclasses = """
+            namespace Giral.Generated.SampleApp
+            {
+                [global::GObject.Subclass<global::Giral.ViewHost>("GiralSampleAppInfoCardView")]
+                public sealed partial class InfoCardViewHost : global::Giral.ViewHost { }
+            }
+            """;
+
         var comp2 = comp1
             .ReplaceSyntaxTree(comp1.SyntaxTrees.Last(), ParseTree(hostCsV2, $"{projectDir}/ShellWindow.cs"))
-            .AddSyntaxTrees(ParseTree(cardCs, $"{projectDir}/InfoCardView.cs"));
+            .AddSyntaxTrees(
+                ParseTree(cardCs, $"{projectDir}/InfoCardView.cs"),
+                ParseTree(cardSubclasses, $"{projectDir}/obj/giral-native/NativeSubclasses.g.cs"));
         driver = driver
             .ReplaceAdditionalText(shellBlp1, shellBlp2)
             .AddAdditionalTexts([cardBlpFile]);
         driver.RunGeneratorsAndUpdateCompilation(comp2, out var out2, out var diag2);
         AssertNoErrors("Composable view v2", out2, diag2);
+        AssertDelegatedToGirCore(out2, "Giral.Generated.SampleApp.InfoCardViewHost");
 
         var cardHost = RequireType(out2, "Giral.Generated.SampleApp.InfoCardViewHost");
         AssertHasMember(cardHost, "ViewModel");
         var shellWindow = RequireType(out2, "SampleApp.ShellWindow");
         AssertHasMember(shellWindow, "EmbeddedCard");
-        Console.WriteLine("  [pass] Newly added .blp + [View(Composable=true)] produces Host type immediately");
+        Console.WriteLine("  [pass] Composable view + NativeSubclasses.g.cs prerequisite updates Host ViewModel live");
     }
 
     private static void TestIncrementalProjectModelAndComponentEdits(
@@ -580,18 +725,28 @@ internal static class Program
             }
             """;
 
+        const string subclasses = """
+            namespace Giral.Generated.AppModels
+            {
+                [global::GObject.Subclass<global::GObject.Object>("GiralAppModelsSettings")]
+                internal sealed unsafe partial class SettingsProjection : global::GObject.Object { }
+            }
+            """;
+
         var tileFile1 = new TestAdditionalText($"{projectDir}/ToggleTile.blp", tileBlp);
         var viewFile1 = new TestAdditionalText($"{projectDir}/SettingsView.blp", viewBlpV1);
         var tileFile2 = new TestAdditionalText($"{projectDir}/ToggleTile.blp", tileBlpV2);
         var viewFile2 = new TestAdditionalText($"{projectDir}/SettingsView.blp", viewBlpV2);
         var options = new TestOptionsProvider(CreateGlobalOptions(projectDir, "/giral/SampleApp", designTime: true));
 
-        var comp1 = CreateCompilation("SampleApp", OutputKind.DynamicallyLinkedLibrary, [ParseTree(csV1, $"{projectDir}/All.cs")], baseReferences);
+        var allTree1 = ParseTree(csV1, $"{projectDir}/All.cs");
+        var subclassesTree = ParseTree(subclasses, $"{projectDir}/obj/giral-native/NativeSubclasses.g.cs");
+        var comp1 = CreateCompilation("SampleApp", OutputKind.DynamicallyLinkedLibrary, [allTree1, subclassesTree], baseReferences);
         GeneratorDriver driver = CSharpGeneratorDriver.Create(generators, [tileFile1, viewFile1], ParseOptions, options);
         driver = driver.RunGeneratorsAndUpdateCompilation(comp1, out var out1, out var diag1);
         AssertNoErrors("Model/Component v1", out1, diag1);
 
-        var comp2 = comp1.ReplaceSyntaxTree(comp1.SyntaxTrees.Last(), ParseTree(csV2, $"{projectDir}/All.cs"));
+        var comp2 = comp1.ReplaceSyntaxTree(allTree1, ParseTree(csV2, $"{projectDir}/All.cs"));
         driver = driver
             .ReplaceAdditionalText(tileFile1, tileFile2)
             .ReplaceAdditionalText(viewFile1, viewFile2);
@@ -788,10 +943,26 @@ internal static class Program
             }
         };
 
+        const string subclasses = """
+            namespace Giral.Generated.CustomNativeNs
+            {
+                [global::GObject.Subclass<global::Giral.ViewHost>("GiralCustomNativeNsLinkedWidgetView")]
+                public sealed partial class LinkedWidgetViewHost : global::Giral.ViewHost { }
+            }
+            """;
+
         var options = new TestOptionsProvider(globalOptions, perFileOptions);
-        var comp = CreateCompilation("SampleApp", OutputKind.DynamicallyLinkedLibrary, [ParseTree(code, $"{projectDir}/Custom.cs")], baseReferences);
+        var comp = CreateCompilation(
+            "SampleApp",
+            OutputKind.DynamicallyLinkedLibrary,
+            [
+                ParseTree(code, $"{projectDir}/Custom.cs"),
+                ParseTree(subclasses, $"{projectDir}/obj/giral-native/NativeSubclasses.g.cs")
+            ],
+            baseReferences);
         var (_, outComp, diag) = RunGenerators(comp, generators, [linkedViewText, consumerText, poAdditional], options);
         AssertNoErrors("Custom GiralNativeNamespace + GiralLogicalPath/Link", outComp, diag);
+        AssertDelegatedToGirCore(outComp, "Giral.Generated.CustomNativeNs.LinkedWidgetViewHost");
 
         RequireType(outComp, "Giral.Generated.CustomNativeNs.LinkedWidgetViewHost");
         var consumer = RequireType(outComp, "SampleApp.ConsumerView");
@@ -1099,6 +1270,42 @@ internal static class Program
         var driver = CSharpGeneratorDriver.Create(generators, additionalTexts, ParseOptions, optionsProvider);
         var updated = driver.RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out var generatorDiagnostics);
         return (updated, outputCompilation, generatorDiagnostics);
+    }
+
+    private static void AssertDelegatedToGirCore(Compilation compilation, params string[] expectedSubclassNames)
+    {
+        var forbiddenTokens = new[]
+        {
+            "SubclassRegistrar",
+            "InstanceCache",
+            "AddToggleRef",
+            "ObjectClassUnmanaged",
+            "RefSink",
+            "InstanceWrapper"
+        };
+
+        foreach (var tree in compilation.SyntaxTrees)
+        {
+            if (!tree.FilePath.EndsWith(".Giral.g.cs", StringComparison.Ordinal))
+                continue;
+
+            var text = tree.GetText().ToString();
+            foreach (var token in forbiddenTokens)
+            {
+                if (text.Contains(token, StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Giral.Generator output '{tree.FilePath}' unexpectedly contains Gir.Core subclass machinery '{token}'.");
+            }
+        }
+
+        foreach (var expected in expectedSubclassNames)
+        {
+            var expectedSuffix = expected + ".Subclass.g.cs";
+            var match = compilation.SyntaxTrees.FirstOrDefault(t =>
+                t.FilePath.Replace('\\', '/').EndsWith(expectedSuffix, StringComparison.Ordinal) &&
+                t.GetText().ToString().Contains("GirCore.GObject-2.0.Integration", StringComparison.Ordinal));
+            if (match is null)
+                throw new InvalidOperationException($"Expected Gir.Core GObject-2.0.Integration generated tree ending with '{expectedSuffix}'.");
+        }
     }
 
     private static void AssertNoErrors(

@@ -38,6 +38,7 @@ dotnet build "$repo/src/Giral.Generator/Giral.Generator.csproj" --no-restore >/d
 inspect_dtb() {
   local proj=$1
   local snapshot=$2
+  local allow_subclasses=${3:-0}
   local json_out="$work/dtb-raw.json"
   dotnet msbuild "$proj" -nologo -t:CoreCompile \
     -p:DesignTimeBuild=true \
@@ -51,13 +52,14 @@ inspect_dtb() {
     -getItem:AdditionalFiles \
     >"$json_out"
 
-  python3 - "$json_out" "$snapshot" <<'PY'
+  python3 - "$json_out" "$snapshot" "$allow_subclasses" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], 'r', encoding='utf-8') as f:
     raw = f.read()
 
+allow_subclasses = sys.argv[3] == "1"
 start = raw.find('{')
 if start < 0:
     raise SystemExit(f"Expected JSON output from dotnet msbuild -getItem, got:\n{raw}")
@@ -65,11 +67,9 @@ if start < 0:
 data = json.loads(raw[start:])
 items = data.get("Items", {})
 
-forbidden_fragments = (
+always_forbidden = (
     "/giral/",
-    "/giral-native/",
     "\\giral\\",
-    "\\giral-native\\",
     ".giral.xml",
     "Catalog.giral.po",
     "NativeModels.g.cs",
@@ -81,13 +81,19 @@ forbidden_fragments = (
 def normalize(path: str) -> str:
     return path.replace("\\", "/")
 
+def check_forbidden(fp: str, ident: str, is_compile: bool) -> None:
+    for bad in always_forbidden:
+        if bad in fp or bad in ident:
+            raise SystemExit(f"Forbidden obj artifact in design-time item: {fp} ({ident})")
+    if "/giral-native/" in fp or "\\giral-native\\" in fp or "NativeSubclasses.g.cs" in fp:
+        if not (is_compile and allow_subclasses and fp.endswith("/giral-native/NativeSubclasses.g.cs")):
+            raise SystemExit(f"Unexpected giral-native artifact in design-time item: {fp} ({ident})")
+
 lines = []
 for compile_item in items.get("Compile", []):
     fp = normalize(compile_item.get("FullPath", ""))
     ident = normalize(compile_item.get("Identity", ""))
-    for bad in forbidden_fragments:
-        if bad in fp or bad in ident:
-            raise SystemExit(f"Forbidden obj artifact in design-time Compile: {fp} ({ident})")
+    check_forbidden(fp, ident, True)
     lines.append(f"Compile\t{ident}\t{fp}")
 
 for add_item in items.get("AdditionalFiles", []):
@@ -96,9 +102,7 @@ for add_item in items.get("AdditionalFiles", []):
     kind = add_item.get("GiralSourceKind", "")
     logical = normalize(add_item.get("GiralLogicalPath", ""))
     link = normalize(add_item.get("Link", ""))
-    for bad in forbidden_fragments:
-        if bad in fp or bad in ident:
-            raise SystemExit(f"Forbidden obj artifact in design-time AdditionalFiles: {fp} ({ident})")
+    check_forbidden(fp, ident, False)
     lines.append(f"AdditionalFiles\t{ident}\t{fp}\tkind={kind}\tlogical={logical}\tlink={link}")
 
 lines.sort()
@@ -130,7 +134,7 @@ grep -q $'^AdditionalFiles\tLocales/en\.po\t.*\tkind=Localization\t' "$work/snap
 grep -q $'^AdditionalFiles\tLocales/ja\.po\t.*\tkind=Localization\t' "$work/snapshots/before_2.txt"
 grep -q $'^AdditionalFiles\tLocales/en\.po\t.*\tkind=Localization\t' "$work/snapshots/before_3.txt"
 
-# Full build should not change DTB items compared to pre-build state.
+# Full build leaves AdditionalFiles identical and adds only NativeSubclasses.g.cs where native subclasses exist.
 dotnet build "$repo/Giral.slnx" --no-restore >/dev/null
 dotnet build "$repo/tests/Giral.LocalizationTests/Giral.LocalizationTests.csproj" --no-restore >/dev/null
 
@@ -138,8 +142,29 @@ for i in "${!projects[@]}"; do
   proj="$repo/${projects[$i]}"
   before="$work/snapshots/before_$i.txt"
   after_build="$work/snapshots/after_build_$i.txt"
-  inspect_dtb "$proj" "$after_build"
-  diff -u "$before" "$after_build"
+  if [[ "$i" == "1" || "$i" == "2" ]]; then
+    inspect_dtb "$proj" "$after_build" 1
+    grep -E $'^AdditionalFiles\t' "$before" > "$work/snapshots/before_add_$i.txt"
+    grep -E $'^AdditionalFiles\t' "$after_build" > "$work/snapshots/after_add_$i.txt"
+    diff -u "$work/snapshots/before_add_$i.txt" "$work/snapshots/after_add_$i.txt"
+    grep -q $'^Compile\t.*NativeSubclasses\.g\.cs\t' "$after_build"
+    grep -v 'NativeSubclasses\.g\.cs' "$after_build" > "$work/snapshots/after_nosub_$i.txt"
+    diff -u "$before" "$work/snapshots/after_nosub_$i.txt"
+  else
+    inspect_dtb "$proj" "$after_build" 0
+    diff -u "$before" "$after_build"
+  fi
+done
+
+for sub_file in \
+  "$repo/samples/Giral.Controls/obj/Debug/net10.0/giral-native/NativeSubclasses.g.cs" \
+  "$repo/samples/Giral.Gallery/obj/Debug/net10.0/giral-native/NativeSubclasses.g.cs"; do
+  [[ -f "$sub_file" ]] || { echo "Missing NativeSubclasses.g.cs: $sub_file" >&2; exit 1; }
+  grep -q '\[global::GObject\.Subclass<' "$sub_file"
+  if grep -qE 'SubclassRegistrar|InstanceCache' "$sub_file"; then
+    echo "NativeSubclasses.g.cs unexpectedly contains Gir.Core internal machinery: $sub_file" >&2
+    exit 1
+  fi
 done
 
 # Verify GiralDescribeBlueprint tooling output on built Giral.Gallery.
@@ -149,7 +174,7 @@ grep -q "Blueprint project: " "$describe_out"
 grep -q "Resource prefix: /giral/Giral.Gallery" "$describe_out"
 grep -q "Blueprint source: " "$describe_out"
 grep -q "Localization source: " "$describe_out"
-grep -q "Generated Blueprint file: " "$describe_out"
+grep -q "Generated Blueprint file: .*NativeSubclasses\.g\.cs" "$describe_out"
 grep -q "Typelib file: " "$describe_out"
 grep -q "Add to GI_TYPELIB_PATH for Blueprint language-server lookup: " "$describe_out"
 dups=$(grep "Add to GI_TYPELIB_PATH" "$describe_out" | sort | uniq -d || true)
@@ -169,7 +194,30 @@ dotnet build "$repo/tests/Giral.IdeTests/Giral.IdeTests.csproj" --no-restore >/d
 dotnet run --no-build --project "$repo/tests/Giral.IdeTests/Giral.IdeTests.csproj" -- \
   --parity \
   "$repo/samples/Giral.Controls/obj/Debug/net10.0/giral/metadata" \
-  "$repo/samples/Giral.Gallery/obj/Debug/net10.0/giral/metadata"
+  "$repo/samples/Giral.Gallery/obj/Debug/net10.0/giral/metadata" \
+  "$repo/samples/Giral.Controls/obj/Debug/net10.0/giral-native/NativeSubclasses.g.cs" \
+  "$repo/samples/Giral.Gallery/obj/Debug/net10.0/giral-native/NativeSubclasses.g.cs"
+
+# Adding a composable view and rebuilding updates NativeSubclasses.g.cs in place without DTB item churn.
+cat >"$repo/samples/Giral.Gallery/ExtraComposedView.blp" <<'BLP'
+using Gtk 4.0;
+Gtk.Box {}
+BLP
+cat >"$repo/samples/Giral.Gallery/ExtraComposedView.cs" <<'CS'
+using Giral;
+
+[View(Composable = true)]
+internal sealed partial class ExtraComposedView : View<Gtk.Box>;
+CS
+dotnet build "$repo/samples/Giral.Gallery/Giral.Gallery.csproj" --no-restore >/dev/null
+grep -q 'GiralGiralGalleryExtraComposedView' "$repo/samples/Giral.Gallery/obj/Debug/net10.0/giral-native/NativeSubclasses.g.cs"
+extra_snap="$work/snapshots/after_extra_composed.txt"
+inspect_dtb "$repo/samples/Giral.Gallery/Giral.Gallery.csproj" "$extra_snap" 1
+grep -q $'^Compile\tExtraComposedView\.cs\t' "$extra_snap"
+grep -q $'^AdditionalFiles\tExtraComposedView\.blp\t' "$extra_snap"
+rm -f -- "$repo/samples/Giral.Gallery/ExtraComposedView.blp" "$repo/samples/Giral.Gallery/ExtraComposedView.cs"
+dotnet build "$repo/samples/Giral.Gallery/Giral.Gallery.csproj" --no-restore >/dev/null
+diff -u "$work/snapshots/after_build_2.txt" <(inspect_dtb "$repo/samples/Giral.Gallery/Giral.Gallery.csproj" "$work/snapshots/after_remove_extra.txt" 1 && cat "$work/snapshots/after_remove_extra.txt")
 
 # Clean should not change DTB items compared to pre-build or post-build state.
 dotnet clean "$repo/Giral.slnx" >/dev/null
