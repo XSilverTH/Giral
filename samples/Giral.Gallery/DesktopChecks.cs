@@ -326,6 +326,99 @@ internal static class DesktopChecks
         {
         }
 
+        // Verify FilePicker native Gtk.FileDialog configuration (filters, default filter, initial folder/file/name, accept label)
+        // using pre-cancelled tokens (actual portal file selection UI requires interactive desktop testing).
+        var tempDir = Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar);
+        var sampleFile = Path.Combine(tempDir, "giral-sample.mkv");
+        var videoFilter = FileFilterSpec.ForPatterns("Video files", "*.mkv", "*.mp4");
+        var allFilter = FileFilterSpec.ForPatterns("All files", "*");
+
+        Gtk.FileDialog? openDialog = null;
+        try
+        {
+            await picker.OpenAsync(new FileOpenOptions
+            {
+                Title = "Open Media",
+                AcceptLabel = "Load",
+                InitialFolderPath = tempDir,
+                InitialFilePath = sampleFile,
+                Filters = [videoFilter, allFilter],
+                DefaultFilter = videoFilter,
+                Configure = d => openDialog = d
+            }, cancelled.Token);
+            throw new InvalidOperationException("Pre-cancelled OpenAsync with options unexpectedly succeeded.");
+        }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
+
+        Require(openDialog is not null &&
+                openDialog.GetTitle() == "Open Media" &&
+                openDialog.GetAcceptLabel() == "Load" &&
+                openDialog.GetInitialFolder()?.GetPath() == Path.GetFullPath(tempDir) &&
+                openDialog.GetInitialName() == "giral-sample.mkv" &&
+                openDialog.GetFilters()?.GetNItems() == 2 &&
+                openDialog.GetDefaultFilter()?.GetName() == "Video files",
+            $"FilePicker OpenAsync mismatch: title='{openDialog?.GetTitle()}', accept='{openDialog?.GetAcceptLabel()}', " +
+            $"folder='{openDialog?.GetInitialFolder()?.GetPath()}', name='{openDialog?.GetInitialName()}', " +
+            $"filters={openDialog?.GetFilters()?.GetNItems()}, defaultFilter='{openDialog?.GetDefaultFilter()?.GetName()}'.");
+
+        Gtk.FileDialog? saveDialog = null;
+        try
+        {
+            await picker.SaveAsync(new FileSaveOptions
+            {
+                Title = "Export Playlist",
+                AcceptLabel = "Export",
+                InitialFolderPath = tempDir,
+                InitialName = "queue.m3u8",
+                Filters = [FileFilterSpec.ForSuffixes("Playlists", "m3u8", "pls")],
+                Configure = d => saveDialog = d
+            }, cancelled.Token);
+            throw new InvalidOperationException("Pre-cancelled SaveAsync with options unexpectedly succeeded.");
+        }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
+
+        Require(saveDialog is not null &&
+                saveDialog.GetTitle() == "Export Playlist" &&
+                saveDialog.GetAcceptLabel() == "Export" &&
+                saveDialog.GetInitialName() == "queue.m3u8" &&
+                saveDialog.GetInitialFolder()?.GetPath() == Path.GetFullPath(tempDir) &&
+                saveDialog.GetFilters()?.GetNItems() == 1,
+            "FilePicker SaveAsync did not configure native Gtk.FileDialog save options.");
+
+        Gtk.FileDialog? folderDialog = null;
+        try
+        {
+            await picker.SelectFolderAsync(new FolderPickerOptions
+            {
+                Title = "Choose Library Folder",
+                AcceptLabel = "Select",
+                InitialFolderPath = tempDir,
+                Configure = d => folderDialog = d
+            }, cancelled.Token);
+            throw new InvalidOperationException("Pre-cancelled SelectFolderAsync with options unexpectedly succeeded.");
+        }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
+
+        Require(folderDialog is not null &&
+                folderDialog.GetTitle() == "Choose Library Folder" &&
+                folderDialog.GetAcceptLabel() == "Select" &&
+                folderDialog.GetInitialFolder()?.GetPath() == Path.GetFullPath(tempDir) &&
+                folderDialog.GetFilters() is null,
+            "FilePicker SelectFolderAsync did not configure folder options cleanly.");
+
+        // Conflicting folder arguments must be rejected immediately
+        var rejectedConflict = false;
+        try
+        {
+            await picker.SelectFolderAsync(new FolderPickerOptions
+            {
+                InitialFolderPath = tempDir,
+                InitialFolder = Gio.FileHelper.NewForPath(tempDir)
+            }, cancelled.Token);
+        }
+        catch (ArgumentException) { rejectedConflict = true; }
+        Require(rejectedConflict, "FilePicker did not reject conflicting InitialFolder and InitialFolderPath.");
+
         var launcher = new UriLauncher(window, context);
         try
         {
