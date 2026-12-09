@@ -6,14 +6,14 @@ Giral is a .NET 10 application framework for GTK 4. It adds managed hosting, dep
 
 The preview targets Linux x64. The pinned development stack is .NET SDK 10, Gir.Core GTK/Adwaita 0.8.1, GTK 4.24.2, Libadwaita 1.10.0, GLib 2.90.2, and Blueprint 0.22.2. Managed package versions are `Microsoft.Extensions.DependencyInjection` 10.0.14 and `Microsoft.CodeAnalysis.CSharp` 4.14.0. These pins are not a compatibility promise for other versions or platforms. Install the GTK/Adwaita development libraries and typelibs as needed, plus `blueprint-compiler`, `glib-compile-resources`, `msgfmt` (GNU gettext, when using `.po`/`.mo` localization), and (for native model projection) `g-ir-compiler`. D-Bus session support is needed for single-instance activation and command forwarding.
 
-Preview package IDs are `Giral`, `Giral.Adwaita`, and `Giral.Templates` at `0.1.0-alpha.3`; these are local packages, not published on NuGet. Pack the app packages into a local feed, then pack and install the templates:
+Preview package IDs are `Giral`, `Giral.Adwaita`, and `Giral.Templates` at `0.1.0-alpha.4`; these are local packages, not published on NuGet. Pack the app packages into a local feed, then pack and install the templates:
 
 ```sh
 mkdir -p artifacts/feed
 dotnet pack src/Giral -o artifacts/feed
 dotnet pack src/Giral.Adwaita -o artifacts/feed
 dotnet pack templates/Giral.Templates.csproj -o artifacts/feed
-dotnet new install "$PWD/artifacts/feed/Giral.Templates.0.1.0-alpha.3.nupkg"
+dotnet new install "$PWD/artifacts/feed/Giral.Templates.0.1.0-alpha.4.nupkg"
 ```
 
 Restore generated apps with that feed plus NuGet.org for ordinary dependencies. The template commands are:

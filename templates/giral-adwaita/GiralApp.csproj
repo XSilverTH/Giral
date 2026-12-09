@@ -4,7 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <GiralVersion Condition="'$(GiralVersion)' == ''">0.1.0-alpha.3</GiralVersion>
+    <GiralVersion Condition="'$(GiralVersion)' == ''">0.1.0-alpha.4</GiralVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Giral.Adwaita" Version="$(GiralVersion)" />
