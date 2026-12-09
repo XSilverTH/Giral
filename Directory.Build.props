@@ -11,4 +11,5 @@
     <Authors>Giral Contributors</Authors>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
+  <Import Project="$(MSBuildThisFileDirectory)build/Giral.Blueprint.props" />
 </Project>

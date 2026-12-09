@@ -1,0 +1,19 @@
+<Project>
+  <PropertyGroup>
+    <GiralEnableDefaultAssets Condition="'$(GiralEnableDefaultAssets)' == ''">true</GiralEnableDefaultAssets>
+  </PropertyGroup>
+
+  <!--
+    MSBuild evaluates ItemGroups in pass 2 after all PropertyGroups across props, project file,
+    and targets have been evaluated. Declaring default GiralAsset items here in .props follows
+    the .NET SDK default-item pattern so consumer projects can:
+      - append extra <GiralAsset Include="Styles/**/*" /> without disabling default Assets/**/*,
+      - opt out via <GiralEnableDefaultAssets>false</GiralEnableDefaultAssets>,
+      - exclude paths via <GiralDefaultAssetExcludes>,
+      - remove or update individual default assets via <GiralAsset Remove="..." /> or Update="...".
+  -->
+  <ItemGroup Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != '' and '$(GiralEnableDefaultAssets)' == 'true'">
+    <GiralAsset Include="Assets/**/*"
+                Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**;$(GiralDefaultAssetExcludes)" />
+  </ItemGroup>
+</Project>

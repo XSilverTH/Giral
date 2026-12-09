@@ -5,6 +5,7 @@
     <ItemGroup>
       <_GiralToolingSource Include="@(GiralBlueprintFile)" />
       <_GiralToolingLocalization Include="@(GiralLocalizationFile)" />
+      <_GiralToolingAsset Include="@(GiralAsset)" />
       <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/metadata/**/*.giral.xml"
                               Condition="Exists('$(IntermediateOutputPath)giral/metadata')" />
       <_GiralToolingGenerated Include="$(IntermediateOutputPath)giral/compiled/**/*.ui"
@@ -33,6 +34,7 @@
     <ItemGroup>
       <GiralToolingBlueprintSource Include="@(_GiralToolingSource)" />
       <GiralToolingLocalizationSource Include="@(_GiralToolingLocalization)" />
+      <GiralToolingAssetSource Include="@(_GiralToolingAsset)" />
       <GiralToolingGeneratedFile Include="@(_GiralToolingGenerated)" />
       <GiralToolingTypelib Include="@(_GiralToolingTypelib)" />
       <GiralToolingTypelibDirectory Include="@(_GiralToolingTypelibDirectory)" />
@@ -47,6 +49,8 @@
              Condition="'@(_GiralToolingSource)' != ''" />
     <Message Importance="high" Text="Localization source: %(_GiralToolingLocalization.FullPath)"
              Condition="'@(_GiralToolingLocalization)' != ''" />
+    <Message Importance="high" Text="Asset source: %(_GiralToolingAsset.FullPath)"
+             Condition="'@(_GiralToolingAsset)' != ''" />
     <Message Importance="high" Text="Generated Blueprint file: %(_GiralToolingGenerated.FullPath)"
              Condition="'@(_GiralToolingGenerated)' != ''" />
     <Message Importance="high" Text="Run dotnet build first to generate Blueprint metadata and resources, then rerun this target to inspect them."

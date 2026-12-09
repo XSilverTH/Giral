@@ -6,5 +6,7 @@
   <ItemGroup>
     <PackageReference Include="Giral.Adwaita" Version="$(GiralTestPackageVersion)" />
     <ProjectReference Include="../Controls/Controls.csproj" />
+    <GiralAsset Include="Styles/**/*" />
+    <GiralAsset Remove="Assets/excluded.txt" />
   </ItemGroup>
 </Project>

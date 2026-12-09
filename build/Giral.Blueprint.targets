@@ -60,10 +60,6 @@
                      GiralSourceKind="Localization"
                      Condition="'@(_GiralUserLocalizationFile)' != ''" />
 
-    <GiralAsset Include="Assets/**/*"
-                Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
-                Condition="'@(GiralAsset)' == ''" />
-
     <CompilerVisibleProperty Include="DesignTimeBuild" />
     <CompilerVisibleProperty Include="MSBuildProjectDirectory" />
     <CompilerVisibleProperty Include="GiralBlueprint" />

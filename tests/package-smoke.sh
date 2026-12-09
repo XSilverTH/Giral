@@ -12,11 +12,12 @@ done
 
 version=${GiralTestPackageVersion:-0.1.0-alpha.1}
 work=$(mktemp -d "${TMPDIR:-/tmp}/giral package smoke.XXXXXX")
-chmod 700 "$work"
+nuget_cache=$(mktemp -d "${TMPDIR:-/tmp}/giral-nuget-cache.XXXXXX")
+chmod 700 "$work" "$nuget_cache"
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
-  rm -rf -- "$work"
+  rm -rf -- "$work" "$nuget_cache"
   exit "$status"
 }
 trap cleanup EXIT
@@ -48,7 +49,8 @@ cp -R -- "$fixture"/. "$consumer/"
 mkdir -p -- "$consumer/feed"
 cp -- "$feed"/*.nupkg "$consumer/feed/"
 # Each verification gets isolated intermediates, outputs, and a fresh NuGet cache.
-export NUGET_PACKAGES="$work/nuget-packages"
+# Note: ILCompiler's clang linker invocation does not quote spaces in NUGET_PACKAGES, while consumer paths keep spaces.
+export NUGET_PACKAGES="$nuget_cache"
 run_variant() {
   local name=$1 rid=$2
   local output="$work/$name"
@@ -73,6 +75,7 @@ run_consumer() {
     trap cleanup_inner EXIT
     trap "exit 130" INT
     trap "exit 143" TERM
+    rm -f "$work/http.sock" "$work/broadway21.socket"
     gtk4-broadwayd -u "$work/http.sock" :20 >"$work/broadway.log" 2>&1 & broadway_pid=$!
     for _ in {1..100}; do
       [[ -S "$work/broadway21.socket" ]] && break

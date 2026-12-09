@@ -95,7 +95,8 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
                 records.Add(new BlueprintRecord(logical, source, compilerXmlPath, runtimeXmlPath, metadataPath));
             }
 
-            var assetRecords = Assets.Select(item => (Logical: LogicalPath(item, project), Source: ResolveItem(item, project))).ToList();
+            var assetRecords = DeduplicateAssets(
+                Assets.Select(item => (Logical: LogicalPath(item, project), Source: ResolveItem(item, project))));
             var aliases = records.Select(r => r.Logical[..^Path.GetExtension(r.Logical).Length] + ".ui")
                 .Concat(assetRecords.Select(a => a.Logical)).ToList();
             EnsureUnique(aliases);
@@ -216,9 +217,31 @@ public sealed class PrepareBlueprint : Microsoft.Build.Utilities.Task
     }
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
+    private static List<(string Logical, string Source)> DeduplicateAssets(IEnumerable<(string Logical, string Source)> rawAssets)
+    {
+        var result = new List<(string Logical, string Source)>();
+        var seenExact = new HashSet<(string Logical, string Source)>(new AssetPairComparer());
+        foreach (var asset in rawAssets)
+        {
+            if (seenExact.Add(asset))
+                result.Add(asset);
+        }
+        return result;
+    }
+
+    private sealed class AssetPairComparer : IEqualityComparer<(string Logical, string Source)>
+    {
+        public bool Equals((string Logical, string Source) x, (string Logical, string Source) y) =>
+            PathComparer.Equals(x.Logical, y.Logical) && PathComparer.Equals(x.Source, y.Source);
+
+        public int GetHashCode((string Logical, string Source) obj) =>
+            HashCode.Combine(PathComparer.GetHashCode(obj.Logical), PathComparer.GetHashCode(obj.Source));
+    }
+
     private static string LogicalPath(ITaskItem item, string project)
     {
-        var raw = item.GetMetadata("Link");
+        var raw = item.GetMetadata("GiralLogicalPath");
+        if (string.IsNullOrWhiteSpace(raw)) raw = item.GetMetadata("Link");
         if (string.IsNullOrWhiteSpace(raw)) raw = item.ItemSpec;
         raw = raw.Replace('\\', '/');
         if (Path.IsPathRooted(raw))

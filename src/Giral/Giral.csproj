@@ -21,6 +21,7 @@
                       PrivateAssets="all"
                       GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun" />
     <None Include="../../README.md" Pack="true" PackagePath="README.md" />
+    <None Include="../../build/Giral.Blueprint.props" Pack="true" PackagePath="buildTransitive/Giral.props" />
     <None Include="../../build/Giral.Blueprint.targets" Pack="true" PackagePath="buildTransitive/Giral.targets" />
     <None Include="../../build/Giral.Tooling.targets" Pack="true" PackagePath="buildTransitive/Giral.Tooling.targets" />
   </ItemGroup>
