@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Giral.Adwaita;
 
 /// <summary>A typed response that can be selected from an Adwaita alert dialog.</summary>
@@ -23,6 +25,41 @@ public sealed class AdwaitaDialogs
         this.parent = parent ?? throw new ArgumentNullException(nameof(parent));
         this.context = context ?? throw new ArgumentNullException(nameof(context));
     }
+
+    public ManagedDialogHandle<TDialog> Present<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TDialog>(
+        Action<TDialog>? configure = null)
+        where TDialog : class, IManagedView =>
+        parent.PresentDialog(context, configure);
+
+    public ManagedDialogHandle<TDialog> Present<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TDialog, TParameter>(
+        TParameter parameter,
+        Action<TDialog>? configure = null)
+        where TDialog : class, IManagedView =>
+        parent.PresentDialog(context, parameter, configure);
+
+    public Task ShowAsync<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TDialog>(
+        Action<TDialog>? configure = null,
+        CancellationToken token = default)
+        where TDialog : class, IManagedView =>
+        parent.ShowDialogAsync(context, configure, token);
+
+    public Task<DialogResult<TResult>> ShowAsync<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TDialog, TResult>(
+        Action<TDialog>? configure = null,
+        CancellationToken token = default)
+        where TDialog : class, IManagedView =>
+        parent.ShowDialogAsync<TDialog, TResult>(context, configure, token);
+
+    public Task<DialogResult<TResult>> ShowAsync<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TDialog, TParameter, TResult>(
+        TParameter parameter,
+        Action<TDialog>? configure = null,
+        CancellationToken token = default)
+        where TDialog : class, IManagedView =>
+        parent.ShowDialogAsync<TDialog, TParameter, TResult>(context, parameter, configure, token);
 
     public Task<DialogResult<TResult>> ShowAsync<TResult>(
         string heading,
@@ -104,7 +141,7 @@ public sealed class AdwaitaDialogs
     }
 }
 
-public static class AdwaitaDialogExtensions
+public static partial class AdwaitaDialogExtensions
 {
     public static AdwaitaDialogs CreateDialogs(this Gtk.Widget parent, ViewContext context)
     {

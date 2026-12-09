@@ -143,6 +143,15 @@ internal sealed partial class MainWindow(GalleryScope scope, GalleryForm form) :
         Shortcut = "<Control>question")]
     private void ShowShortcuts() => Root.PresentShortcutsDialog(Context);
 
+    [Action(
+        "win.preferences",
+        Title = "Preferences",
+        Description = "Open application preferences",
+        Category = "General",
+        Order = 40,
+        Shortcut = "<Control>comma")]
+    private void ShowPreferences() => Root.PresentDialog<GalleryPreferencesDialog>(Context);
+
     [Action("view.apply-preset", CanExecute = nameof(CanApplyPreset))]
     private void ApplyPreset(string preset)
     {

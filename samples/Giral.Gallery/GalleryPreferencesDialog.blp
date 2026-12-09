@@ -1,0 +1,20 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.PreferencesDialog preferences_dialog {
+  title: "Preferences";
+
+  Adw.PreferencesPage general_page {
+    title: "General";
+    icon-name: "preferences-system-symbolic";
+
+    Adw.PreferencesGroup behavior_group {
+      title: "Behavior";
+
+      Adw.SwitchRow auto_refresh_row {
+        title: "Automatic Refresh";
+        subtitle: "Keep feed items up to date";
+      }
+    }
+  }
+}

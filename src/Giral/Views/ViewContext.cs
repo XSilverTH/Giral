@@ -58,6 +58,14 @@ public sealed class ViewContext
         return new ViewContext(services, Lifetime, Dispatcher, this, typeof(T), value, activationCoordinator);
     }
 
+    internal ViewContext WithTypedOverlay(Type type, object value)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        ArgumentNullException.ThrowIfNull(value);
+        var services = new ContextualOverlayServiceProvider(Services, type, value);
+        return new ViewContext(services, Lifetime, Dispatcher, this, type, value, activationCoordinator);
+    }
+
     internal ViewContext WithRuntimeFeature(object value)
     {
         ArgumentNullException.ThrowIfNull(value);

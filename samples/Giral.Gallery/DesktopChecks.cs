@@ -1,5 +1,6 @@
 using Giral;
 using Giral.Adwaita;
+using Microsoft.Extensions.DependencyInjection;
 
 internal static class DesktopChecks
 {
@@ -16,6 +17,7 @@ internal static class DesktopChecks
         var context = new ViewContext(services, lifetime, dispatcher);
 
         await CheckTypedDialogAsync(window, context, dispatcher);
+        await CheckManagedAdwaitaDialogsAsync(window, dispatcher);
         await CheckWindowStateStoreAsync(context);
         await CheckToastLifetimeAsync(overlay, context);
         await CheckAppearanceLifetimeAsync(context);
@@ -54,6 +56,130 @@ internal static class DesktopChecks
             throw new InvalidOperationException("Canceling an open modal did not cancel its result.");
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    }
+
+    private static async Task CheckManagedAdwaitaDialogsAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        await using var parentLifetime = new LifetimeScope();
+        await using var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+            .BuildServiceProvider();
+        var context = new ViewContext(services, parentLifetime, dispatcher);
+
+        // 1. Blueprint-backed Adw.PreferencesDialog with IFeatureScope, activation, programmatic close & async cleanup
+        var prefHandle = window.PresentDialog<GalleryPreferencesDialog>(context);
+        await dispatcher.InvokeAsync(static () => { });
+        Require(prefHandle.View.ActivatedCount == 1 && !prefHandle.IsClosed && !prefHandle.View.FeatureDependency.Disposed,
+            "Managed PreferencesDialog did not activate or initialize its IFeatureScope.");
+        Require(prefHandle.Close(), "Managed PreferencesDialog.Close() did not succeed.");
+        await prefHandle.Closed.WaitAsync(timeout);
+        for (var i = 0; i < 20 && !prefHandle.View.FeatureDependency.Disposed; i++)
+        {
+            await Task.Delay(10);
+            await dispatcher.InvokeAsync(static () => { });
+        }
+        Require(prefHandle.IsClosed && prefHandle.View.DeactivatedCount == 1 && prefHandle.View.FeatureDependency.Disposed,
+            "Managed PreferencesDialog did not deactivate and dispose its IFeatureScope after close.");
+
+        // 2. Parameterized Blueprint-backed Adw.Dialog returning typed result + close veto (CanClose = false)
+        ExportOptionsDialog? activeExport = null;
+        var exportTask = window.ShowDialogAsync<ExportOptionsDialog, ExportRequest, ExportSelection>(
+            context,
+            new ExportRequest("mkv", "Select container format"),
+            configure: d => activeExport = d);
+        await dispatcher.InvokeAsync(static () => { });
+        Require(activeExport is not null && activeExport.FormatEntryControl.GetText() == "mkv",
+            "Parameterized ExportOptionsDialog did not receive contextual ExportRequest.");
+
+        // Native close veto: CanClose = false prevents close & clears tentative result
+        activeExport!.Root.SetCanClose(false);
+        ComponentChecks.Click(activeExport.ConfirmButtonControl);
+        await dispatcher.InvokeAsync(static () => { });
+        Require(!exportTask.IsCompleted && activeExport.CloseAttemptCount == 1 && !activeExport.ResourceReleased,
+            "CanClose = false did not veto dialog close or prematurely released resources.");
+
+        // Now allow close and confirm via Blueprint action button
+        activeExport.Root.SetCanClose(true);
+        activeExport.FormatEntryControl.SetText("webm");
+        ComponentChecks.Click(activeExport.ConfirmButtonControl);
+        var exportResult = await exportTask.WaitAsync(timeout);
+        Require(exportResult.HasResponse && exportResult.Value?.Format == "webm",
+            $"ExportOptionsDialog did not return typed result 'webm' (hasResponse={exportResult.HasResponse}, value='{exportResult.Value?.Format}').");
+        for (var i = 0; i < 20 && !activeExport.FeatureDependency.Disposed; i++)
+        {
+            await Task.Delay(10);
+            await dispatcher.InvokeAsync(static () => { });
+        }
+        Require(activeExport.ResourceReleased && activeExport.FeatureDependency.Disposed,
+            "ExportOptionsDialog did not release view and feature scope after completion.");
+
+        // 3. Self-closing dialog command with in-flight draining work (no deadlock, no premature release!)
+        ExportOptionsDialog? drainingDialog = null;
+        var drainTask = window.ShowDialogAsync<ExportOptionsDialog, ExportRequest, ExportSelection>(
+            context,
+            new ExportRequest("flac", "Drain test"),
+            configure: d => drainingDialog = d);
+        await dispatcher.InvokeAsync(static () => { });
+        drainingDialog!.StartTrackedWorkAndSelfClose("opus");
+        var drainResult = await drainTask.WaitAsync(timeout);
+        Require(drainResult.HasResponse && drainResult.Value?.Format == "opus",
+            "Self-closing dialog command did not complete with typed result.");
+        await dispatcher.InvokeAsync(static () => { });
+        Require(!drainingDialog.ResourceReleased && !drainingDialog.FeatureDependency.Disposed,
+            "Dialog resources were released prematurely while dialog-owned work was still draining!");
+        drainingDialog.AllowDrainToFinish.TrySetResult(true);
+        await drainingDialog.DrainCompleted.Task.WaitAsync(timeout);
+        for (var i = 0; i < 20 && !drainingDialog.FeatureDependency.Disposed; i++)
+        {
+            await Task.Delay(10);
+            await dispatcher.InvokeAsync(static () => { });
+        }
+        Require(drainingDialog.ResourceStillAliveDuringDrain && drainingDialog.ResourceReleased && drainingDialog.FeatureDependency.Disposed,
+            "Dialog drain did not preserve resources during work or release them afterward.");
+
+        // 4. Native dismissal (without result) & CancellationToken cancellation
+        ExportOptionsDialog? dismissedDialog = null;
+        var dismissedTask = window.ShowDialogAsync<ExportOptionsDialog, ExportRequest, ExportSelection>(
+            context,
+            new ExportRequest("mp4", "Dismiss test"),
+            configure: d => dismissedDialog = d);
+        await dispatcher.InvokeAsync(static () => { });
+        dismissedDialog!.Root.Close();
+        var dismissedResult = await dismissedTask.WaitAsync(timeout);
+        Require(!dismissedResult.HasResponse, "Native dismissal should return HasResponse = false.");
+
+        using var cts = new CancellationTokenSource();
+        var cancelTask = window.ShowDialogAsync<ExportOptionsDialog, ExportRequest, ExportSelection>(
+            context,
+            new ExportRequest("mp4", "Cancel test"),
+            cancellationToken: cts.Token);
+        await dispatcher.InvokeAsync(static () => { });
+        await Task.Run(cts.Cancel);
+        var canceled = false;
+        try { await cancelTask.WaitAsync(timeout); }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { canceled = true; }
+        Require(canceled, "Canceling ShowDialogAsync did not cancel the dialog task.");
+
+        // 5. Parent lifetime retirement force-closes open dialog cleanly & awaits drain
+        var childParent = parentLifetime.CreateChild();
+        var childContext = new ViewContext(services, childParent, dispatcher);
+        var orphanHandle = window.PresentDialog<GalleryPreferencesDialog>(childContext);
+        await dispatcher.InvokeAsync(static () => { });
+        await childParent.DisposeAsync().AsTask().WaitAsync(timeout);
+        Require(orphanHandle.IsClosed && orphanHandle.View.FeatureDependency.Disposed,
+            "Parent retirement did not force-close and drain managed dialog.");
+
+        // 6. Initialization failure cleans up DI scope and rethrows cleanly
+        var initFailed = false;
+        try
+        {
+            window.PresentDialog<GalleryPreferencesDialog>(context, configure: _ => throw new InvalidOperationException("dialog-init-boom"));
+        }
+        catch (InvalidOperationException ex) when (ex.Message == "dialog-init-boom")
+        {
+            initFailed = true;
+        }
+        Require(initFailed, "Initialization failure in managed dialog did not propagate cleanly.");
     }
 
     private static async Task CheckWindowStateStoreAsync(ViewContext context)

@@ -1,0 +1,47 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.Dialog export_dialog {
+  title: "Export Options";
+  content-width: 360;
+
+  child: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {}
+
+    content: Gtk.Box {
+      orientation: vertical;
+      spacing: 12;
+      margin-top: 16;
+      margin-bottom: 16;
+      margin-start: 16;
+      margin-end: 16;
+
+      Gtk.Label prompt_label {
+        label: "Choose export target";
+        xalign: 0;
+      }
+
+      Gtk.Entry format_entry {
+        text: "mp4";
+      }
+
+      Gtk.Box {
+        orientation: horizontal;
+        spacing: 8;
+        halign: end;
+
+        Gtk.Button cancel_button {
+          label: "Cancel";
+          action-name: "view.cancel";
+        }
+
+        Gtk.Button confirm_button {
+          label: "Export";
+          action-name: "view.confirm";
+          styles ["suggested-action"]
+        }
+      }
+    };
+  };
+}
