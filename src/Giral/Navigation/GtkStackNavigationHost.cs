@@ -41,7 +41,11 @@ public sealed class GtkStackNavigationHost : INavigationHost
         _pages.Add(page.Id, page);
         try
         {
-            _stack.AddTitled(page.Slot, page.Id, page.Title);
+            var stackPage = _stack.AddTitled(page.Slot, page.Id, page.Title);
+            if (!string.IsNullOrWhiteSpace(page.IconName))
+                stackPage.SetIconName(page.IconName);
+            if (page.UseUnderline)
+                stackPage.SetUseUnderline(true);
         }
         catch
         {

@@ -4,7 +4,7 @@ using Giral;
 namespace Giral.Adwaita;
 
 /// <summary>Adapts an <see cref="NavigationView"/> to the managed navigation host contract.</summary>
-public sealed class AdwaitaNavigationHost : INavigationHost
+public sealed class AdwaitaNavigationHost : IStackNavigationHost
 {
     private sealed record PageEntry(NavigationPage Model, Adw.NavigationPage Native);
     private sealed class Relay(AdwaitaNavigationHost owner)
@@ -30,8 +30,22 @@ public sealed class AdwaitaNavigationHost : INavigationHost
         GObject.Object.NotifySignal.Connect(view, _relay.Notify, detail: "visible-page");
     }
 
+    public NavigationView NavigationView => _view;
+
     /// <inheritdoc />
     public event Action<string>? Selected;
+
+    public bool TryGetPage(string id, out Adw.NavigationPage? page)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        if (_pages.TryGetValue(id, out var entry))
+        {
+            page = entry.Native;
+            return true;
+        }
+        page = null;
+        return false;
+    }
 
     /// <inheritdoc />
     public void Add(NavigationPage page)
@@ -43,8 +57,17 @@ public sealed class AdwaitaNavigationHost : INavigationHost
 
         var native = Adw.NavigationPage.New(page.Slot, page.Title);
         native.Tag = page.Id;
+        native.SetCanPop(page.CanPop);
         _pages.Add(page.Id, new PageEntry(page, native));
-        _view.Add(native);
+        _changing = true;
+        try
+        {
+            _view.Add(native);
+        }
+        finally
+        {
+            _changing = false;
+        }
     }
 
     /// <inheritdoc />
@@ -69,6 +92,31 @@ public sealed class AdwaitaNavigationHost : INavigationHost
                 return;
             }
             _view.Push(entry.Native);
+        }
+        finally
+        {
+            _changing = false;
+        }
+    }
+
+    /// <inheritdoc />
+    public void ReplaceStack(IReadOnlyList<NavigationPage> pages)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(pages);
+        var tags = new string[pages.Count];
+        for (var i = 0; i < pages.Count; i++)
+        {
+            var page = pages[i];
+            if (!_pages.TryGetValue(page.Id, out var entry) || !ReferenceEquals(entry.Model, page))
+                throw new ArgumentException("All replacement pages must be added to this host before ReplaceStack.", nameof(pages));
+            tags[i] = page.Id;
+        }
+
+        _changing = true;
+        try
+        {
+            _view.ReplaceWithTags(tags);
         }
         finally
         {
@@ -148,10 +196,13 @@ public sealed class AdwaitaNavigationHost : INavigationHost
 
 public static class AdwaitaNavigationExtensions
 {
-    public static NavigationController CreateNavigation(this NavigationView view, ViewContext context)
+    public static NavigationController CreateNavigation(
+        this NavigationView view,
+        ViewContext context,
+        NavigationOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(view);
         ArgumentNullException.ThrowIfNull(context);
-        return new NavigationController(context, new AdwaitaNavigationHost(view));
+        return new NavigationController(context, new AdwaitaNavigationHost(view), options);
     }
 }

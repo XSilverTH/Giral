@@ -1,48 +1,103 @@
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Giral;
 
 /// <summary>Coordinates typed managed views with a native navigation host.</summary>
-public sealed class NavigationController : IAsyncDisposable
+public sealed class NavigationController : IAsyncDisposable, INotifyPropertyChanged
 {
+    private static readonly PropertyChangedEventArgs DepthChangedArgs = new(nameof(Depth));
+    private static readonly PropertyChangedEventArgs HistoryDepthChangedArgs = new(nameof(HistoryDepth));
+    private static readonly PropertyChangedEventArgs CanGoBackChangedArgs = new(nameof(CanGoBack));
+    private static readonly PropertyChangedEventArgs CurrentIdChangedArgs = new(nameof(CurrentId));
+    private static readonly PropertyChangedEventArgs CurrentTitleChangedArgs = new(nameof(CurrentTitle));
+    private static readonly PropertyChangedEventArgs CurrentPageChangedArgs = new(nameof(CurrentPage));
+    private static readonly PropertyChangedEventArgs IsCurrentTransientChangedArgs = new(nameof(IsCurrentTransient));
+    private static readonly PropertyChangedEventArgs PreviousIdChangedArgs = new(nameof(PreviousId));
+    private static readonly PropertyChangedEventArgs PreviousTitleChangedArgs = new(nameof(PreviousTitle));
+    private static readonly PropertyChangedEventArgs PreviousPageChangedArgs = new(nameof(PreviousPage));
+    private static readonly PropertyChangedEventArgs HistoryChangedArgs = new(nameof(History));
+
     private readonly ViewContext context;
     private readonly INavigationHost host;
     private readonly LifetimeScope hostLifetime;
+    private readonly int destinationCacheLimit;
     private readonly SemaphoreSlim operations = new(1, 1);
     private readonly List<Entry> entries = new();
     private readonly List<CachedView> destinationCache = new();
     private readonly List<Task> retiringWork = new();
+    private readonly IDisposable? coordinatorRegistration;
+    private bool hostActive = true;
     private bool retired;
     private bool releasingHost;
     private bool disposed;
     private bool changingHost;
 
-    public NavigationController(ViewContext context, INavigationHost host)
+    // Committed observable snapshot
+    private int committedDepth;
+    private int committedHistoryDepth;
+    private bool committedCanGoBack;
+    private NavigationPage? committedCurrentPage;
+    private NavigationPage? committedPreviousPage;
+
+    public NavigationController(ViewContext context, INavigationHost host, NavigationOptions? options = null)
     {
         this.context = context ?? throw new ArgumentNullException(nameof(context));
         this.host = host ?? throw new ArgumentNullException(nameof(host));
+        var limit = options?.DestinationCacheLimit ?? 16;
+        if (limit < 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "DestinationCacheLimit cannot be negative.");
+        destinationCacheLimit = limit;
+
         context.Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!context.Lifetime.IsActive, context.Lifetime);
         hostLifetime = context.Lifetime.CreateChild();
         hostLifetime.OnRetire(OnHostRetired);
         hostLifetime.OnReleaseAsync(OnHostReleaseAsync);
         host.Selected += OnSelected;
+
+        if (context.ActivationCoordinator is { } coordinator)
+        {
+            hostActive = coordinator.IsActive;
+            coordinatorRegistration = coordinator.Subscribe(OnParentActivated, OnParentDeactivatedAsync);
+        }
     }
 
-    public int Depth => entries.Count;
-    public string? CurrentId => entries.Count == 0 ? null : entries[^1].Page.Id;
+    public INavigationHost Host => host;
+    public int Depth => committedDepth;
+    public int HistoryDepth => committedHistoryDepth;
+    public bool CanGoBack => committedCanGoBack;
+    public NavigationPage? CurrentPage => committedCurrentPage;
+    public string? CurrentId => committedCurrentPage?.Id;
+    public string? CurrentTitle => committedCurrentPage?.Title;
+    public bool IsCurrentTransient => committedCurrentPage?.IsTransient ?? false;
+    public NavigationPage? PreviousPage => committedPreviousPage;
+    public string? PreviousId => committedPreviousPage?.Id;
+    public string? PreviousTitle => committedPreviousPage?.Title;
+    public IReadOnlyList<NavigationPage> History => entries.Select(static e => e.Page).ToArray();
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public event EventHandler<NavigationChangedEventArgs>? Navigated;
 
     public ValueTask<NavigationTicket<TResult>?> PushAsync<TResult>(
         NavigationRoute<NavigationUnit, TResult> route,
         CancellationToken cancellationToken = default) =>
-        PushAsync(route, NavigationUnit.Value, cancellationToken);
+        PushAsync(route, NavigationUnit.Value, transient: false, cancellationToken);
 
     public ValueTask<NavigationTicket<NavigationUnit>?> PushAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
         string title,
         NavigationCachePolicy cache = NavigationCachePolicy.Retain,
         CancellationToken cancellationToken = default)
         where TView : class, IManagedView =>
-        PushAsync(NavigationRoute.For<TView>(title, cache), NavigationUnit.Value, cancellationToken);
+        PushAsync(NavigationRoute.For<TView>(title, cache), NavigationUnit.Value, transient: false, cancellationToken);
+
+    public ValueTask<NavigationTicket<NavigationUnit>?> PushAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter>(
+        string title,
+        TParameter parameter,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        PushAsync(NavigationRoute.For<TView, TParameter>(title, cache), parameter, transient: false, cancellationToken);
 
     public ValueTask<NavigationTicket<TResult>?> PushAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter, TResult>(
         string title,
@@ -50,11 +105,38 @@ public sealed class NavigationController : IAsyncDisposable
         NavigationCachePolicy cache = NavigationCachePolicy.Retain,
         CancellationToken cancellationToken = default)
         where TView : class, IManagedView =>
-        PushAsync(NavigationRoute.For<TView, TParameter, TResult>(title, cache), parameter, cancellationToken);
+        PushAsync(NavigationRoute.For<TView, TParameter, TResult>(title, cache), parameter, transient: false, cancellationToken);
+
+    public ValueTask<NavigationTicket<NavigationUnit>?> PushTransientAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
+        string title,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        PushAsync(NavigationRoute.For<TView>(title, NavigationCachePolicy.Recreate), NavigationUnit.Value, transient: true, cancellationToken);
+
+    public ValueTask<NavigationTicket<NavigationUnit>?> PushTransientAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter>(
+        string title,
+        TParameter parameter,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        PushAsync(NavigationRoute.For<TView, TParameter>(title, NavigationCachePolicy.Recreate), parameter, transient: true, cancellationToken);
+
+    public ValueTask<NavigationTicket<TResult>?> PushTransientAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter, TResult>(
+        string title,
+        TParameter parameter,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        PushAsync(NavigationRoute.For<TView, TParameter, TResult>(title, NavigationCachePolicy.Recreate), parameter, transient: true, cancellationToken);
+
+    public ValueTask<NavigationTicket<TResult>?> PushAsync<TParameter, TResult>(
+        NavigationRoute<TParameter, TResult> route,
+        TParameter parameter,
+        CancellationToken cancellationToken = default) =>
+        PushAsync(route, parameter, transient: false, cancellationToken);
 
     public async ValueTask<NavigationTicket<TResult>?> PushAsync<TParameter, TResult>(
         NavigationRoute<TParameter, TResult> route,
         TParameter parameter,
+        bool transient,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(route);
@@ -73,25 +155,52 @@ public sealed class NavigationController : IAsyncDisposable
 
             var id = Guid.NewGuid().ToString("N");
             var entry = new Entry<TParameter, TResult>(id, route, parameter, Gtk.Box.New(Gtk.Orientation.Vertical, 0),
-                (result, token) => CompleteAsync(id, result, token));
-            entry.Page = new NavigationPage(id, route.Title, entry.Slot);
+                transient, (result, token) => CompleteAsync(id, result, token));
+            entry.Page = new NavigationPage(id, route.Title, entry.Slot, route.IconName, CanPop: route.CanPop, IsTransient: transient);
+
+            var replacingTransient = previous is { IsTransient: true };
             try
             {
                 changingHost = true;
                 try { host.Add(entry.Page); }
                 finally { changingHost = false; }
                 if (previous is not null)
-                    DeactivateEntry(previous, saveState: true);
+                    DeactivateEntry(previous, saveState: !replacingTransient);
                 linked.Token.ThrowIfCancellationRequested();
                 ActivateEntry(entry, linked.Token);
                 context.Dispatcher.VerifyAccess();
-                Show(entry);
-                entries.Add(entry);
+
+                if (replacingTransient && previous is not null)
+                {
+                    entries.RemoveAt(entries.Count - 1);
+                    entries.Add(entry);
+                    if (host is IStackNavigationHost stackHost)
+                    {
+                        changingHost = true;
+                        try { stackHost.ReplaceStack(entries.Select(static e => e.Page).ToArray()); }
+                        finally { changingHost = false; }
+                    }
+                    else
+                    {
+                        Show(entry);
+                    }
+                    RetireEntry(previous, completeWithoutResult: true);
+                }
+                else
+                {
+                    Show(entry);
+                    entries.Add(entry);
+                }
+
+                CommitState(NavigationChangeKind.Push, previous?.Page);
                 return entry.Ticket;
             }
             catch
             {
-                try { RetireEntry(entry, completeWithoutResult: true, awaitImmediateIfExternal: true); }
+                entries.Remove(entry);
+                if (replacingTransient && previous is not null && !entries.Contains(previous))
+                    entries.Add(previous);
+                try { RetireEntry(entry, completeWithoutResult: true); }
                 catch (Exception failure) { hostLifetime.Report(failure, ErrorSubsystem.Navigation, "PushCleanup", ErrorPhase.Teardown); }
                 if (previous is not null && hostLifetime.IsActive && !retired)
                     Restore(previous);
@@ -111,7 +220,140 @@ public sealed class NavigationController : IAsyncDisposable
         try
         {
             EnsureUsable();
-            return entries.Count < 2 ? false : await BackCoreAsync(linked.Token, entries[^2]);
+            return entries.Count < 2 ? false : await BackCoreAsync(linked.Token, entries[^2], NavigationChangeKind.Back);
+        }
+        finally { operations.Release(); }
+    }
+
+    /// <summary>Pops back to the root destination, honoring the current view's <see cref="INavigationParticipant.CanLeaveAsync"/> guard.</summary>
+    public async ValueTask<bool> PopToRootAsync(CancellationToken cancellationToken = default)
+    {
+        context.Dispatcher.VerifyAccess();
+        if (retired || !hostLifetime.IsActive || entries.Count < 2)
+            return false;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLifetime.CancellationToken);
+        await operations.WaitAsync(linked.Token);
+        try
+        {
+            EnsureUsable();
+            return entries.Count < 2 ? false : await BackCoreAsync(linked.Token, entries[0], NavigationChangeKind.PopToRoot);
+        }
+        finally { operations.Release(); }
+    }
+
+    public ValueTask<NavigationTicket<NavigationUnit>?> ReplaceRootAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
+        string title,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain,
+        bool clearCache = true,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        ReplaceRootAsync(NavigationRoute.For<TView>(title, cache), NavigationUnit.Value, clearCache, cancellationToken);
+
+    public ValueTask<NavigationTicket<NavigationUnit>?> ReplaceRootAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter>(
+        string title,
+        TParameter parameter,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain,
+        bool clearCache = true,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        ReplaceRootAsync(NavigationRoute.For<TView, TParameter>(title, cache), parameter, clearCache, cancellationToken);
+
+    public ValueTask<NavigationTicket<TResult>?> ReplaceRootAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter, TResult>(
+        string title,
+        TParameter parameter,
+        NavigationCachePolicy cache = NavigationCachePolicy.Retain,
+        bool clearCache = true,
+        CancellationToken cancellationToken = default)
+        where TView : class, IManagedView =>
+        ReplaceRootAsync(NavigationRoute.For<TView, TParameter, TResult>(title, cache), parameter, clearCache, cancellationToken);
+
+    /// <summary>Replaces the entire navigation stack with a new root destination, retiring obsolete history and optionally clearing cached views.</summary>
+    public async ValueTask<NavigationTicket<TResult>?> ReplaceRootAsync<TParameter, TResult>(
+        NavigationRoute<TParameter, TResult> route,
+        TParameter parameter,
+        bool clearCache = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(route);
+        context.Dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLifetime.CancellationToken);
+        await operations.WaitAsync(linked.Token);
+        try
+        {
+            EnsureUsable();
+            linked.Token.ThrowIfCancellationRequested();
+            var previous = Current;
+            if (previous is not null && !await CanLeaveAsync(previous, linked.Token))
+                return null;
+            linked.Token.ThrowIfCancellationRequested();
+
+            var id = Guid.NewGuid().ToString("N");
+            var entry = new Entry<TParameter, TResult>(id, route, parameter, Gtk.Box.New(Gtk.Orientation.Vertical, 0),
+                isTransient: false, (result, token) => CompleteAsync(id, result, token));
+            entry.Page = new NavigationPage(id, route.Title, entry.Slot, route.IconName, CanPop: route.CanPop, IsTransient: false);
+
+            var oldEntries = entries.ToArray();
+            try
+            {
+                changingHost = true;
+                try { host.Add(entry.Page); }
+                finally { changingHost = false; }
+
+                if (previous is not null)
+                    DeactivateEntry(previous, saveState: false);
+                linked.Token.ThrowIfCancellationRequested();
+                ActivateEntry(entry, linked.Token);
+                context.Dispatcher.VerifyAccess();
+
+                if (host is IStackNavigationHost stackHost)
+                {
+                    changingHost = true;
+                    try { stackHost.ReplaceStack([entry.Page]); }
+                    finally { changingHost = false; }
+                }
+                else
+                {
+                    Show(entry);
+                }
+
+                entries.Clear();
+                entries.Add(entry);
+            }
+            catch
+            {
+                try { RetireEntry(entry, completeWithoutResult: true); }
+                catch (Exception failure) { hostLifetime.Report(failure, ErrorSubsystem.Navigation, "ReplaceRootCleanup", ErrorPhase.Teardown); }
+                if (previous is not null && hostLifetime.IsActive && !retired)
+                    Restore(previous);
+                throw;
+            }
+
+            for (var i = oldEntries.Length - 1; i >= 0; i--)
+                RetireEntry(oldEntries[i], completeWithoutResult: true);
+
+            if (clearCache)
+                ClearCacheInternal();
+
+            CommitState(NavigationChangeKind.ReplaceRoot, previous?.Page);
+            return entry.Ticket;
+        }
+        finally { operations.Release(); }
+    }
+
+    /// <summary>Retires all cached <see cref="NavigationCachePolicy.PerDestination"/> views.</summary>
+    public async ValueTask ClearCacheAsync(CancellationToken cancellationToken = default)
+    {
+        context.Dispatcher.VerifyAccess();
+        if (retired || !hostLifetime.IsActive)
+            return;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostLifetime.CancellationToken);
+        await operations.WaitAsync(linked.Token);
+        try
+        {
+            if (retired || !hostLifetime.IsActive)
+                return;
+            ClearCacheInternal();
         }
         finally { operations.Release(); }
     }
@@ -129,9 +371,90 @@ public sealed class NavigationController : IAsyncDisposable
         return hostLifetime.DisposeAsync();
     }
 
+    private void OnParentActivated()
+    {
+        if (retired || !hostLifetime.IsActive)
+            return;
+        hostActive = true;
+        if (Current is { View: not null, Activated: false } current)
+        {
+            current.Activated = true;
+            current.View.Activate();
+        }
+    }
+
+    private async ValueTask OnParentDeactivatedAsync()
+    {
+        hostActive = false;
+        if (Current is { View: not null, Activated: true } current)
+        {
+            current.Activated = false;
+            await current.View.DeactivateAsync();
+        }
+    }
+
+    private void CommitState(NavigationChangeKind kind, NavigationPage? previousVisible)
+    {
+        var nextDepth = entries.Count;
+        var nextHistoryDepth = entries.Count(static e => !e.IsTransient);
+        var nextCanGoBack = nextDepth >= 2;
+        var nextCurrent = nextDepth > 0 ? entries[^1].Page : null;
+        var nextPrevious = nextDepth >= 2 ? entries[^2].Page : null;
+
+        var oldDepth = committedDepth;
+        var oldHistoryDepth = committedHistoryDepth;
+        var oldCanGoBack = committedCanGoBack;
+        var oldCurrent = committedCurrentPage;
+        var oldPrevious = committedPreviousPage;
+
+        committedDepth = nextDepth;
+        committedHistoryDepth = nextHistoryDepth;
+        committedCanGoBack = nextCanGoBack;
+        committedCurrentPage = nextCurrent;
+        committedPreviousPage = nextPrevious;
+
+        if (PropertyChanged is not null)
+        {
+            if (oldDepth != nextDepth)
+                PropertyChanged(this, DepthChangedArgs);
+            if (oldHistoryDepth != nextHistoryDepth)
+                PropertyChanged(this, HistoryDepthChangedArgs);
+            if (oldCanGoBack != nextCanGoBack)
+                PropertyChanged(this, CanGoBackChangedArgs);
+            if (!ReferenceEquals(oldCurrent, nextCurrent))
+            {
+                PropertyChanged(this, CurrentPageChangedArgs);
+                if (!string.Equals(oldCurrent?.Id, nextCurrent?.Id, StringComparison.Ordinal))
+                    PropertyChanged(this, CurrentIdChangedArgs);
+                if (!string.Equals(oldCurrent?.Title, nextCurrent?.Title, StringComparison.Ordinal))
+                    PropertyChanged(this, CurrentTitleChangedArgs);
+                if ((oldCurrent?.IsTransient ?? false) != (nextCurrent?.IsTransient ?? false))
+                    PropertyChanged(this, IsCurrentTransientChangedArgs);
+            }
+            if (!ReferenceEquals(oldPrevious, nextPrevious))
+            {
+                PropertyChanged(this, PreviousPageChangedArgs);
+                if (!string.Equals(oldPrevious?.Id, nextPrevious?.Id, StringComparison.Ordinal))
+                    PropertyChanged(this, PreviousIdChangedArgs);
+                if (!string.Equals(oldPrevious?.Title, nextPrevious?.Title, StringComparison.Ordinal))
+                    PropertyChanged(this, PreviousTitleChangedArgs);
+            }
+            PropertyChanged(this, HistoryChangedArgs);
+        }
+
+        Navigated?.Invoke(this, new NavigationChangedEventArgs(
+            kind,
+            previousVisible,
+            nextCurrent,
+            nextDepth,
+            nextCanGoBack,
+            nextCurrent?.IsTransient ?? false));
+    }
+
     private void OnHostRetired()
     {
         retired = true;
+        coordinatorRegistration?.Dispose();
         host.Selected -= OnSelected;
         foreach (var entry in entries)
             entry.FinishWithoutResult();
@@ -153,8 +476,14 @@ public sealed class NavigationController : IAsyncDisposable
                 try { await RetireAndDrainEntryAsync(entry, completeWithoutResult: true); }
                 catch (Exception ex) { failure = Combine(failure, ex); }
             }
+            committedDepth = 0;
+            committedHistoryDepth = 0;
+            committedCanGoBack = false;
+            committedCurrentPage = null;
+            committedPreviousPage = null;
             foreach (var cached in destinationCache)
             {
+                cached.UnbindTicket();
                 try { await RetireAndDrainViewAsync(cached.View, cached.Lifetime, cached.Root, false); }
                 catch (Exception ex) { failure = Combine(failure, ex); }
             }
@@ -180,7 +509,11 @@ public sealed class NavigationController : IAsyncDisposable
             throw failure;
     }
 
-    private async ValueTask<bool> BackCoreAsync(CancellationToken cancellationToken, Entry target, Action? complete = null)
+    private async ValueTask<bool> BackCoreAsync(
+        CancellationToken cancellationToken,
+        Entry target,
+        NavigationChangeKind kind,
+        Action? complete = null)
     {
         var targetIndex = entries.IndexOf(target);
         if (targetIndex < 0 || targetIndex >= entries.Count - 1)
@@ -220,6 +553,8 @@ public sealed class NavigationController : IAsyncDisposable
             if (hasExplicitResult)
                 complete!();
         }
+
+        CommitState(kind, current.Page);
         return true;
     }
 
@@ -236,7 +571,7 @@ public sealed class NavigationController : IAsyncDisposable
             if (entries.Count < 2 || entries[^1].Page.Id != id)
                 return false;
             var entry = entries[^1];
-            return await BackCoreAsync(linked.Token, entries[^2], () => entry.FinishResult(result));
+            return await BackCoreAsync(linked.Token, entries[^2], NavigationChangeKind.Back, () => entry.FinishResult(result));
         }
         finally { operations.Release(); }
     }
@@ -275,6 +610,8 @@ public sealed class NavigationController : IAsyncDisposable
                 entry.View = cached.View;
                 entry.Lifetime = cached.Lifetime;
                 entry.Root = cached.Root;
+                entry.RebindProxyTicket = cached.RebindTicket;
+                entry.BindProxyTicket();
             }
             else
             {
@@ -292,8 +629,11 @@ public sealed class NavigationController : IAsyncDisposable
             if (entry.Root is { Parent: null } root)
                 entry.Slot.Append(root);
         }
-        entry.Activated = true;
-        entry.View!.Activate();
+        if (hostActive)
+        {
+            entry.Activated = true;
+            entry.View!.Activate();
+        }
         cancellationToken.ThrowIfCancellationRequested();
     }
 
@@ -319,6 +659,7 @@ public sealed class NavigationController : IAsyncDisposable
             var view = entry.View;
             var viewLifetime = entry.Lifetime!;
             var root = entry.Root;
+            entry.UnbindProxyTicket();
             entry.View = null;
             entry.Lifetime = null;
             entry.Root = null;
@@ -329,19 +670,69 @@ public sealed class NavigationController : IAsyncDisposable
         {
             if (entry.Root is { } root && ReferenceEquals(root.Parent, entry.Slot))
                 entry.Slot.Remove(root);
+            entry.UnbindProxyTicket();
+
+            if (destinationCacheLimit == 0)
+            {
+                var view = entry.View;
+                var viewLifetime = entry.Lifetime!;
+                var viewRoot = entry.Root;
+                entry.View = null;
+                entry.Lifetime = null;
+                entry.Root = null;
+                DetachAndRetireView(view, viewLifetime, viewRoot, activated: false);
+                TrackRetirement(DrainRetiredViewAsync(view, viewLifetime));
+                return;
+            }
+
             if (TakeDestination(entry) is { } old)
             {
+                old.UnbindTicket();
                 DetachAndRetireView(old.View, old.Lifetime, old.Root, activated: false);
                 TrackRetirement(DrainRetiredViewAsync(old.View, old.Lifetime));
             }
-            destinationCache.Add(new CachedView(entry.RouteIdentity, entry.Parameter, entry.View, entry.Lifetime!, entry.Root));
+            destinationCache.Add(new CachedView(
+                entry.DestinationIdentity,
+                entry.Parameter,
+                entry.View,
+                entry.Lifetime!,
+                entry.Root,
+                entry.RebindProxyTicket));
             entry.View = null;
             entry.Lifetime = null;
             entry.Root = null;
+            entry.RebindProxyTicket = null;
+            EnforceCacheLimit();
         }
     }
 
-    private void RetireEntry(Entry entry, bool completeWithoutResult, bool awaitImmediateIfExternal = false)
+    private void EnforceCacheLimit()
+    {
+        while (destinationCache.Count > destinationCacheLimit)
+        {
+            var oldest = destinationCache[0];
+            destinationCache.RemoveAt(0);
+            oldest.UnbindTicket();
+            DetachAndRetireView(oldest.View, oldest.Lifetime, oldest.Root, activated: false);
+            TrackRetirement(DrainRetiredViewAsync(oldest.View, oldest.Lifetime));
+        }
+    }
+
+    private void ClearCacheInternal()
+    {
+        if (destinationCache.Count == 0)
+            return;
+        var items = destinationCache.ToArray();
+        destinationCache.Clear();
+        foreach (var cached in items)
+        {
+            cached.UnbindTicket();
+            DetachAndRetireView(cached.View, cached.Lifetime, cached.Root, activated: false);
+            TrackRetirement(DrainRetiredViewAsync(cached.View, cached.Lifetime));
+        }
+    }
+
+    private void RetireEntry(Entry entry, bool completeWithoutResult)
     {
         if (entry.View is not null)
         {
@@ -361,6 +752,7 @@ public sealed class NavigationController : IAsyncDisposable
             var view = entry.View;
             var viewLifetime = entry.Lifetime!;
             var viewRoot = entry.Root;
+            entry.UnbindProxyTicket();
             entry.View = null;
             entry.Lifetime = null;
             entry.Root = null;
@@ -376,7 +768,6 @@ public sealed class NavigationController : IAsyncDisposable
 
         if (completeWithoutResult)
             entry.FinishWithoutResult();
-        _ = awaitImmediateIfExternal;
     }
 
     private async ValueTask RetireAndDrainEntryAsync(Entry entry, bool completeWithoutResult)
@@ -397,6 +788,7 @@ public sealed class NavigationController : IAsyncDisposable
 
         if (entry.View is not null)
         {
+            entry.UnbindProxyTicket();
             try { await RetireAndDrainViewAsync(entry.View, entry.Lifetime!, entry.Root, false); }
             catch (Exception ex) { failure = Combine(failure, ex); }
             entry.View = null;
@@ -491,7 +883,9 @@ public sealed class NavigationController : IAsyncDisposable
 
     private CachedView? TakeDestination(Entry entry)
     {
-        var index = destinationCache.FindIndex(cached => ReferenceEquals(cached.Route, entry.RouteIdentity) && Equals(cached.Parameter, entry.Parameter));
+        var index = destinationCache.FindIndex(cached =>
+            Equals(cached.DestinationIdentity, entry.DestinationIdentity) &&
+            Equals(cached.Parameter, entry.Parameter));
         if (index < 0) return null;
         var result = destinationCache[index];
         destinationCache.RemoveAt(index);
@@ -521,7 +915,7 @@ public sealed class NavigationController : IAsyncDisposable
             var index = entries.FindIndex(entry => entry.Page.Id == id);
             if (index < 0 || index == entries.Count - 1)
                 return;
-            await BackCoreAsync(cancellationToken, entries[index]);
+            await BackCoreAsync(cancellationToken, entries[index], NavigationChangeKind.NativePop);
         }
         finally { operations.Release(); }
     }
@@ -530,12 +924,13 @@ public sealed class NavigationController : IAsyncDisposable
     private void EnsureUsable() => ObjectDisposedException.ThrowIf(retired || disposed || !hostLifetime.IsActive, this);
     private static Exception Combine(Exception? first, Exception next) => first is null ? next : new AggregateException(first, next);
 
-    private abstract class Entry(object routeIdentity, object? parameter, Gtk.Box slot)
+    private abstract class Entry(object destinationIdentity, object? parameter, Gtk.Box slot, bool isTransient)
     {
         public NavigationPage Page { get; set; } = null!;
-        public object RouteIdentity { get; } = routeIdentity;
+        public object DestinationIdentity { get; } = destinationIdentity;
         public object? Parameter { get; } = parameter;
         public Gtk.Box Slot { get; } = slot;
+        public bool IsTransient { get; } = isTransient;
         public abstract NavigationCachePolicy Cache { get; }
         public virtual ViewContext PrepareContext(ViewContext baseContext) => baseContext;
         public abstract Func<ViewContext, IManagedView> CreateView { get; }
@@ -545,34 +940,68 @@ public sealed class NavigationController : IAsyncDisposable
         public bool Activated { get; set; }
         public object? SavedState { get; set; }
         public bool HasSavedState { get; set; }
+        public Action<object?>? RebindProxyTicket { get; set; }
+        public abstract void BindProxyTicket();
+        public void UnbindProxyTicket() => RebindProxyTicket?.Invoke(null);
         public abstract void FinishResult<TResult>(TResult result);
         public abstract void FinishWithoutResult();
     }
 
-    private sealed class Entry<TParameter, TResult>(string id, NavigationRoute<TParameter, TResult> route,
-        TParameter parameter, Gtk.Box slot, Func<TResult, CancellationToken, ValueTask<bool>> complete)
-        : Entry(route, parameter, slot)
+    private sealed class Entry<TParameter, TResult>(
+        string id,
+        NavigationRoute<TParameter, TResult> route,
+        TParameter parameter,
+        Gtk.Box slot,
+        bool isTransient,
+        Func<TResult, CancellationToken, ValueTask<bool>> complete)
+        : Entry(route.DestinationIdentity, parameter, slot, isTransient)
     {
         public NavigationTicket<TResult> Ticket { get; } = new(id, complete);
         public override NavigationCachePolicy Cache => route.Cache;
+
         public override ViewContext PrepareContext(ViewContext baseContext)
         {
-            var effective = baseContext.With(Ticket);
+            NavigationTicket<TResult> injectedTicket;
+            if (route.Cache == NavigationCachePolicy.PerDestination)
+            {
+                var proxy = NavigationTicket<TResult>.CreateProxy(Ticket);
+                RebindProxyTicket = target => proxy.RebindProxy(target as NavigationTicket<TResult>);
+                injectedTicket = proxy;
+            }
+            else
+            {
+                injectedTicket = Ticket;
+            }
+
+            var effective = baseContext.With(injectedTicket);
             if (route.InjectParameter && parameter is not null)
                 effective = effective.With(parameter);
             if (route.ViewType is { } viewType)
                 effective = FeatureScopeRegistry.PrepareViewContext(effective, viewType);
             return effective;
         }
+
+        public override void BindProxyTicket() => RebindProxyTicket?.Invoke(Ticket);
         public override Func<ViewContext, IManagedView> CreateView => viewContext => route.Create(viewContext, parameter);
+
         public override void FinishResult<TValue>(TValue result)
         {
             if (typeof(TValue) != typeof(TResult))
                 throw new InvalidOperationException("A navigation result did not match its ticket type.");
             Ticket.Finish(new NavigationResult<TResult>(true, (TResult?)(object?)result));
         }
+
         public override void FinishWithoutResult() => Ticket.Finish(new NavigationResult<TResult>(false, default));
     }
 
-    private sealed record CachedView(object Route, object? Parameter, IManagedView View, LifetimeScope Lifetime, Gtk.Widget? Root);
+    private sealed record CachedView(
+        object DestinationIdentity,
+        object? Parameter,
+        IManagedView View,
+        LifetimeScope Lifetime,
+        Gtk.Widget? Root,
+        Action<object?>? RebindTicket)
+    {
+        public void UnbindTicket() => RebindTicket?.Invoke(null);
+    }
 }

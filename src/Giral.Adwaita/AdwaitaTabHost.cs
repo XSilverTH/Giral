@@ -45,6 +45,13 @@ public sealed class AdwaitaTabHost : INavigationHost
         {
             var native = _view.Append(page.Slot);
             native.Title = page.Title;
+            if (!string.IsNullOrWhiteSpace(page.IconName))
+            {
+                using var icon = Gio.ThemedIcon.New(page.IconName);
+                native.SetIcon(icon);
+            }
+            if (page.NeedsAttention)
+                native.SetNeedsAttention(true);
             var entry = new TabEntry(page, native);
             _tabs.Add(page.Id, entry);
             _idsByTab.Add(native, page.Id);

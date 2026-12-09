@@ -87,7 +87,13 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
 
     protected NavigationController Navigation => Context.Get<NavigationController>();
 
-    protected NavigationController CreateNavigation(Gtk.Stack stack) => stack.CreateNavigation(Context);
+    protected DestinationSelector Destinations => Context.Get<DestinationSelector>();
+
+    protected NavigationController CreateNavigation(Gtk.Stack stack, NavigationOptions? options = null) =>
+        new(Context, new GtkStackNavigationHost(stack ?? throw new ArgumentNullException(nameof(stack))), options);
+
+    protected NavigationController CreateNavigation(INavigationHost host, NavigationOptions? options = null) =>
+        new(Context, host, options);
 
     protected DestinationSelector CreateSelector(INavigationHost host) => new(Context, host);
 

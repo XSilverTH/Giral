@@ -13,6 +13,7 @@ internal static class NavigationChecks
         await CheckAdwaitaPrimaryHostsAsync(dispatcher);
         await CheckSelfInitiatedNavigationFromButtonHandlerAsync(dispatcher);
         await CheckDeclarativeDiRoutesAndSelectorsAsync(dispatcher);
+        await CheckObservableNavigationOperationsAndCachingAsync(dispatcher);
     }
 
     private static async Task CheckGtkNavigationAsync(IUiDispatcher dispatcher)
@@ -362,7 +363,7 @@ internal static class NavigationChecks
         await using var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
             .AddSingleton(tracker)
             .BuildServiceProvider();
-        var context = new ViewContext(services, owner, dispatcher);
+        var context = new ViewContext(services, owner, dispatcher).With(new NavigationFeature("shell"));
         var stack = Gtk.Stack.New();
         var controller = stack.CreateNavigation(context);
         try
@@ -388,6 +389,264 @@ internal static class NavigationChecks
         {
             await controller.DisposeAsync().AsTask().WaitAsync(timeout);
             stack.Dispose();
+        }
+    }
+
+    private static async Task CheckObservableNavigationOperationsAndCachingAsync(IUiDispatcher dispatcher)
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        await using var owner = new LifetimeScope();
+        var tracker = new DiNavTracker();
+        await using var services = new ServiceCollection()
+            .AddSingleton(tracker)
+            .BuildServiceProvider();
+        var context = new ViewContext(services, owner, dispatcher).With(new NavigationFeature("shell"));
+
+        // 1. Adw.ViewStack icons, hidden switcher page, badge metadata, and observable DestinationSelector bindings
+        var viewStack = Adw.ViewStack.New();
+        var switcher = Adw.ViewSwitcher.New();
+        switcher.SetStack(viewStack);
+        var selector = viewStack.CreateSelector(context);
+        var headerLabel = Gtk.Label.New("");
+        var bindings = new BindingScope(owner, dispatcher);
+        bindings.Bind(headerLabel, l => l.Label_).From(selector, s => $"{s.SelectedTitle ?? "None"}:{s.SelectedIconName ?? ""}");
+        bindings.Commit();
+
+        var selectionEvents = new List<(string? Prev, string? Curr)>();
+        selector.SelectionChanged += (_, e) => selectionEvents.Add((e.PreviousId, e.CurrentId));
+
+        var guardedHome = new NavigationFixture("home");
+        selector.Register("home", "Home", "home", (_, _) => guardedHome,
+            new NavigationDestinationOptions(IconName: "go-home-symbolic", BadgeNumber: 3, NeedsAttention: true));
+        selector.Register<DiRootView>("subs", "Subscriptions", iconName: "subscriptions-symbolic");
+        selector.Register<DiRootView>("hidden-detail", "Hidden Detail", iconName: "folder-symbolic", visibleInSwitcher: false);
+
+        var homePage = selector.GetViewStackPage("home");
+        var hiddenPage = selector.GetViewStackPage("hidden-detail");
+        Require(homePage.GetIconName() == "go-home-symbolic" && homePage.GetBadgeNumber() == 3 && homePage.GetNeedsAttention(),
+            "AdwaitaViewStackHost did not apply native icon/badge/needs-attention metadata.");
+        Require(!hiddenPage.GetVisible(),
+            "Hidden destination did not set Adw.ViewStackPage.Visible = false.");
+
+        Require(await selector.SelectAsync("home").AsTask().WaitAsync(timeout), "Selecting home destination failed.");
+        await dispatcher.InvokeAsync(static () => { });
+        Require(selector.SelectedId == "home" && selector.SelectedTitle == "Home" && headerLabel.GetLabel() == "Home:go-home-symbolic",
+            $"Observable DestinationSelector binding mismatch: '{headerLabel.GetLabel()}'.");
+        Require(selectionEvents.Count == 1 && selectionEvents[0] == (null, "home"),
+            "DestinationSelector.SelectionChanged did not fire on committed selection.");
+
+        // Guard rejection must NOT fire SelectionChanged or change observable SelectedId!
+        guardedHome.GuardAllowsLeave = false;
+        Require(!await selector.SelectAsync("subs").AsTask().WaitAsync(timeout),
+            "Guard rejection should return false.");
+        Require(selector.SelectedId == "home" && selectionEvents.Count == 1,
+            "Rejected destination transition erroneously mutated observable selection state.");
+        guardedHome.GuardAllowsLeave = true;
+
+        // Hidden destination remains navigable even while hidden from ViewSwitcher!
+        Require(await selector.SelectAsync("hidden-detail").AsTask().WaitAsync(timeout),
+            "Hidden Adw.ViewStack destination could not be navigated to.");
+        Require(selector.SelectedId == "hidden-detail" && ReferenceEquals(viewStack.GetVisibleChild(), selector.SelectedPage!.Slot),
+            "Hidden destination did not become the visible Adw.ViewStack child.");
+
+        // 2. Observable NavigationController on Adw.NavigationView: CanGoBack, PreviousTitle, PopToRoot, ReplaceRoot, Transient, Nested activation
+        var navView = Adw.NavigationView.New();
+        var nav = navView.CreateNavigation(context, new NavigationOptions(DestinationCacheLimit: 2));
+        var backButton = Gtk.Button.New();
+        bindings.Bind(backButton, b => b.Visible).From(nav, n => n.CanGoBack);
+        bindings.Bind(backButton, b => b.TooltipText).From(nav, n => n.PreviousTitle is { } prev ? $"Back to {prev}" : "");
+        bindings.Commit();
+
+        var navEvents = new List<NavigationChangeKind>();
+        nav.Navigated += (_, e) => navEvents.Add(e.Kind);
+
+        var shellRoute = new NavigationRoute<NavigationUnit, NavigationUnit>("Shell", (_, _) => new NestedShellView());
+        var rootTicket = await nav.PushAsync(shellRoute).AsTask().WaitAsync(timeout);
+        await dispatcher.InvokeAsync(static () => { });
+        Require(rootTicket is not null && nav.Depth == 1 && !nav.CanGoBack && !backButton.GetVisible() && nav.CurrentTitle == "Shell",
+            "Initial NavigationController observable state mismatch.");
+
+        var shellView = NestedShellView.LastCreated!;
+        Require(shellView.InnerTab.ActiveCount == 1 && shellView.InnerTab.DeactiveCount == 0,
+            "Nested inner ViewStack destination was not activated with outer shell.");
+
+        // Push detail over nested shell -> inner ViewStack destination must deactivate; Back -> must re-activate!
+        var detail1 = await nav.PushAsync<DiRootView>("Channel").AsTask().WaitAsync(timeout);
+        await dispatcher.InvokeAsync(static () => { });
+        Require(detail1 is not null && nav.Depth == 2 && nav.CanGoBack && backButton.GetVisible() && backButton.GetTooltipText() == "Back to Shell",
+            $"Reactive BackButton binding mismatch: visible={backButton.GetVisible()}, tooltip='{backButton.GetTooltipText()}'.");
+        Require(shellView.InnerTab.DeactiveCount == 1,
+            "Pushing detail over nested shell did not deactivate inner ViewStack destination.");
+
+        // Push transient fullscreen view -> IsCurrentTransient == true; pushing another normal view replaces the transient entry!
+        var playerTicket = await nav.PushTransientAsync<DiRootView>("Fullscreen Player").AsTask().WaitAsync(timeout);
+        await dispatcher.InvokeAsync(static () => { });
+        Require(playerTicket is not null && nav.IsCurrentTransient && nav.Depth == 3 && nav.HistoryDepth == 2,
+            $"Transient push state mismatch: depth={nav.Depth}, historyDepth={nav.HistoryDepth}, transient={nav.IsCurrentTransient}.");
+
+        var searchTicket = await nav.PushAsync<DiRootView>("Search").AsTask().WaitAsync(timeout);
+        await dispatcher.InvokeAsync(static () => { });
+        Require(searchTicket is not null && !nav.IsCurrentTransient && nav.Depth == 3 && nav.PreviousTitle == "Channel",
+            $"Pushing over transient page did not replace transient entry (depth={nav.Depth}, prev='{nav.PreviousTitle}').");
+        Require(!(await playerTicket!.Result.WaitAsync(timeout)).HasResult,
+            "Replaced transient entry ticket did not complete cleanly without result.");
+
+        // PopToRootAsync returns straight to Shell and re-activates inner ViewStack destination!
+        Require(await nav.PopToRootAsync().AsTask().WaitAsync(timeout), "PopToRootAsync failed.");
+        await dispatcher.InvokeAsync(static () => { });
+        Require(nav.Depth == 1 && !nav.CanGoBack && nav.CurrentTitle == "Shell" && !backButton.GetVisible(),
+            "PopToRootAsync did not restore root observable state.");
+        Require(shellView.InnerTab.ActiveCount == 2,
+            "PopToRootAsync did not re-activate nested inner ViewStack destination.");
+
+        // Native Adw.NavigationView.Pop() commits observable state too!
+        _ = await nav.PushAsync<DiRootView>("NativePopPage").AsTask().WaitAsync(timeout);
+        await dispatcher.InvokeAsync(static () => { });
+        Require(nav.Depth == 2 && nav.CanGoBack, "Push before native pop failed.");
+        Require(navView.Pop(), "Native Adw.NavigationView.Pop() returned false.");
+        for (var i = 0; i < 20 && nav.Depth != 1; i++)
+        {
+            await Task.Delay(10);
+            await dispatcher.InvokeAsync(static () => { });
+        }
+        Require(nav.Depth == 1 && !nav.CanGoBack && navEvents.Contains(NavigationChangeKind.NativePop),
+            $"Native pop did not commit observable state (depth={nav.Depth}).");
+
+        // 3. Stable destination identity + rebindable ticket proxy + bounded LRU cache eviction (limit = 2)
+        CachedTicketView.ResetCounters();
+        var t1 = await nav.PushAsync<CachedTicketView, string, int>("Cached A", "A", NavigationCachePolicy.PerDestination).AsTask().WaitAsync(timeout);
+        Require(t1 is not null && CachedTicketView.CreatedCount == 1, "First cached push did not create view.");
+        Require(await CachedTicketView.LastCreated!.CompleteWithAsync(101).AsTask().WaitAsync(timeout),
+            "First cached view ticket completion failed.");
+        var r1 = await t1!.Result.WaitAsync(timeout);
+        Require(r1 is { HasResult: true, Value: 101 }, "First cached visit did not return result 101.");
+
+        // Revisit SAME typed destination via a fresh PushAsync<TView, ...> call -> MUST hit cache AND rebind ticket!
+        var t2 = await nav.PushAsync<CachedTicketView, string, int>("Cached A", "A", NavigationCachePolicy.PerDestination).AsTask().WaitAsync(timeout);
+        Require(t2 is not null && CachedTicketView.CreatedCount == 1,
+            $"Typed PushAsync<TView, ...> did not preserve stable PerDestination identity (created={CachedTicketView.CreatedCount}).");
+        Require(await CachedTicketView.LastCreated!.CompleteWithAsync(202).AsTask().WaitAsync(timeout),
+            "Revisited cached view had a stale NavigationTicket and could not complete visit 2!");
+        var r2 = await t2!.Result.WaitAsync(timeout);
+        Require(r2 is { HasResult: true, Value: 202 }, "Revisited cached view did not return result 202.");
+
+        // Eviction test (DestinationCacheLimit = 2): cache A (already cached), then B, then C -> A must be evicted and disposed!
+        _ = await nav.PushAsync<CachedTicketView, string, int>("Cached B", "B", NavigationCachePolicy.PerDestination).AsTask().WaitAsync(timeout);
+        await nav.BackAsync().AsTask().WaitAsync(timeout);
+        _ = await nav.PushAsync<CachedTicketView, string, int>("Cached C", "C", NavigationCachePolicy.PerDestination).AsTask().WaitAsync(timeout);
+        await nav.BackAsync().AsTask().WaitAsync(timeout);
+        await dispatcher.InvokeAsync(static () => { });
+        for (var i = 0; i < 20 && CachedTicketView.DisposedCount < 1; i++)
+        {
+            await Task.Delay(10);
+            await dispatcher.InvokeAsync(static () => { });
+        }
+        Require(CachedTicketView.DisposedCount == 1,
+            $"Bounded LRU destination cache did not evict oldest cached view (disposed={CachedTicketView.DisposedCount}).");
+
+        // 4. ReplaceRootAsync clears obsolete history and cached views cleanly, and handles failed init rollback!
+        var failingRoute = new NavigationRoute<NavigationUnit, NavigationUnit>("Broken", (_, _) => throw new InvalidOperationException("boom"));
+        var initFailed = false;
+        try { await nav.ReplaceRootAsync(failingRoute, NavigationUnit.Value).AsTask().WaitAsync(timeout); }
+        catch (InvalidOperationException) { initFailed = true; }
+        Require(initFailed && nav.Depth == 1 && nav.CurrentTitle == "Shell",
+            "Failed ReplaceRootAsync did not roll back cleanly to previous root.");
+
+        var newRoot = await nav.ReplaceRootAsync<DiRootView>("Fresh Root", clearCache: true).AsTask().WaitAsync(timeout);
+        await dispatcher.InvokeAsync(static () => { });
+        for (var i = 0; i < 20 && CachedTicketView.DisposedCount < 3; i++)
+        {
+            await Task.Delay(10);
+            await dispatcher.InvokeAsync(static () => { });
+        }
+        Require(newRoot is not null && nav.Depth == 1 && !nav.CanGoBack && nav.CurrentTitle == "Fresh Root" && CachedTicketView.DisposedCount == 3,
+            $"ReplaceRootAsync did not replace root and clear cache (title='{nav.CurrentTitle}', disposed={CachedTicketView.DisposedCount}).");
+
+        await nav.DisposeAsync().AsTask().WaitAsync(timeout);
+        await selector.DisposeAsync().AsTask().WaitAsync(timeout);
+        navView.Dispose();
+        viewStack.Dispose();
+    }
+
+    private sealed class NestedShellView : View<Gtk.Box>
+    {
+        public static NestedShellView? LastCreated { get; private set; }
+        private Adw.ViewStack? stack;
+        private DestinationSelector? selector;
+
+        public NestedShellView()
+        {
+            LastCreated = this;
+        }
+
+        protected override ViewBlueprint Blueprint =>
+            new(typeof(ChildPanel).Assembly, "/giral/Giral.Gallery/ChildPanel.ui", "child_panel");
+
+        public TrackingTabView InnerTab { get; } = new();
+
+        protected override void BindBlueprint(Gtk.Builder builder)
+        {
+            stack = Adw.ViewStack.New();
+            Root.Append(stack);
+            selector = stack.CreateSelector(Context);
+            selector.Register("tab1", "Tab 1", "tab1", (_, _) => InnerTab, new NavigationDestinationOptions(IconName: "go-home-symbolic"));
+            _ = selector.SelectAsync("tab1");
+        }
+
+        protected override void ClearBlueprint()
+        {
+            stack = null;
+            selector = null;
+        }
+    }
+
+    private sealed class TrackingTabView : IManagedView
+    {
+        public int ActiveCount { get; private set; }
+        public int DeactiveCount { get; private set; }
+        public Gtk.Widget CreateRoot() => Gtk.Label.New("Inner Tab");
+        public void AttachContext(ViewContext context) { }
+        public void Activate() => ActiveCount++;
+        public ValueTask DeactivateAsync()
+        {
+            DeactiveCount++;
+            return ValueTask.CompletedTask;
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class CachedTicketView : IManagedView
+    {
+        public static int CreatedCount { get; private set; }
+        public static int DisposedCount { get; private set; }
+        public static CachedTicketView? LastCreated { get; private set; }
+
+        public static void ResetCounters()
+        {
+            CreatedCount = 0;
+            DisposedCount = 0;
+            LastCreated = null;
+        }
+
+        private readonly NavigationTicket<int> ticket;
+
+        public CachedTicketView(string parameter, NavigationTicket<int> ticket)
+        {
+            _ = parameter;
+            this.ticket = ticket;
+            CreatedCount++;
+            LastCreated = this;
+        }
+
+        public ValueTask<bool> CompleteWithAsync(int value) => ticket.CompleteAsync(value);
+        public Gtk.Widget CreateRoot() => Gtk.Label.New("Cached");
+        public void AttachContext(ViewContext context) { }
+        public void Activate() { }
+        public ValueTask DeactivateAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync()
+        {
+            DisposedCount++;
+            return ValueTask.CompletedTask;
         }
     }
 

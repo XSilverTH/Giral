@@ -1,19 +1,28 @@
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Giral;
 
-/// <summary>Owns independent, lazily-created primary destination views.</summary>
-public sealed class DestinationSelector : IAsyncDisposable
+/// <summary>Owns independent, lazily-created primary destination views with observable selection state.</summary>
+public sealed class DestinationSelector : IAsyncDisposable, INotifyPropertyChanged
 {
+    private static readonly PropertyChangedEventArgs SelectedIdChangedArgs = new(nameof(SelectedId));
+    private static readonly PropertyChangedEventArgs SelectedTitleChangedArgs = new(nameof(SelectedTitle));
+    private static readonly PropertyChangedEventArgs SelectedIconNameChangedArgs = new(nameof(SelectedIconName));
+    private static readonly PropertyChangedEventArgs SelectedPageChangedArgs = new(nameof(SelectedPage));
+
     private readonly ViewContext ownerContext;
     private readonly INavigationHost host;
     private readonly LifetimeScope hostLifetime;
     private readonly Dictionary<string, Destination> destinations = new(StringComparer.Ordinal);
+    private readonly List<NavigationPage> orderedPages = [];
     private readonly SemaphoreSlim operations = new(1, 1);
     private readonly List<Task> retiringWork = new();
+    private readonly IDisposable? coordinatorRegistration;
+    private bool hostActive = true;
     private Destination? current;
-    private string? selectedId;
+    private NavigationPage? selectedPage;
     private bool retired;
     private bool releasingHost;
     private bool changingHost;
@@ -30,23 +39,56 @@ public sealed class DestinationSelector : IAsyncDisposable
         hostLifetime.OnRetire(OnHostRetired);
         hostLifetime.OnReleaseAsync(OnHostReleaseAsync);
         host.Selected += OnHostSelected;
+
+        if (ownerContext.ActivationCoordinator is { } coordinator)
+        {
+            hostActive = coordinator.IsActive;
+            coordinatorRegistration = coordinator.Subscribe(OnParentActivated, OnParentDeactivatedAsync);
+        }
     }
 
-    public string? SelectedId => selectedId;
+    public INavigationHost Host => host;
+    public NavigationPage? SelectedPage => selectedPage;
+    public string? SelectedId => selectedPage?.Id;
+    public string? SelectedTitle => selectedPage?.Title;
+    public string? SelectedIconName => selectedPage?.IconName;
+    public IReadOnlyList<NavigationPage> Destinations => orderedPages;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public event EventHandler<DestinationSelectionChangedEventArgs>? SelectionChanged;
 
     /// <summary>Registers a DI-activated view type as a lazy navigation destination.</summary>
     public void Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
         string id,
         string title,
         bool retain = true)
+        where TView : class, IManagedView =>
+        Register<TView>(id, title, new NavigationDestinationOptions(Retain: retain));
+
+    /// <summary>Registers a DI-activated view type with optional icon and switcher visibility metadata.</summary>
+    public void Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
+        string id,
+        string title,
+        string? iconName,
+        bool visibleInSwitcher = true,
+        bool retain = true)
+        where TView : class, IManagedView =>
+        Register<TView>(id, title, new NavigationDestinationOptions(iconName, visibleInSwitcher, Retain: retain));
+
+    /// <summary>Registers a DI-activated view type with full native destination metadata.</summary>
+    public void Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView>(
+        string id,
+        string title,
+        NavigationDestinationOptions options)
         where TView : class, IManagedView
     {
+        ArgumentNullException.ThrowIfNull(options);
         RegisterCore(
             id,
             title,
+            options,
             ctx => FeatureScopeRegistry.PrepareViewContext(ctx, typeof(TView)),
-            ctx => ActivatorUtilities.CreateInstance<TView>(ctx.Services),
-            retain);
+            ctx => ActivatorUtilities.CreateInstance<TView>(ctx.Services));
     }
 
     /// <summary>Registers a DI-activated view type with a contextual parameter as a lazy navigation destination.</summary>
@@ -55,33 +97,69 @@ public sealed class DestinationSelector : IAsyncDisposable
         string title,
         TParameter parameter,
         bool retain = true)
+        where TView : class, IManagedView =>
+        Register<TView, TParameter>(id, title, parameter, new NavigationDestinationOptions(Retain: retain));
+
+    /// <summary>Registers a DI-activated view type with a contextual parameter, optional icon, and switcher visibility metadata.</summary>
+    public void Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter>(
+        string id,
+        string title,
+        TParameter parameter,
+        string? iconName,
+        bool visibleInSwitcher = true,
+        bool retain = true)
+        where TView : class, IManagedView =>
+        Register<TView, TParameter>(id, title, parameter, new NavigationDestinationOptions(iconName, visibleInSwitcher, Retain: retain));
+
+    /// <summary>Registers a DI-activated view type with a contextual parameter and full native destination metadata.</summary>
+    public void Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TView, TParameter>(
+        string id,
+        string title,
+        TParameter parameter,
+        NavigationDestinationOptions options)
         where TView : class, IManagedView
     {
+        ArgumentNullException.ThrowIfNull(options);
         RegisterCore(
             id,
             title,
+            options,
             ctx =>
             {
                 var withParam = parameter is not null ? ctx.With(parameter) : ctx;
                 return FeatureScopeRegistry.PrepareViewContext(withParam, typeof(TView));
             },
-            ctx => ActivatorUtilities.CreateInstance<TView>(ctx.Services),
-            retain);
+            ctx => ActivatorUtilities.CreateInstance<TView>(ctx.Services));
     }
 
     /// <summary>Registers a native destination without constructing its managed view.</summary>
-    public void Register<T>(string id, string title, T parameter, Func<ViewContext, T, IManagedView> factory, bool retain = true)
+    public void Register<T>(
+        string id,
+        string title,
+        T parameter,
+        Func<ViewContext, T, IManagedView> factory,
+        bool retain = true) =>
+        Register(id, title, parameter, factory, new NavigationDestinationOptions(Retain: retain));
+
+    /// <summary>Registers a custom-factory destination with full native destination metadata.</summary>
+    public void Register<T>(
+        string id,
+        string title,
+        T parameter,
+        Func<ViewContext, T, IManagedView> factory,
+        NavigationDestinationOptions options)
     {
         ArgumentNullException.ThrowIfNull(factory);
-        RegisterCore(id, title, null, context => factory(context, parameter), retain);
+        ArgumentNullException.ThrowIfNull(options);
+        RegisterCore(id, title, options, null, context => factory(context, parameter));
     }
 
     private void RegisterCore(
         string id,
         string title,
+        NavigationDestinationOptions options,
         Func<ViewContext, ViewContext>? prepareContext,
-        Func<ViewContext, IManagedView> factory,
-        bool retain)
+        Func<ViewContext, IManagedView> factory)
     {
         ownerContext.Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(retired || !hostLifetime.IsActive, this);
@@ -91,13 +169,24 @@ public sealed class DestinationSelector : IAsyncDisposable
         if (destinations.ContainsKey(id))
             throw new ArgumentException($"A destination with id '{id}' is already registered.", nameof(id));
 
-        var page = new NavigationPage(id, title, Gtk.Box.New(Gtk.Orientation.Vertical, 0));
-        var destination = new Destination(page, factory, retain) { PrepareContext = prepareContext };
+        var page = new NavigationPage(
+            id,
+            title,
+            Gtk.Box.New(Gtk.Orientation.Vertical, 0),
+            options.IconName,
+            options.VisibleInSwitcher,
+            options.UseUnderline,
+            CanPop: true,
+            IsTransient: false,
+            options.BadgeNumber,
+            options.NeedsAttention);
+        var destination = new Destination(page, factory, options.Retain) { PrepareContext = prepareContext };
         registering = true;
         try
         {
             host.Add(page);
             destinations.Add(id, destination);
+            orderedPages.Add(page);
         }
         catch
         {
@@ -171,7 +260,7 @@ public sealed class DestinationSelector : IAsyncDisposable
                 token.ThrowIfCancellationRequested();
                 if (target.View is null)
                     await CreateViewAsync(target);
-                else
+                else if (hostActive)
                 {
                     target.Activated = true;
                     target.View.Activate();
@@ -180,7 +269,7 @@ public sealed class DestinationSelector : IAsyncDisposable
                 token.ThrowIfCancellationRequested();
                 SetHostPage(target.Page);
                 current = target;
-                selectedId = target.Page.Id;
+                CommitSelection(target.Page);
                 return true;
             }
             catch
@@ -209,7 +298,7 @@ public sealed class DestinationSelector : IAsyncDisposable
                     {
                         if (previous.View is null)
                             await CreateViewAsync(previous);
-                        else if (!previous.Activated)
+                        else if (hostActive && !previous.Activated)
                         {
                             previous.Activated = true;
                             previous.View.Activate();
@@ -223,7 +312,7 @@ public sealed class DestinationSelector : IAsyncDisposable
                     }
                 }
                 current = previous;
-                selectedId = previous?.Page.Id;
+                selectedPage = previous?.Page;
                 throw;
             }
         }
@@ -243,9 +332,53 @@ public sealed class DestinationSelector : IAsyncDisposable
         return hostLifetime.DisposeAsync();
     }
 
+    private void OnParentActivated()
+    {
+        if (retired || !hostLifetime.IsActive)
+            return;
+        hostActive = true;
+        if (current is { View: not null, Activated: false })
+        {
+            current.Activated = true;
+            current.View.Activate();
+        }
+    }
+
+    private async ValueTask OnParentDeactivatedAsync()
+    {
+        hostActive = false;
+        if (current is { View: not null, Activated: true })
+        {
+            current.Activated = false;
+            await current.View.DeactivateAsync();
+        }
+    }
+
+    private void CommitSelection(NavigationPage? next)
+    {
+        var previous = selectedPage;
+        if (ReferenceEquals(previous, next))
+            return;
+        selectedPage = next;
+
+        if (PropertyChanged is not null)
+        {
+            PropertyChanged(this, SelectedPageChangedArgs);
+            if (!string.Equals(previous?.Id, next?.Id, StringComparison.Ordinal))
+                PropertyChanged(this, SelectedIdChangedArgs);
+            if (!string.Equals(previous?.Title, next?.Title, StringComparison.Ordinal))
+                PropertyChanged(this, SelectedTitleChangedArgs);
+            if (!string.Equals(previous?.IconName, next?.IconName, StringComparison.Ordinal))
+                PropertyChanged(this, SelectedIconNameChangedArgs);
+        }
+
+        SelectionChanged?.Invoke(this, new DestinationSelectionChangedEventArgs(previous, next));
+    }
+
     private void OnHostRetired()
     {
         retired = true;
+        coordinatorRegistration?.Dispose();
         host.Selected -= OnHostSelected;
     }
 
@@ -265,8 +398,9 @@ public sealed class DestinationSelector : IAsyncDisposable
                 catch (Exception ex) { failure = Combine(failure, ex); }
             }
             destinations.Clear();
+            orderedPages.Clear();
             current = null;
-            selectedId = null;
+            selectedPage = null;
 
             var pending = retiringWork.ToArray();
             retiringWork.Clear();
@@ -308,13 +442,16 @@ public sealed class DestinationSelector : IAsyncDisposable
             destination.Page.Slot.Append(root);
             if (destination.HasSavedState && view is INavigationParticipant participant)
                 participant.RestoreState(destination.SavedState);
-            activationAttempted = true;
-            view.Activate();
-            ownerContext.Dispatcher.VerifyAccess();
+            if (hostActive)
+            {
+                activationAttempted = true;
+                view.Activate();
+                ownerContext.Dispatcher.VerifyAccess();
+            }
             destination.View = view;
             destination.Root = root;
             destination.Lifetime = lifetime;
-            destination.Activated = true;
+            destination.Activated = hostActive;
         }
         catch
         {
@@ -505,7 +642,7 @@ public sealed class DestinationSelector : IAsyncDisposable
     {
         SetHostPage(previous.Page);
         current = previous;
-        selectedId = previous.Page.Id;
+        selectedPage = previous.Page;
     }
 
     private void SetHostPage(NavigationPage page)
