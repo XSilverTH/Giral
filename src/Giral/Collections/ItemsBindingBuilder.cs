@@ -160,6 +160,17 @@ public class ItemsBindingTarget
         return builder;
     }
 
+    public ItemsBindingBuilder<T> ItemsSource<T, TKey, TCursor>(CursorPagedItems<T, TKey, TCursor> pager)
+        where T : class
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(pager);
+        var builder = new ItemsBindingBuilder<T>(Scope, Context, SurfaceFactory);
+        builder.Configuration.ExternalModel = pager.Model;
+        builder.Configuration.ExternalIncremental = pager.CreateState();
+        return builder;
+    }
+
     public ItemsBindingBuilder<T> IncrementalLoading<T>(
         Func<int, int, CancellationToken, Task<PagedItemsPage<T>>> fetch,
         int pageSize = 40,
@@ -169,6 +180,18 @@ public class ItemsBindingTarget
         ArgumentNullException.ThrowIfNull(fetch);
         var builder = new ItemsBindingBuilder<T>(Scope, Context, SurfaceFactory);
         builder.IncrementalLoading(fetch, pageSize, prefetchThreshold, loadInitialPage);
+        return builder;
+    }
+
+    public ItemsBindingBuilder<T> IncrementalLoading<T, TCursor>(
+        Func<TCursor?, CancellationToken, Task<CursorPage<T, TCursor>>> fetch,
+        int prefetchThreshold = 8,
+        bool loadInitialPage = true,
+        CursorPaginationOptions<TCursor>? options = null) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(fetch);
+        var builder = new ItemsBindingBuilder<T>(Scope, Context, SurfaceFactory);
+        builder.IncrementalLoading(fetch, prefetchThreshold, loadInitialPage, options);
         return builder;
     }
 
@@ -239,6 +262,17 @@ public class ItemsBindingTarget<TSource> : ItemsBindingTarget
     public new ItemsBindingBuilder<TSource, T> ItemsSource<T>(BindingEndpoint<ObservableCollection<T>> source) where T : class =>
         CreateEndpointItemsSource<ObservableCollection<T>, T>(source);
 
+    public new ItemsBindingBuilder<TSource, T> ItemsSource<T, TKey, TCursor>(CursorPagedItems<T, TKey, TCursor> pager)
+        where T : class
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(pager);
+        var builder = new ItemsBindingBuilder<TSource, T>(Scope, Source, Context, SurfaceFactory);
+        builder.Configuration.ExternalModel = pager.Model;
+        builder.Configuration.ExternalIncremental = pager.CreateState();
+        return builder;
+    }
+
     public new ItemsBindingBuilder<TSource, T> IncrementalLoading<T>(
         Func<int, int, CancellationToken, Task<PagedItemsPage<T>>> fetch,
         int pageSize = 40,
@@ -248,6 +282,18 @@ public class ItemsBindingTarget<TSource> : ItemsBindingTarget
         ArgumentNullException.ThrowIfNull(fetch);
         var builder = new ItemsBindingBuilder<TSource, T>(Scope, Source, Context, SurfaceFactory);
         builder.IncrementalLoading(fetch, pageSize, prefetchThreshold, loadInitialPage);
+        return builder;
+    }
+
+    public new ItemsBindingBuilder<TSource, T> IncrementalLoading<T, TCursor>(
+        Func<TCursor?, CancellationToken, Task<CursorPage<T, TCursor>>> fetch,
+        int prefetchThreshold = 8,
+        bool loadInitialPage = true,
+        CursorPaginationOptions<TCursor>? options = null) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(fetch);
+        var builder = new ItemsBindingBuilder<TSource, T>(Scope, Source, Context, SurfaceFactory);
+        builder.IncrementalLoading(fetch, prefetchThreshold, loadInitialPage, options);
         return builder;
     }
 
@@ -310,6 +356,17 @@ public sealed class ColumnItemsBindingTarget : ItemsBindingTarget
             "or pass a BindingEndpoint<T> or collection instance.");
     }
 
+    public new ColumnItemsBindingBuilder<T> ItemsSource<T, TKey, TCursor>(CursorPagedItems<T, TKey, TCursor> pager)
+        where T : class
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(pager);
+        var builder = new ColumnItemsBindingBuilder<T>(Scope, Context, SurfaceFactory);
+        builder.Configuration.ExternalModel = pager.Model;
+        builder.Configuration.ExternalIncremental = pager.CreateState();
+        return builder;
+    }
+
     public new ColumnItemsBindingBuilder<T> IncrementalLoading<T>(
         Func<int, int, CancellationToken, Task<PagedItemsPage<T>>> fetch,
         int pageSize = 40,
@@ -319,6 +376,18 @@ public sealed class ColumnItemsBindingTarget : ItemsBindingTarget
         ArgumentNullException.ThrowIfNull(fetch);
         var builder = new ColumnItemsBindingBuilder<T>(Scope, Context, SurfaceFactory);
         builder.IncrementalLoading(fetch, pageSize, prefetchThreshold, loadInitialPage);
+        return builder;
+    }
+
+    public new ColumnItemsBindingBuilder<T> IncrementalLoading<T, TCursor>(
+        Func<TCursor?, CancellationToken, Task<CursorPage<T, TCursor>>> fetch,
+        int prefetchThreshold = 8,
+        bool loadInitialPage = true,
+        CursorPaginationOptions<TCursor>? options = null) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(fetch);
+        var builder = new ColumnItemsBindingBuilder<T>(Scope, Context, SurfaceFactory);
+        builder.IncrementalLoading(fetch, prefetchThreshold, loadInitialPage, options);
         return builder;
     }
 
@@ -379,6 +448,17 @@ public sealed class ColumnItemsBindingTarget<TSource> : ItemsBindingTarget<TSour
     public new ColumnItemsBindingBuilder<TSource, T> ItemsSource<T>(BindingEndpoint<IEnumerable<T>> source) where T : class =>
         CreateEndpointItemsSource<IEnumerable<T>, T>(source);
 
+    public new ColumnItemsBindingBuilder<TSource, T> ItemsSource<T, TKey, TCursor>(CursorPagedItems<T, TKey, TCursor> pager)
+        where T : class
+        where TKey : notnull
+    {
+        ArgumentNullException.ThrowIfNull(pager);
+        var builder = new ColumnItemsBindingBuilder<TSource, T>(Scope, Source, Context, SurfaceFactory);
+        builder.Configuration.ExternalModel = pager.Model;
+        builder.Configuration.ExternalIncremental = pager.CreateState();
+        return builder;
+    }
+
     public new ColumnItemsBindingBuilder<TSource, T> IncrementalLoading<T>(
         Func<int, int, CancellationToken, Task<PagedItemsPage<T>>> fetch,
         int pageSize = 40,
@@ -388,6 +468,18 @@ public sealed class ColumnItemsBindingTarget<TSource> : ItemsBindingTarget<TSour
         ArgumentNullException.ThrowIfNull(fetch);
         var builder = new ColumnItemsBindingBuilder<TSource, T>(Scope, Source, Context, SurfaceFactory);
         builder.IncrementalLoading(fetch, pageSize, prefetchThreshold, loadInitialPage);
+        return builder;
+    }
+
+    public new ColumnItemsBindingBuilder<TSource, T> IncrementalLoading<T, TCursor>(
+        Func<TCursor?, CancellationToken, Task<CursorPage<T, TCursor>>> fetch,
+        int prefetchThreshold = 8,
+        bool loadInitialPage = true,
+        CursorPaginationOptions<TCursor>? options = null) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(fetch);
+        var builder = new ColumnItemsBindingBuilder<TSource, T>(Scope, Source, Context, SurfaceFactory);
+        builder.IncrementalLoading(fetch, prefetchThreshold, loadInitialPage, options);
         return builder;
     }
 
@@ -702,9 +794,71 @@ public abstract class ItemsBindingBuilderBase<T, TSelf> : IPendingBinding
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pageSize);
         ArgumentOutOfRangeException.ThrowIfNegative(prefetchThreshold);
         Configuration.IncrementalFetch = fetch;
+        Configuration.CursorIncrementalFactory = null;
         Configuration.PageSize = pageSize;
         Configuration.PrefetchThreshold = prefetchThreshold;
         Configuration.LoadInitialPage = loadInitialPage;
+        return Self;
+    }
+
+    public TSelf IncrementalLoading<TCursor>(
+        Func<TCursor?, CancellationToken, Task<CursorPage<T, TCursor>>> fetch,
+        int prefetchThreshold = 8,
+        bool loadInitialPage = true,
+        CursorPaginationOptions<TCursor>? options = null)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(fetch);
+        ArgumentOutOfRangeException.ThrowIfNegative(prefetchThreshold);
+        Configuration.IncrementalFetch = null;
+        Configuration.PrefetchThreshold = prefetchThreshold;
+        Configuration.LoadInitialPage = loadInitialPage;
+        Configuration.CursorIncrementalFactory = (lifetime, dispatcher, model, getObservable) =>
+        {
+            var core = new CursorPaginatorCore<T, TCursor>(
+                lifetime,
+                dispatcher,
+                model,
+                fetch,
+                options,
+                replaceItems: items =>
+                {
+                    if (getObservable() is { } obs)
+                    {
+                        obs.Clear();
+                        foreach (var item in items)
+                            obs.Add(item);
+                    }
+                    else
+                    {
+                        model.SetItems(items);
+                    }
+                },
+                appendItems: (items, deduplicate) =>
+                {
+                    if (getObservable() is { } obs)
+                    {
+                        foreach (var item in items)
+                            obs.Add(item);
+                    }
+                    else if (deduplicate)
+                    {
+                        model.AppendOrUpdateByKey(items);
+                    }
+                    else
+                    {
+                        model.AppendItems(items);
+                    }
+                },
+                clearItems: () =>
+                {
+                    if (getObservable() is { } obs)
+                        obs.Clear();
+                    else
+                        model.SetItems(Array.Empty<T>());
+                });
+            return core.CreateState();
+        };
         return Self;
     }
 

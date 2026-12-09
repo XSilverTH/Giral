@@ -166,9 +166,19 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
             multiSelection.Changed += () => config.OnMultiSelectionChanged(multiSelection.SelectedItems);
 
         // Incremental loading stage
+        var ownsIncremental = false;
         if (config.ExternalIncremental is not null)
         {
             incremental = config.ExternalIncremental;
+        }
+        else if (config.CursorIncrementalFactory is not null)
+        {
+            incremental = config.CursorIncrementalFactory(
+                context.Lifetime,
+                context.Dispatcher,
+                collectionModel,
+                () => observedObservable);
+            ownsIncremental = true;
         }
         else if (config.IncrementalFetch is not null)
         {
@@ -179,6 +189,7 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
                 config.IncrementalFetch,
                 config.PageSize);
             incremental = pagedRunner.CreateState();
+            ownsIncremental = true;
         }
 
         var slotOptions = new ItemSlotOptions<T>
@@ -234,8 +245,8 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
                 watchedVAdjustment.OnValueChanged += OnAdjustmentValueChanged;
         }
 
-        if (config.LoadInitialPage && pagedRunner is not null)
-            pagedRunner.TriggerLoadMore();
+        if (config.LoadInitialPage && ownsIncremental && incremental is not null)
+            incremental.TriggerLoadMore();
 
         config.ConfigureNative?.Invoke(new ItemsNativeContext(
             surface.Widget,
@@ -1035,6 +1046,7 @@ internal sealed class ItemsBindingConfiguration<T> where T : class
     public Func<LifetimeScope, Action, (Gtk.CustomSorter Sorter, Action Detach)>? ReactiveSortFactory { get; set; }
 
     public Func<int, int, CancellationToken, Task<PagedItemsPage<T>>>? IncrementalFetch { get; set; }
+    public Func<LifetimeScope, IUiDispatcher, ICollectionModel<T>, Func<ObservableCollection<T>?>, IncrementalCollectionState>? CursorIncrementalFactory { get; set; }
     public IncrementalCollectionState? ExternalIncremental { get; set; }
     public int PageSize { get; set; } = 40;
     public int PrefetchThreshold { get; set; } = 8;

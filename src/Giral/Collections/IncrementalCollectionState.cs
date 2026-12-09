@@ -7,8 +7,11 @@ public sealed class IncrementalCollectionState : INotifyPropertyChanged
 {
     private readonly Func<CancellationToken, Task<OperationDisposition>> loadMore;
     private readonly Action<Action<Exception>?, CancellationToken> triggerLoadMore;
+    private readonly Func<CancellationToken, Task<OperationDisposition>> refreshAsync;
     private readonly Action reset;
     private readonly Func<int> getOffset;
+    private readonly Func<int> getPageCount;
+    private readonly Func<object?> getCursor;
     private readonly Func<bool> getHasMore;
     private readonly Func<bool> getIsLoading;
     private readonly Func<bool> getCanLoadMore;
@@ -29,12 +32,22 @@ public sealed class IncrementalCollectionState : INotifyPropertyChanged
         Func<Exception?> getError,
         Func<string?> getErrorMessage,
         Func<bool> getHasError,
-        Func<AsyncOperationSnapshot> getState)
+        Func<AsyncOperationSnapshot> getState,
+        Func<CancellationToken, Task<OperationDisposition>>? refreshAsync = null,
+        Func<int>? getPageCount = null,
+        Func<object?>? getCursor = null)
     {
         this.loadMore = loadMore;
         this.triggerLoadMore = triggerLoadMore;
+        this.refreshAsync = refreshAsync ?? (ct =>
+        {
+            reset();
+            return loadMore(ct);
+        });
         this.reset = reset;
         this.getOffset = getOffset;
+        this.getPageCount = getPageCount ?? (static () => 0);
+        this.getCursor = getCursor ?? (static () => null);
         this.getHasMore = getHasMore;
         this.getIsLoading = getIsLoading;
         this.getCanLoadMore = getCanLoadMore;
@@ -46,6 +59,8 @@ public sealed class IncrementalCollectionState : INotifyPropertyChanged
     }
 
     public int Offset => getOffset();
+    public int PageCount => getPageCount();
+    public object? Cursor => getCursor();
     public bool HasMore => getHasMore();
     public bool IsLoading => getIsLoading();
     public bool CanLoadMore => getCanLoadMore();
@@ -61,6 +76,9 @@ public sealed class IncrementalCollectionState : INotifyPropertyChanged
 
     public void TriggerLoadMore(Action<Exception>? onError = null, CancellationToken cancellationToken = default) =>
         triggerLoadMore(onError, cancellationToken);
+
+    public Task<OperationDisposition> RefreshAsync(CancellationToken cancellationToken = default) =>
+        refreshAsync(cancellationToken);
 
     public void Reset() => reset();
 }

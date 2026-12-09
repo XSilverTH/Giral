@@ -7,10 +7,12 @@ internal interface ICollectionModel<T> : IDisposable where T : class
 {
     Gio.ListStore Store { get; }
     int Count { get; }
+    int MutationVersion { get; }
     T this[int index] { get; }
     bool IsObservingSource { get; }
     void SetItems(IEnumerable<T> items);
     void AppendItems(IReadOnlyList<T> items);
+    void AppendOrUpdateByKey(IReadOnlyList<T> items);
     void Observe(IEnumerable<T> items, INotifyCollectionChanged changes);
     void Move(int oldIndex, int newIndex);
     int IndexOf(T item);
@@ -36,6 +38,7 @@ public sealed class CollectionModel<T, TKey> : ICollectionModel<T>
     private INotifyCollectionChanged? observedChanges;
     private IDisposable? retireRelease;
     private IDisposable? release;
+    private int mutationVersion;
     private bool splicing;
     private bool disposed;
 
@@ -55,8 +58,10 @@ public sealed class CollectionModel<T, TKey> : ICollectionModel<T>
     public Gio.ListStore Store { get; }
 
     internal bool IsObservingSource => observedChanges is not null;
+    internal int MutationVersion => mutationVersion;
 
     bool ICollectionModel<T>.IsObservingSource => IsObservingSource;
+    int ICollectionModel<T>.MutationVersion => mutationVersion;
 
     internal event Action? RowsUpdatedInPlace;
     internal event Action? BeforeSplice;
@@ -102,6 +107,7 @@ public sealed class CollectionModel<T, TKey> : ICollectionModel<T>
     {
         ArgumentNullException.ThrowIfNull(items);
         VerifyCanMutate();
+        mutationVersion++;
         var snapshot = items as T[] ?? items.ToArray();
         DetachSource();
         Reconcile(snapshot);
@@ -114,6 +120,7 @@ public sealed class CollectionModel<T, TKey> : ICollectionModel<T>
         var snapshot = items as T[] ?? items.ToArray();
         if (snapshot.Length == 0)
             return;
+        mutationVersion++;
         var newKeys = new TKey[snapshot.Length];
         for (int i = 0; i < snapshot.Length; i++)
             newKeys[i] = keySelector(snapshot[i] ?? throw new ArgumentException(
@@ -125,6 +132,62 @@ public sealed class CollectionModel<T, TKey> : ICollectionModel<T>
         rows.AddRange(newRows);
         keys.AddRange(newKeys);
         Splice((uint)index, 0, newRows, (uint)newRows.Length);
+    }
+
+    public void AppendOrUpdateByKey(IReadOnlyList<T> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        VerifyCanMutate();
+        if (items.Count == 0)
+            return;
+        mutationVersion++;
+
+        var existingByKey = new Dictionary<TKey, int>(rows.Count, comparer);
+        for (int i = 0; i < keys.Count; i++)
+            existingByKey.TryAdd(keys[i], i);
+
+        var toAppendItems = new List<T>();
+        var toAppendKeys = new List<TKey>();
+        var updatedRows = new List<CollectionRow>();
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i] ?? throw new ArgumentException("Collection items cannot be null.", nameof(items));
+            var key = keySelector(item);
+            if (existingByKey.TryGetValue(key, out var existingIndex))
+            {
+                var row = rows[existingIndex];
+                if (!ReferenceEquals(row.Item, item))
+                {
+                    row.SetItem(item);
+                    updatedRows.Add(row);
+                }
+            }
+            else
+            {
+                existingByKey[key] = rows.Count + toAppendItems.Count;
+                toAppendItems.Add(item);
+                toAppendKeys.Add(key);
+            }
+        }
+
+        if (toAppendItems.Count > 0)
+        {
+            var newRows = new CollectionRow[toAppendItems.Count];
+            for (int i = 0; i < toAppendItems.Count; i++)
+                newRows[i] = CollectionRow.Create(toAppendItems[i]);
+            int index = rows.Count;
+            rows.AddRange(newRows);
+            keys.AddRange(toAppendKeys);
+            Splice((uint)index, 0, newRows, (uint)newRows.Length);
+        }
+
+        if (updatedRows.Count > 0)
+        {
+            foreach (var row in updatedRows)
+                row.NotifyChanged();
+            RowsUpdatedInPlace?.Invoke();
+        }
     }
 
     public void Observe(IReadOnlyList<T> items, INotifyCollectionChanged changes)
@@ -140,6 +203,7 @@ public sealed class CollectionModel<T, TKey> : ICollectionModel<T>
         if (ReferenceEquals(observedChanges, changes) && ReferenceEquals(observedItems, items))
             return;
         DetachSource();
+        mutationVersion++;
         Reconcile(items);
         SubscribeSource(changes);
         observedItems = items;
@@ -416,6 +480,7 @@ public sealed class CollectionModel<T, TKey> : ICollectionModel<T>
         if (splicing)
             throw new InvalidOperationException("Collection mutations cannot be nested during a store splice.");
         splicing = true;
+        mutationVersion++;
         try
         {
             BeforeSplice?.Invoke();

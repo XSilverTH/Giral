@@ -16,6 +16,7 @@ internal static class CollectionChecks
         await CheckCollectionChangesAsync(dispatcher);
         await CheckTypedSelectionAsync(dispatcher);
         await CheckPagingAsync(dispatcher);
+        await CheckCursorPagingAsync(window, dispatcher);
         await CheckListViewFactoryAsync(window, dispatcher);
 
         // High-level BindItems + Blueprint-backed template view suite
@@ -140,6 +141,288 @@ internal static class CollectionChecks
             model[0].Id == 1 && !pager.HasMore && requests.SequenceEqual([0, 0]),
             "Paging did not restart at zero and publish only the current page.");
         await owner.DisposeAsync();
+    }
+
+    private sealed record FeedCursor(string Token, int Generation);
+
+    private static async Task CheckCursorPagingAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        // 1. Variable page sizes, empty intermediate pages, strongly typed cursor, keyed deduplication, end-of-feed
+        await using (var owner = new LifetimeScope())
+        {
+            var model = new CollectionModel<Entry, int>(owner, static entry => entry.Id);
+            var requestedCursors = new List<FeedCursor?>();
+            var failOnce = true;
+
+            var pager = new CursorPagedItems<Entry, int, FeedCursor>(
+                owner,
+                dispatcher,
+                model,
+                async (cursor, ct) =>
+                {
+                    await Task.Yield();
+                    requestedCursors.Add(cursor);
+                    return cursor?.Token switch
+                    {
+                        // Page 1: 3 items
+                        null => CursorPage<Entry, FeedCursor>.More(
+                            [new Entry(1, "Alpha"), new Entry(2, "Beta"), new Entry(3, "Gamma")],
+                            new FeedCursor("p2-empty", 1)),
+                        // Page 2: empty intermediate page with valid continuation -> must auto-advance
+                        "p2-empty" => CursorPage<Entry, FeedCursor>.More(
+                            Array.Empty<Entry>(),
+                            new FeedCursor("p3-empty", 1)),
+                        // Page 3: second consecutive empty page -> still auto-advances
+                        "p3-empty" => CursorPage<Entry, FeedCursor>.More(
+                            Array.Empty<Entry>(),
+                            new FeedCursor("p4-fail-then-single", 1)),
+                        // Page 4: fails once (retry test), then returns 1 item + overlapping key 2 updated in place
+                        "p4-fail-then-single" => failOnce
+                            ? throw new InvalidOperationException("Transient feed error")
+                            : CursorPage<Entry, FeedCursor>.More(
+                                [new Entry(2, "Beta (Updated)"), new Entry(4, "Delta")],
+                                new FeedCursor("p5-final", 1)),
+                        // Page 5: variable larger page (5 items), final
+                        "p5-final" => CursorPage<Entry, FeedCursor>.Final(
+                            [new Entry(5, "Epsilon"), new Entry(6, "Zeta"), new Entry(7, "Eta"),
+                             new Entry(8, "Theta"), new Entry(9, "Iota")]),
+                        _ => CursorPage<Entry, FeedCursor>.Final(Array.Empty<Entry>())
+                    };
+                });
+
+            // Initial load (3 items)
+            Require(await pager.LoadMoreAsync() == OperationDisposition.Completed,
+                "Initial cursor page did not complete.");
+            Require(model.Count == 3 && pager.PageCount == 1 && pager.FetchedItemCount == 3 &&
+                    pager.CurrentCursor == new FeedCursor("p2-empty", 1) && pager.HasMore,
+                "Initial cursor page state mismatch.");
+
+            var nativeRow2 = NativeItem(model, 1);
+
+            // Next load auto-advances across two empty pages and then fails on p4-fail-then-single
+            Exception? caught = null;
+            try
+            {
+                await pager.LoadMoreAsync();
+            }
+            catch (InvalidOperationException ex)
+            {
+                caught = ex;
+            }
+            Require(caught is not null && pager.HasError && pager.State.Status == AsyncOperationStatus.Failed &&
+                    pager.CurrentCursor == new FeedCursor("p4-fail-then-single", 1) && pager.HasMore,
+                "Cursor failure did not preserve cursor progress at the failing page.");
+
+            // Retry from same cursor succeeds, updates key 2 in-place without duplicating, appends key 4
+            failOnce = false;
+            Require(await pager.LoadMoreAsync() == OperationDisposition.Completed,
+                "Retry after failure did not succeed.");
+            Require(!pager.HasError && model.Count == 4 && model[1].Name == "Beta (Updated)" &&
+                    ReferenceEquals(nativeRow2, NativeItem(model, 1)) && model[3].Id == 4,
+                "Keyed deduplication/in-place update failed during cursor append.");
+
+            // Final variable-sized page (5 items)
+            Require(await pager.LoadMoreAsync() == OperationDisposition.Completed,
+                "Final cursor page did not complete.");
+            Require(model.Count == 9 && !pager.HasMore && !pager.CanLoadMore,
+                "Final cursor page did not terminate pagination with all 9 items.");
+
+            // RestoreSnapshot preserves existing model identity while resetting cursor cleanly
+            var originalStore = model.Store;
+            pager.RestoreSnapshot([new Entry(10, "Restored A"), new Entry(11, "Restored B")],
+                new FeedCursor("p5-final", 2), hasMore: true);
+            Require(ReferenceEquals(model.Store, originalStore) && model.Count == 2 &&
+                    pager.HasMore && pager.CurrentCursor == new FeedCursor("p5-final", 2),
+                "RestoreSnapshot did not preserve collection model and restore cursor state.");
+        }
+
+        // 2. Non-progressing / repeated cursor detection & MaxConsecutiveEmptyPages guard
+        await using (var owner = new LifetimeScope())
+        {
+            var model = new CollectionModel<Entry, int>(owner, static entry => entry.Id);
+            var repeatedCalls = 0;
+            var pager = new CursorPagedItems<Entry, int, string>(
+                owner,
+                dispatcher,
+                model,
+                (cursor, _) =>
+                {
+                    repeatedCalls++;
+                    return Task.FromResult(CursorPage<Entry, string>.More(
+                        [new Entry(repeatedCalls, $"Item {repeatedCalls}")],
+                        "stuck-token"));
+                });
+
+            Require(await pager.LoadMoreAsync() == OperationDisposition.Completed && pager.HasMore,
+                "First page with new token should remain HasMore.");
+            Require(await pager.LoadMoreAsync() == OperationDisposition.Completed && !pager.HasMore,
+                "Repeated non-progressing cursor did not terminate pagination.");
+            Require(repeatedCalls == 2,
+                $"Expected 2 calls before stopping repeated cursor, got {repeatedCalls}.");
+
+            // Sparse feed hitting MaxConsecutiveEmptyPages stops auto-advancing without corrupting HasMore
+            var emptyModel = new CollectionModel<Entry, int>(owner, static entry => entry.Id);
+            var emptyCalls = 0;
+            var sparsePager = new CursorPagedItems<Entry, int, int>(
+                owner,
+                dispatcher,
+                emptyModel,
+                (cursor, _) =>
+                {
+                    emptyCalls++;
+                    return Task.FromResult(CursorPage<Entry, int>.More(Array.Empty<Entry>(), emptyCalls));
+                },
+                new CursorPaginationOptions<int>(MaxConsecutiveEmptyPages: 3));
+
+            Require(await sparsePager.LoadMoreAsync() == OperationDisposition.Completed,
+                "Sparse feed LoadMoreAsync did not complete after hitting MaxConsecutiveEmptyPages.");
+            Require(emptyCalls == 3 && sparsePager.HasMore && sparsePager.CurrentCursor == 3,
+                $"MaxConsecutiveEmptyPages guard expected 3 calls with HasMore=true, got calls={emptyCalls}, hasMore={sparsePager.HasMore}.");
+        }
+
+        // 3. External mutation policy (Reject vs PreserveCursor)
+        await using (var owner = new LifetimeScope())
+        {
+            var strictModel = new CollectionModel<Entry, int>(owner, static entry => entry.Id);
+            var strictPager = new CursorPagedItems<Entry, int, string>(
+                owner,
+                dispatcher,
+                strictModel,
+                (cursor, _) => Task.FromResult(CursorPage<Entry, string>.More([new Entry(1, "A")], "c1")));
+            Require(await strictPager.LoadMoreAsync() == OperationDisposition.Completed, "Initial strict load failed.");
+            strictModel.SetItems([new Entry(99, "External")]);
+            var threw = false;
+            try { await strictPager.LoadMoreAsync(); }
+            catch (InvalidOperationException) { threw = true; }
+            Require(threw, "Default Reject external mutation policy did not throw after external model modification.");
+
+            // RefreshAsync resynchronizes cleanly
+            Require(await strictPager.RefreshAsync() == OperationDisposition.Completed && strictModel.Count == 1 && strictModel[0].Id == 1,
+                "RefreshAsync did not resynchronize after external model mutation.");
+
+            // PreserveCursor allows local edits without invalidating cursor
+            var lenientModel = new CollectionModel<Entry, int>(owner, static entry => entry.Id);
+            var lenientPager = new CursorPagedItems<Entry, int, string>(
+                owner,
+                dispatcher,
+                lenientModel,
+                (cursor, _) => Task.FromResult(cursor is null
+                    ? CursorPage<Entry, string>.More([new Entry(1, "A"), new Entry(2, "B")], "c2")
+                    : CursorPage<Entry, string>.Final([new Entry(3, "C")])),
+                new CursorPaginationOptions<string>(ExternalMutationPolicy: CursorExternalMutationPolicy.PreserveCursor));
+            Require(await lenientPager.LoadMoreAsync() == OperationDisposition.Completed, "Lenient page 1 failed.");
+            lenientModel.SetItems([new Entry(2, "B-local")]); // simulate local deletion of item 1
+            Require(await lenientPager.LoadMoreAsync() == OperationDisposition.Completed && lenientModel.Count == 2 &&
+                    lenientModel[0].Id == 2 && lenientModel[1].Id == 3 && !lenientPager.HasMore,
+                "PreserveCursor policy did not keep backend cursor across local mutation.");
+        }
+
+        // 4. High-level BindItems.IncrementalLoading<T, TCursor> with filtered presentation,
+        //    concurrent scroll rejection, refresh during in-flight load, and selection preservation
+        var tracker = new ProbeTracker();
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        await using (var owner = new LifetimeScope())
+        {
+            var page2Started = NewSignal();
+            var page2Gate = NewSignal<CursorPage<ProbeItem, string>>();
+            var refreshPageGate = NewSignal<CursorPage<ProbeItem, string>>();
+            var refreshRequested = false;
+            var fetchCount = 0;
+
+            var listView = Gtk.ListView.New(null, null);
+            var scroller = Gtk.ScrolledWindow.New();
+            scroller.SetChild(listView);
+            var testWindow = Gtk.Window.New();
+            testWindow.SetTransientFor(window);
+            testWindow.SetDefaultSize(300, 180);
+            testWindow.SetChild(scroller);
+
+            var vm = new ProbeCollectionVm();
+            var scope = new BindingScope(new ViewContext(services, owner, dispatcher)).For(vm);
+            var binding = scope.BindItems(listView)
+                .IncrementalLoading<ProbeItem, string>((cursor, ct) =>
+                {
+                    fetchCount++;
+                    if (cursor is null && !refreshRequested)
+                    {
+                        // Page 1: 4 items, 2 match filter Score >= 20
+                        return Task.FromResult(CursorPage<ProbeItem, string>.More(
+                            [
+                                new ProbeItem(1, "Low 1", "A", 5),
+                                new ProbeItem(2, "Keep 2", "A", 25),
+                                new ProbeItem(3, "Low 3", "A", 10),
+                                new ProbeItem(4, "Keep 4", "A", 40)
+                            ],
+                            "cursor-page-2"));
+                    }
+                    if (cursor == "cursor-page-2")
+                    {
+                        page2Started.TrySetResult();
+                        return page2Gate.Task;
+                    }
+                    // Refresh request (cursor == null && refreshRequested)
+                    return refreshPageGate.Task;
+                }, prefetchThreshold: 0)
+                .Key(x => x.Id)
+                .Filter(x => x.Score >= 20)
+                .SelectedItem(m => m.Selected)
+                .Template<ProbeCardView>()
+                .Connect();
+
+            testWindow.Present();
+            try
+            {
+                // Initial page: 4 fetched from backend, 2 visible through presentation filter!
+                await WaitUntilAsync(dispatcher, () => binding.Count == 2 && binding.Incremental is { IsLoading: false });
+                Require(binding.Incremental is { Offset: 4, PageCount: 1, HasMore: true } &&
+                        Equals(binding.Incremental.Cursor, "cursor-page-2"),
+                    $"Filtered cursor presentation corrupted backend progress: count={binding.Count}, offset={binding.Incremental?.Offset}, cursor={binding.Incremental?.Cursor}.");
+
+                // Select item 2 before refresh
+                vm.Selected = binding[0];
+                await DrainAsync(dispatcher);
+                Require(binding.SelectedItem?.Id == 2, "Failed to select item 2 before cursor refresh.");
+
+                // Start page 2 in-flight, verify concurrent LoadMoreAsync is rejected
+                var inFlightLoad = binding.Incremental!.LoadMoreAsync();
+                await page2Started.Task.WaitAsync(Timeout);
+                Require(await binding.Incremental.LoadMoreAsync() == OperationDisposition.Rejected,
+                    "High-level cursor IncrementalLoading did not reject concurrent LoadMoreAsync.");
+
+                // Trigger RefreshAsync while page 2 is still in-flight!
+                refreshRequested = true;
+                var refreshTask = binding.Incremental.RefreshAsync();
+                // Existing items stay visible while refresh is in-flight
+                Require(binding.Count == 2, "RefreshAsync cleared existing items prematurely before fresh page arrived.");
+
+                // Stale page 2 resolves after refresh started -> must be cancelled/ignored!
+                page2Gate.TrySetResult(CursorPage<ProbeItem, string>.More(
+                    [new ProbeItem(999, "Stale 999", "Z", 99)], "stale-cursor"));
+                Require(await inFlightLoad == OperationDisposition.Cancelled,
+                    "In-flight LoadMoreAsync was not cancelled when RefreshAsync started.");
+
+                // Fresh page resolves with updated item 2 + new item 5 -> reconciles by key & preserves selection!
+                refreshPageGate.TrySetResult(CursorPage<ProbeItem, string>.Final(
+                    [
+                        new ProbeItem(2, "Keep 2 Refreshed", "A", 30),
+                        new ProbeItem(5, "Keep 5 Fresh", "B", 50)
+                    ]));
+                Require(await refreshTask == OperationDisposition.Completed,
+                    "RefreshAsync did not complete.");
+                await DrainAsync(dispatcher);
+                Require(binding.Count == 2 && binding[0].Id == 2 && binding[0].Name == "Keep 2 Refreshed" &&
+                        binding[1].Id == 5 && !binding.Incremental.HasMore,
+                    "RefreshAsync did not reconcile fresh items cleanly.");
+                Require(binding.SelectedItem?.Id == 2,
+                    "Selection was not preserved across keyed cursor RefreshAsync.");
+            }
+            finally
+            {
+                page2Gate.TrySetCanceled();
+                refreshPageGate.TrySetCanceled();
+                testWindow.Close();
+            }
+        }
     }
 
     private static async Task CheckListViewFactoryAsync(Gtk.Window window, IUiDispatcher dispatcher)
