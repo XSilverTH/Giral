@@ -20,6 +20,7 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
     public string DefineConstants { get; set; } = "";
     public ITaskItem[] Sources { get; set; } = [];
     public ITaskItem[] References { get; set; } = [];
+    public ITaskItem[] ExistingAdditionalFiles { get; set; } = [];
 
     [Output] public ITaskItem[] SourcePoFiles { get; private set; } = [];
     [Output] public ITaskItem[] MoFiles { get; private set; } = [];
@@ -55,6 +56,7 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
                 CleanupDirectory(output, expected: null);
                 SourcePoFiles = [];
                 MoFiles = [];
+                EmbeddedMoFiles = [];
                 WrittenFiles = [];
                 return true;
             }
@@ -96,6 +98,7 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
                 CleanupDirectory(output, expected: null);
                 SourcePoFiles = [];
                 MoFiles = [];
+                EmbeddedMoFiles = [];
                 WrittenFiles = [];
                 return true;
             }
@@ -183,9 +186,6 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
             Directory.CreateDirectory(moRoot);
 
             var expected = new HashSet<string>(PathComparer);
-            var cachedCatalogPath = Path.Combine(output, "Catalog.giral.po");
-            StableWrite(cachedCatalogPath, Encoding.UTF8.GetBytes(sourcePoText));
-            expected.Add(cachedCatalogPath);
 
             var poFiles = Directory.EnumerateFiles(translationsDirPath, "*.po", SearchOption.TopDirectoryOnly)
                 .OrderBy(p => p, PathComparer)
@@ -272,10 +272,20 @@ public sealed class PrepareLocalization : Microsoft.Build.Utilities.Task
 
             CleanupDirectory(output, expected);
 
-            var sourceItem = new TaskItem(sourcePoPath);
-            sourceItem.SetMetadata("GiralLocalizationSourcePo", "true");
-            sourceItem.SetMetadata("GiralLocalizationDomain", config.Domain);
-            SourcePoFiles = [sourceItem];
+            var alreadyInAdditionalFiles = ExistingAdditionalFiles
+                .Any(item => PathComparer.Equals(ResolveItem(item, project), sourcePoPath));
+
+            if (alreadyInAdditionalFiles)
+            {
+                SourcePoFiles = [];
+            }
+            else
+            {
+                var sourceItem = new TaskItem(sourcePoPath);
+                sourceItem.SetMetadata("GiralLocalizationSourcePo", "true");
+                sourceItem.SetMetadata("GiralLocalizationDomain", config.Domain);
+                SourcePoFiles = [sourceItem];
+            }
             MoFiles = moItems.ToArray();
             EmbeddedMoFiles = embeddedMoItems.ToArray();
             WrittenFiles = expected.Select(p => new TaskItem(p)).ToArray();

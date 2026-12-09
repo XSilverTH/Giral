@@ -16,10 +16,6 @@
     <InterceptorsNamespaces>$(InterceptorsNamespaces);Giral.Generated</InterceptorsNamespaces>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(GiralBlueprint)' == 'true' and '$(DesignTimeBuild)' == 'true' and '$(TargetFramework)' != '' and '$(GeneratedMSBuildEditorConfigFile)' == '$(IntermediateOutputPath)$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig'">
-    <GeneratedMSBuildEditorConfigFile>$(IntermediateOutputPath)giral/design-time/$(MSBuildProjectName).GeneratedMSBuildEditorConfig.editorconfig</GeneratedMSBuildEditorConfigFile>
-  </PropertyGroup>
-
   <ItemGroup Condition="'$(TargetFramework)' != '' and '$(MSBuildProjectName)' != 'Giral' and '$(MSBuildProjectName)' != 'Giral.Adwaita' and '$(MSBuildProjectName)' != 'Giral.Build' and '$(MSBuildProjectName)' != 'Giral.Generator' and '$(MSBuildProjectName)' != 'Giral.Templates'">
     <ProjectReference Include="$(MSBuildThisFileDirectory)../src/Giral.Generator/Giral.Generator.csproj"
                       OutputItemType="Analyzer"
@@ -33,12 +29,43 @@
                       ReferenceOutputAssembly="false"
                       GlobalPropertiesToRemove="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;IsAotCompatible;PublishTrimmed;TrimMode;PublishSingleFile;IncludeAllContentForSelfExtract;PublishReadyToRun"
                       Condition="Exists('$(MSBuildThisFileDirectory)../src/Giral.Build/Giral.Build.csproj')" />
+
+    <_GiralUserBlueprintFile Include="@(GiralBlueprintFile)" />
     <GiralBlueprintFile Include="**/*.blp"
                         Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
-                        Condition="'@(GiralBlueprintFile)' == ''" />
+                        Condition="'@(_GiralUserBlueprintFile)' == ''" />
+    <None Remove="**/*.blp" Condition="'@(_GiralUserBlueprintFile)' == ''" />
+    <None Remove="@(_GiralUserBlueprintFile)" Condition="'@(_GiralUserBlueprintFile)' != ''" />
+    <AdditionalFiles Include="**/*.blp"
+                     Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**;@(AdditionalFiles)"
+                     GiralSourceKind="Blueprint"
+                     Condition="'@(_GiralUserBlueprintFile)' == ''" />
+    <AdditionalFiles Include="@(_GiralUserBlueprintFile)"
+                     Exclude="@(AdditionalFiles)"
+                     GiralSourceKind="Blueprint"
+                     GiralLogicalPath="%(_GiralUserBlueprintFile.Link)"
+                     Condition="'@(_GiralUserBlueprintFile)' != ''" />
+
+    <_GiralUserLocalizationFile Include="@(GiralLocalizationFile)" />
+    <GiralLocalizationFile Include="**/*.po;**/*.pot"
+                           Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
+                           Condition="'@(_GiralUserLocalizationFile)' == ''" />
+    <None Remove="**/*.po;**/*.pot" Condition="'@(_GiralUserLocalizationFile)' == ''" />
+    <None Remove="@(_GiralUserLocalizationFile)" Condition="'@(_GiralUserLocalizationFile)' != ''" />
+    <AdditionalFiles Include="**/*.po;**/*.pot"
+                     Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**;@(AdditionalFiles)"
+                     GiralSourceKind="Localization"
+                     Condition="'@(_GiralUserLocalizationFile)' == ''" />
+    <AdditionalFiles Include="@(_GiralUserLocalizationFile)"
+                     Exclude="@(AdditionalFiles)"
+                     GiralSourceKind="Localization"
+                     GiralLogicalPath="%(_GiralUserLocalizationFile.Link)"
+                     Condition="'@(_GiralUserLocalizationFile)' != ''" />
+
     <GiralAsset Include="Assets/**/*"
                 Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
                 Condition="'@(GiralAsset)' == ''" />
+
     <CompilerVisibleProperty Include="DesignTimeBuild" />
     <CompilerVisibleProperty Include="MSBuildProjectDirectory" />
     <CompilerVisibleProperty Include="GiralBlueprint" />
@@ -48,6 +75,9 @@
     <CompilerVisibleProperty Include="GiralResourcePrefix" />
     <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="GiralLocalizationSourcePo" />
     <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="GiralLocalizationDomain" />
+    <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="GiralSourceKind" />
+    <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="GiralLogicalPath" />
+    <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="Link" />
   </ItemGroup>
 
   <UsingTask TaskName="Giral.Build.PrepareNativeModels" AssemblyFile="$(GiralBuildTaskAssembly)" />
@@ -91,10 +121,12 @@
                                MetadataKind="TypeMap"
                                Condition="Exists('$(_GiralExportDirectory)NativeModels.giral-types')" />
       <_GiralBlueprintMetadata Include="$(_GiralExportDirectory)typelibs/*.typelib"
-                               MetadataKind="Typelib" />
+                               MetadataKind="Typelib"
+                               Condition="Exists('$(_GiralExportDirectory)typelibs')" />
       <_GiralBlueprintMetadata Include="@(_GiralInheritedBlueprintMetadata)" />
     </ItemGroup>
   </Target>
+
   <Target Name="GiralPrepareNativeModels"
           BeforeTargets="GiralPrepareBlueprint;CoreCompile"
           DependsOnTargets="ResolveReferences;GiralGetReferencedBlueprintMetadata"
@@ -113,6 +145,7 @@
       <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
     </PrepareNativeModels>
   </Target>
+
   <Target Name="GiralPrepareBlueprint"
           BeforeTargets="SplitResourcesByCulture;GenerateMSBuildEditorConfigFileCore;_GenerateCompileDependencyCache;CoreCompile"
           DependsOnTargets="GiralGetReferencedBlueprintMetadata"
@@ -130,7 +163,6 @@
                       TypeMapFiles="@(_GiralNativeTypeMap);@(_GiralReferencedTypeMap)"
                       TypelibFiles="@(_GiralNativeTypelib);@(_GiralReferencedTypelib)">
       <Output TaskParameter="MetadataFiles" ItemName="AdditionalFiles" />
-      <Output TaskParameter="CompileFiles" ItemName="Compile" />
       <Output TaskParameter="Resource" ItemName="_GiralResource" />
       <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
     </PrepareBlueprint>
@@ -152,33 +184,13 @@
                          MsgfmtCompiler="$(GiralMsgfmtCompiler)"
                          DefineConstants="$(DefineConstants)"
                          Sources="@(Compile)"
-                         References="@(ReferencePath)">
+                         References="@(ReferencePath)"
+                         ExistingAdditionalFiles="@(AdditionalFiles)">
       <Output TaskParameter="SourcePoFiles" ItemName="AdditionalFiles" />
       <Output TaskParameter="MoFiles" ItemName="Content" />
       <Output TaskParameter="EmbeddedMoFiles" ItemName="EmbeddedResource" />
       <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
     </PrepareLocalization>
-  </Target>
-
-  <Target Name="GiralLocalizationDesignTime"
-          BeforeTargets="GenerateMSBuildEditorConfigFileShouldRun;CoreCompile"
-          Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' == 'true'">
-    <ItemGroup>
-      <AdditionalFiles Include="$(IntermediateOutputPath)giral/localization/Catalog.giral.po"
-                       GiralLocalizationSourcePo="true"
-                       Condition="Exists('$(IntermediateOutputPath)giral/localization/Catalog.giral.po')" />
-    </ItemGroup>
-  </Target>
-
-  <Target Name="GiralBlueprintDesignTime"
-          BeforeTargets="GenerateMSBuildEditorConfigFileShouldRun;CoreCompile"
-          Condition="'$(GiralBlueprint)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' == 'true'">
-    <ItemGroup>
-      <_GiralCachedMetadata Include="@(GiralBlueprintFile->'$(IntermediateOutputPath)giral/metadata/%(Link).giral.xml')" Condition="'%(GiralBlueprintFile.Link)' != ''" />
-      <_GiralCachedMetadata Include="@(GiralBlueprintFile->'$(IntermediateOutputPath)giral/metadata/%(Identity).giral.xml')" Condition="'%(GiralBlueprintFile.Link)' == ''" />
-      <AdditionalFiles Include="@(_GiralCachedMetadata)" Condition="Exists('%(_GiralCachedMetadata.Identity)')" />
-      <Compile Include="$(IntermediateOutputPath)giral/BlueprintInventory.g.cs" Condition="Exists('$(IntermediateOutputPath)giral/BlueprintInventory.g.cs')" />
-    </ItemGroup>
   </Target>
 
   <Import Project="$(MSBuildThisFileDirectory)Giral.Tooling.targets"
