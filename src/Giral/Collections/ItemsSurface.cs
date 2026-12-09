@@ -883,7 +883,7 @@ internal sealed class EagerSurfaceAdapter<T> : ICollectionSurfaceAdapter<T> wher
         }
 
         var entry = new Entry(row, widget, view, itemContext, viewLifetime) { Position = position };
-        slotOptions?.ConfigureReorder?.Invoke(widget, () => entry.Position);
+        slotOptions?.ConfigureReorder?.Invoke(widget, itemContext, () => entry.Position);
         entry.Changed = () => RebindEntry(entry);
         row.Changed += entry.Changed;
         try

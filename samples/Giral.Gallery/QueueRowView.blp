@@ -1,0 +1,27 @@
+using Gtk 4.0;
+
+Gtk.Box queue_row_root {
+  orientation: horizontal;
+  spacing: 8;
+  height-request: 34;
+
+  Gtk.Image drag_handle {
+    icon-name: "list-drag-handle-symbolic";
+    valign: center;
+  }
+
+  Gtk.Label title_label {
+    label: "";
+    hexpand: true;
+    xalign: 0;
+  }
+
+  Gtk.Entry note_entry {
+    width-chars: 10;
+  }
+
+  Gtk.Button remove_button {
+    label: "Remove";
+    action-name: "item.remove";
+  }
+}

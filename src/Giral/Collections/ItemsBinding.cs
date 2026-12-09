@@ -21,6 +21,8 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
     private readonly ScrollPreservation scrollPreservation;
     private readonly Action<int, int>? onReorder;
     private readonly bool allowReorder;
+    private readonly ReorderOptions reorderOptions;
+    private CollectionRow? activeDraggedRow;
 
     private Gio.ListModel presentedModel;
     private Gtk.FilterListModel? filterModel;
@@ -59,6 +61,7 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
         scrollPreservation = config.ScrollPreservation;
         onReorder = config.OnReorder;
         allowReorder = config.AllowReorder;
+        reorderOptions = config.ReorderOptions ?? new ReorderOptions();
         prefetchThreshold = config.PrefetchThreshold;
 
         if (config.ExternalModel is not null)
@@ -411,6 +414,25 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
         RestorePreservationState();
     }
 
+    /// <summary>Returns whether drag-and-drop reordering is currently permitted given active filter/sort transforms.</summary>
+    public bool CanReorderCurrently
+    {
+        get
+        {
+            if (disposed || !allowReorder)
+                return false;
+            var hasSort = sortModel?.GetSorter() is not null;
+            var hasFilter = filterModel?.GetFilter() is not null;
+            return reorderOptions.TransformBehavior switch
+            {
+                FilteredReorderBehavior.DisabledWhenSorted => !hasSort,
+                FilteredReorderBehavior.DisabledWhenTransformed => !hasSort && !hasFilter,
+                FilteredReorderBehavior.AlwaysAllow => true,
+                _ => !hasSort
+            };
+        }
+    }
+
     public void Move(int oldIndex, int newIndex)
     {
         ThrowIfDisposed();
@@ -421,6 +443,49 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
             return;
         }
         collectionModel.Move(oldIndex, newIndex);
+    }
+
+    /// <summary>
+    /// Moves the item at presented position <paramref name="fromDisplayIndex"/> before or after the item at
+    /// <paramref name="targetDisplayIndex"/>, translating to source collection indices safely across filters.
+    /// </summary>
+    public bool ReorderByDisplayPosition(int fromDisplayIndex, int targetDisplayIndex, ReorderDropPlacement placement)
+    {
+        ThrowIfDisposed();
+        context.Dispatcher.VerifyAccess();
+        if (!CanReorderCurrently || placement == ReorderDropPlacement.None)
+            return false;
+
+        var n = checked((int)presentedModel.GetNItems());
+        if ((uint)fromDisplayIndex >= (uint)n || (uint)targetDisplayIndex >= (uint)n)
+            return false;
+        if (presentedModel.GetObject((uint)fromDisplayIndex) is not CollectionRow draggedRow ||
+            presentedModel.GetObject((uint)targetDisplayIndex) is not CollectionRow targetRow)
+            return false;
+
+        return TryPerformDrop(draggedRow, targetRow, placement);
+    }
+
+    private bool TryPerformDrop(CollectionRow draggedRow, CollectionRow targetRow, ReorderDropPlacement placement)
+    {
+        if (!CanReorderCurrently || placement == ReorderDropPlacement.None)
+            return false;
+
+        var fromSourceIndex = collectionModel.IndexOfRow(draggedRow);
+        var targetSourceIndex = collectionModel.IndexOfRow(targetRow);
+        if (fromSourceIndex < 0 || targetSourceIndex < 0 || fromSourceIndex == targetSourceIndex)
+            return false;
+
+        var destination = ReorderMath.ComputeMoveDestinationIndex(
+            fromSourceIndex,
+            targetSourceIndex,
+            placement,
+            collectionModel.Count);
+        if (destination == fromSourceIndex)
+            return false;
+
+        Move(fromSourceIndex, destination);
+        return true;
     }
 
     public void ScrollTo(T item, bool select = false, bool focus = false)
@@ -605,41 +670,192 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
             incremental.TriggerLoadMore();
     }
 
-    private void ConfigureItemDragDrop(Gtk.Widget widget, Func<uint> getPosition)
+    private void ConfigureItemDragDrop(Gtk.Widget widget, ItemContext itemContext, Func<uint> getPosition)
     {
+        var opts = reorderOptions;
         var dragSource = Gtk.DragSource.New();
         dragSource.SetActions(Gdk.DragAction.Move);
-        dragSource.OnPrepare += (_, _) =>
+
+        Gtk.Widget? currentDragHost = null;
+        var prepareX = 0.0;
+        var prepareY = 0.0;
+        var currentPlacement = ReorderDropPlacement.None;
+
+        void AttachDragSource(Gtk.Widget? explicitHandle)
         {
-            if (disposed)
+            var nextHost = explicitHandle ?? widget;
+            if (ReferenceEquals(currentDragHost, nextHost))
+                return;
+            if (currentDragHost is not null)
+                currentDragHost.RemoveController(dragSource);
+            currentDragHost = nextHost;
+            currentDragHost.AddController(dragSource);
+        }
+
+        void SetDropFeedback(ReorderDropPlacement nextPlacement)
+        {
+            if (currentPlacement == nextPlacement)
+                return;
+            if (!string.IsNullOrEmpty(opts.DropBeforeCssClass))
+                widget.RemoveCssClass(opts.DropBeforeCssClass);
+            if (!string.IsNullOrEmpty(opts.DropAfterCssClass))
+                widget.RemoveCssClass(opts.DropAfterCssClass);
+
+            currentPlacement = nextPlacement;
+            if (nextPlacement == ReorderDropPlacement.Before && !string.IsNullOrEmpty(opts.DropBeforeCssClass))
+                widget.AddCssClass(opts.DropBeforeCssClass);
+            else if (nextPlacement == ReorderDropPlacement.After && !string.IsNullOrEmpty(opts.DropAfterCssClass))
+                widget.AddCssClass(opts.DropAfterCssClass);
+
+            var pos = getPosition();
+            var displayIndex = pos == Gtk.Constants.INVALID_LIST_POSITION ? -1 : checked((int)pos);
+            opts.OnDropFeedbackChanged?.Invoke(new ReorderDropTargetInfo(widget, displayIndex, nextPlacement));
+        }
+
+        void ClearAllDragFeedback()
+        {
+            if (!string.IsNullOrEmpty(opts.DraggingCssClass))
+                widget.RemoveCssClass(opts.DraggingCssClass);
+            if (!string.IsNullOrEmpty(opts.DropBeforeCssClass))
+                widget.RemoveCssClass(opts.DropBeforeCssClass);
+            if (!string.IsNullOrEmpty(opts.DropAfterCssClass))
+                widget.RemoveCssClass(opts.DropAfterCssClass);
+            if (currentPlacement != ReorderDropPlacement.None)
+            {
+                currentPlacement = ReorderDropPlacement.None;
+                var pos = getPosition();
+                var displayIndex = pos == Gtk.Constants.INVALID_LIST_POSITION ? -1 : checked((int)pos);
+                opts.OnDropFeedbackChanged?.Invoke(new ReorderDropTargetInfo(widget, displayIndex, ReorderDropPlacement.None));
+            }
+        }
+
+        var initialHandle = opts.DragHandleSelector?.Invoke(widget) ?? itemContext.DragHandle;
+        AttachDragSource(initialHandle);
+        itemContext.RegisterDragHooks(
+            handle => AttachDragSource(opts.DragHandleSelector?.Invoke(widget) ?? handle),
+            ClearAllDragFeedback);
+
+        dragSource.OnPrepare += (_, args) =>
+        {
+            if (disposed || !CanReorderCurrently)
                 return null;
+            // When dragging from the full row (no explicit drag handle), avoid stealing gestures from interactive children.
+            if (ReferenceEquals(currentDragHost, widget) && IsInteractiveChildAt(widget, args.X, args.Y))
+                return null;
+
             var pos = getPosition();
             if (pos >= presentedModel.GetNItems() || presentedModel.GetObject(pos) is not CollectionRow row)
                 return null;
+
+            prepareX = args.X;
+            prepareY = args.Y;
+            activeDraggedRow = row;
             using var val = new GObject.Value(row);
             return Gdk.ContentProvider.NewForValue(val);
         };
-        widget.AddController(dragSource);
 
-        var dropTarget = Gtk.DropTarget.New(CollectionRow.GetGType(), Gdk.DragAction.Move);
-        dropTarget.OnDrop += (_, args) =>
+        dragSource.OnDragBegin += (_, args) =>
         {
             if (disposed)
-                return false;
-            if (args.Value.GetObject() is not CollectionRow draggedRow)
-                return false;
-            var fromIndex = collectionModel.IndexOfRow(draggedRow);
+                return;
+            if (!string.IsNullOrEmpty(opts.DraggingCssClass))
+                widget.AddCssClass(opts.DraggingCssClass);
+
+            if (opts.ConfigureDragIcon is not null)
+            {
+                opts.ConfigureDragIcon(widget, dragSource, args.Drag);
+            }
+            else if (opts.ShowDragPreview)
+            {
+                var paintable = Gtk.WidgetPaintable.New(widget);
+                var hotX = ReferenceEquals(currentDragHost, widget) ? (int)Math.Round(prepareX) : 0;
+                var hotY = ReferenceEquals(currentDragHost, widget) ? (int)Math.Round(prepareY) : 0;
+                dragSource.SetIcon(paintable, Math.Max(0, hotX), Math.Max(0, hotY));
+            }
+        };
+
+        dragSource.OnDragCancel += (_, _) =>
+        {
+            activeDraggedRow = null;
+            if (!string.IsNullOrEmpty(opts.DraggingCssClass))
+                widget.RemoveCssClass(opts.DraggingCssClass);
+            return false;
+        };
+
+        dragSource.OnDragEnd += (_, _) =>
+        {
+            activeDraggedRow = null;
+            if (!string.IsNullOrEmpty(opts.DraggingCssClass))
+                widget.RemoveCssClass(opts.DraggingCssClass);
+        };
+
+        var dropTarget = Gtk.DropTarget.New(CollectionRow.GetGType(), Gdk.DragAction.Move);
+
+        Gdk.DragAction HandleHover(double x, double y)
+        {
+            if (disposed || !CanReorderCurrently)
+            {
+                SetDropFeedback(ReorderDropPlacement.None);
+                return 0;
+            }
             var targetPos = getPosition();
-            if (fromIndex < 0 || targetPos >= presentedModel.GetNItems() ||
+            if (targetPos >= presentedModel.GetNItems() ||
                 presentedModel.GetObject(targetPos) is not CollectionRow targetRow)
-                return false;
-            var toIndex = collectionModel.IndexOfRow(targetRow);
-            if (toIndex < 0 || fromIndex == toIndex)
-                return false;
-            Move(fromIndex, toIndex);
-            return true;
+            {
+                SetDropFeedback(ReorderDropPlacement.None);
+                return 0;
+            }
+            if (activeDraggedRow is not null && ReferenceEquals(activeDraggedRow, targetRow))
+            {
+                SetDropFeedback(ReorderDropPlacement.None);
+                return 0;
+            }
+
+            var placement = ReorderMath.ComputePlacement(
+                x, y, widget.GetWidth(), widget.GetHeight(), opts.Orientation);
+            SetDropFeedback(placement);
+            return Gdk.DragAction.Move;
+        }
+
+        dropTarget.OnEnter += (_, args) => HandleHover(args.X, args.Y);
+        dropTarget.OnMotion += (_, args) => HandleHover(args.X, args.Y);
+        dropTarget.OnLeave += (_, _) => SetDropFeedback(ReorderDropPlacement.None);
+        dropTarget.OnDrop += (_, args) =>
+        {
+            try
+            {
+                if (disposed || !CanReorderCurrently)
+                    return false;
+                if (args.Value.GetObject() is not CollectionRow draggedRow)
+                    return false;
+                var targetPos = getPosition();
+                if (targetPos >= presentedModel.GetNItems() ||
+                    presentedModel.GetObject(targetPos) is not CollectionRow targetRow)
+                    return false;
+
+                var placement = ReorderMath.ComputePlacement(
+                    args.X, args.Y, widget.GetWidth(), widget.GetHeight(), opts.Orientation);
+                return TryPerformDrop(draggedRow, targetRow, placement);
+            }
+            finally
+            {
+                activeDraggedRow = null;
+                ClearAllDragFeedback();
+            }
         };
         widget.AddController(dropTarget);
+    }
+
+    private static bool IsInteractiveChildAt(Gtk.Widget root, double x, double y)
+    {
+        var picked = root.Pick(x, y, Gtk.PickFlags.Default);
+        while (picked is not null && !ReferenceEquals(picked, root))
+        {
+            if (picked is Gtk.Editable or Gtk.TextView or Gtk.Button or Gtk.Switch or Gtk.CheckButton or Gtk.Scale or Gtk.SpinButton)
+                return true;
+            picked = picked.GetParent();
+        }
+        return false;
     }
 
     private uint FindPresentedPosition(T item)
@@ -1056,6 +1272,7 @@ internal sealed class ItemsBindingConfiguration<T> where T : class
     public List<Action<ActionScope, T, LifetimeScope>> ActionRegistrations { get; } = [];
     public Action<T>? OnActivate { get; set; }
     public bool AllowReorder { get; set; }
+    public ReorderOptions? ReorderOptions { get; set; }
     public Action<int, int>? OnReorder { get; set; }
     public ScrollPreservation ScrollPreservation { get; set; } = ScrollPreservation.None;
     public Action<ItemsNativeContext>? ConfigureNative { get; set; }

@@ -26,6 +26,9 @@ public sealed class ItemContext : INotifyPropertyChanged, IDisposable
     private readonly IItemsCollectionContext? collection;
     private Dictionary<string, ActionScope>? actionScopes;
     private Gtk.Widget? rootWidget;
+    private Gtk.Widget? dragHandle;
+    private Action<Gtk.Widget?>? dragHandleChanged;
+    private Action? clearDragFeedback;
     private LifetimeScope? bindLifetime;
     private IUiDispatcher? dispatcher;
     private uint position = Gtk.Constants.INVALID_LIST_POSITION;
@@ -57,7 +60,29 @@ public sealed class ItemContext : INotifyPropertyChanged, IDisposable
 
     public IItemsCollectionContext? Collection => collection;
 
+    /// <summary>Optional drag-handle widget registered by the item view for drag-and-drop reordering.</summary>
+    public Gtk.Widget? DragHandle => dragHandle;
+
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    /// <summary>
+    /// Registers a specific child widget (for example, a grip icon) as the drag handle for collection reordering.
+    /// When set, drag gestures start exclusively from this widget instead of the entire row.
+    /// </summary>
+    public void SetDragHandle(Gtk.Widget? handle)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (ReferenceEquals(dragHandle, handle))
+            return;
+        dragHandle = handle;
+        dragHandleChanged?.Invoke(handle);
+    }
+
+    internal void RegisterDragHooks(Action<Gtk.Widget?> onHandleChanged, Action onClearFeedback)
+    {
+        dragHandleChanged = onHandleChanged;
+        clearDragFeedback = onClearFeedback;
+    }
 
     /// <summary>Gets or creates a per-bind <see cref="ActionScope"/> attached to the item root widget.</summary>
     public ActionScope Actions(string prefix = "item") =>
@@ -135,6 +160,7 @@ public sealed class ItemContext : INotifyPropertyChanged, IDisposable
 
     internal void EndBind()
     {
+        clearDragFeedback?.Invoke();
         actionScopes?.Clear();
         bindLifetime = null;
         rootWidget = null;
@@ -147,6 +173,10 @@ public sealed class ItemContext : INotifyPropertyChanged, IDisposable
         if (disposed)
             return;
         disposed = true;
+        clearDragFeedback?.Invoke();
+        clearDragFeedback = null;
+        dragHandleChanged = null;
+        dragHandle = null;
         actionScopes?.Clear();
         actionScopes = null;
         bindLifetime = null;

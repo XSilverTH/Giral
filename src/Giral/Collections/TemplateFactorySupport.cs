@@ -15,7 +15,7 @@ namespace Giral.Internal
             IReadOnlyList<Action<ActionScope, T, LifetimeScope>> actions,
             string actionPrefix,
             Action<uint>? onPositionBound,
-            Action<Gtk.Widget, Func<uint>>? configureReorder);
+            Action<Gtk.Widget, ItemContext, Func<uint>>? configureReorder);
     }
 
     [EditorBrowsable(EditorBrowsableState.Never)]
@@ -51,7 +51,7 @@ namespace Giral.Internal
             IReadOnlyList<Action<ActionScope, T, LifetimeScope>> actions,
             string actionPrefix,
             Action<uint>? onPositionBound,
-            Action<Gtk.Widget, Func<uint>>? configureReorder)
+            Action<Gtk.Widget, ItemContext, Func<uint>>? configureReorder)
         {
             var options = new ItemSlotOptions<T>
             {
@@ -97,7 +97,7 @@ internal sealed class ItemSlotOptions<T> where T : class
     public string ActionPrefix { get; set; } = "item";
     public List<Action<ActionScope, T, LifetimeScope>> ActionRegistrations { get; } = [];
     public Action<uint>? OnPositionBound { get; set; }
-    public Action<Gtk.Widget, Func<uint>>? ConfigureReorder { get; set; }
+    public Action<Gtk.Widget, ItemContext, Func<uint>>? ConfigureReorder { get; set; }
 }
 
 internal interface IListItemSlot
@@ -297,7 +297,7 @@ internal sealed class ItemFactoryController<T> where T : class
                 ?? throw new InvalidOperationException("The item template view returned a null root widget.");
             var state = new SlotState(slot, widget, view, itemContext, viewLifetime);
             slots.Add(nativeObj, state);
-            options.ConfigureReorder?.Invoke(widget, () => slot.Position);
+            options.ConfigureReorder?.Invoke(widget, itemContext, () => slot.Position);
             slot.SetChild(widget);
         }
         else
@@ -306,7 +306,7 @@ internal sealed class ItemFactoryController<T> where T : class
                 ?? throw new InvalidOperationException("The item template returned a null widget.");
             var state = new SlotState(slot, widget, null, itemContext, null);
             slots.Add(nativeObj, state);
-            options.ConfigureReorder?.Invoke(widget, () => slot.Position);
+            options.ConfigureReorder?.Invoke(widget, itemContext, () => slot.Position);
             slot.SetChild(widget);
         }
     }

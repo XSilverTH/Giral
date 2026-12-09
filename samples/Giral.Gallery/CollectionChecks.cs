@@ -27,6 +27,7 @@ internal static class CollectionChecks
         await CheckColumnViewAndTransformsAsync(window, dispatcher);
         await CheckEagerContainersAsync(window, dispatcher);
         await CheckContextActionsPagingReorderScrollAsync(window, dispatcher);
+        await CheckDragHandleAndFilteredReorderAsync(window, dispatcher);
         await CheckDeclarativeTemplateFactoryAsync(window, dispatcher);
         await CheckMediaBrowserViewAsync(window, dispatcher);
     }
@@ -1096,6 +1097,135 @@ internal static class CollectionChecks
         {
             pageGate.TrySetCanceled();
         }
+    }
+
+    private static async Task CheckDragHandleAndFilteredReorderAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var tracker = new QueueRowTracker();
+        var services = BuildServices(s => s.AddSingleton(tracker));
+        await using var owner = new LifetimeScope();
+
+        var removedIds = new List<int>();
+        var feedbackLog = new List<ReorderDropTargetInfo>();
+        var source = new ObservableCollection<ProbeItem>
+        {
+            new(1, "Track 1", "A", 10),
+            new(2, "Hidden 2", "H", 5),
+            new(3, "Track 3", "B", 20),
+            new(4, "Hidden 4", "H", 5),
+            new(5, "Track 5", "C", 30)
+        };
+
+        var listView = Gtk.ListView.New(null, null);
+        var scroller = Gtk.ScrolledWindow.New();
+        scroller.SetChild(listView);
+        var testWindow = Gtk.Window.New();
+        testWindow.SetTransientFor(window);
+        testWindow.SetDefaultSize(380, 220);
+        testWindow.SetChild(scroller);
+
+        var binding = new BindingScope(new ViewContext(services, owner, dispatcher))
+            .BindItems(listView)
+            .ItemsSource(source)
+            .Key(x => x.Id)
+            .Filter(x => x.Score >= 10) // Visible: [Track 1 (src 0), Track 3 (src 2), Track 5 (src 4)]
+            .Action("remove", item => removedIds.Add(item.Id))
+            .AllowReorder(new ReorderOptions
+            {
+                DraggingCssClass = "queue-dragging",
+                DropBeforeCssClass = "queue-drop-before",
+                DropAfterCssClass = "queue-drop-after",
+                OnDropFeedbackChanged = info => feedbackLog.Add(info)
+            })
+            .Template<QueueRowView>()
+            .Connect();
+
+        testWindow.Present();
+        try
+        {
+            await WaitUntilAsync(dispatcher, () => tracker.Views.Any(v => v.BoundItem?.Id == 3));
+            await DrainAsync(dispatcher);
+
+            var row3 = tracker.Views.First(v => v.BoundItem?.Id == 3);
+            // Verify Gtk.DragSource is attached ONLY to the explicit drag handle, NOT the root row widget!
+            Require(HasController<Gtk.DragSource>(row3.DragHandleControl),
+                "Explicit drag handle did not receive a Gtk.DragSource controller.");
+            Require(!HasController<Gtk.DragSource>(row3.RootControl),
+                "Root row widget unexpectedly received a Gtk.DragSource despite explicit SetDragHandle.");
+            Require(HasController<Gtk.DropTarget>(row3.RootControl),
+                "Root row widget did not receive a Gtk.DropTarget controller.");
+
+            // Verify row button & editable entry continue functioning without drag interference
+            ComponentChecks.Click(row3.RemoveControl);
+            await DrainAsync(dispatcher);
+            Require(removedIds.SequenceEqual([3]),
+                "Row action button failed to fire when drag-handle reordering was enabled.");
+            row3.NoteControl.SetText("edited");
+            Require(row3.NoteControl.GetText() == "edited",
+                "Editable Gtk.Entry inside reorderable row could not be edited.");
+
+            // Filtered before/after reorder must translate display indices to accurate source indices!
+            // Source: [1(0), 2(1), 3(2), 4(3), 5(4)], Visible: [1, 3, 5]
+            Require(binding.CanReorderCurrently, "Filtered-only collection should permit reordering under DisabledWhenSorted.");
+
+            // Drag visible[0] (Track 1, src 0) AFTER visible[1] (Track 3, src 2) -> expected visible: [3, 1, 5]
+            Require(binding.ReorderByDisplayPosition(0, 1, ReorderDropPlacement.After),
+                "Filtered ReorderByDisplayPosition(0 -> After 1) returned false.");
+            await DrainAsync(dispatcher);
+            Require(binding[0].Id == 3 && binding[1].Id == 1 && binding[2].Id == 5,
+                $"After moving Track 1 after Track 3, expected visible [3, 1, 5], got [{binding[0].Id}, {binding[1].Id}, {binding[2].Id}].");
+
+            // Drag visible[2] (Track 5) BEFORE visible[0] (Track 3) -> expected visible: [5, 3, 1]
+            Require(binding.ReorderByDisplayPosition(2, 0, ReorderDropPlacement.Before),
+                "Filtered ReorderByDisplayPosition(2 -> Before 0) returned false.");
+            await DrainAsync(dispatcher);
+            Require(binding[0].Id == 5 && binding[1].Id == 3 && binding[2].Id == 1,
+                $"After moving Track 5 before Track 3, expected visible [5, 3, 1], got [{binding[0].Id}, {binding[1].Id}, {binding[2].Id}].");
+
+            // No-op: dragging Track 5 before Track 3 when it is already immediately before Track 3
+            Require(!binding.ReorderByDisplayPosition(0, 1, ReorderDropPlacement.Before),
+                "Moving an item immediately before its current successor should be a no-op.");
+
+            // Recycled item cleanup: simulate stale CSS class on a row, remove item to trigger EndBind, verify cleared
+            var rootWidget = row3.RootControl;
+            rootWidget.AddCssClass("queue-drop-before");
+            rootWidget.AddCssClass("queue-dragging");
+            source.Clear();
+            await DrainAsync(dispatcher);
+            Require(!rootWidget.HasCssClass("queue-drop-before") && !rootWidget.HasCssClass("queue-dragging"),
+                "Unbinding/recycling a reorderable row did not clear drag/drop CSS classes.");
+        }
+        finally
+        {
+            testWindow.Close();
+        }
+
+        // Sorted collection disables drag-and-drop under default DisabledWhenSorted policy
+        var sortedList = Gtk.ListView.New(null, null);
+        var sortedBinding = new BindingScope(new ViewContext(services, owner, dispatcher))
+            .BindItems(sortedList)
+            .ItemsSource(new ObservableCollection<ProbeItem> { new(1, "B", "G", 2), new(2, "A", "G", 1) })
+            .Key(x => x.Id)
+            .Sort((a, b) => string.CompareOrdinal(a.Name, b.Name))
+            .AllowReorder()
+            .Template<QueueRowView>()
+            .Connect();
+        Require(!sortedBinding.CanReorderCurrently,
+            "Sorted collection should disable drag-and-drop under default DisabledWhenSorted policy.");
+        Require(!sortedBinding.ReorderByDisplayPosition(0, 1, ReorderDropPlacement.After),
+            "Sorted collection unexpectedly permitted ReorderByDisplayPosition.");
+    }
+
+    private static bool HasController<TController>(Gtk.Widget widget) where TController : Gtk.EventController
+    {
+        using var controllers = widget.ObserveControllers();
+        var n = controllers.GetNItems();
+        for (uint i = 0; i < n; i++)
+        {
+            if (controllers.GetObject(i) is TController)
+                return true;
+        }
+        return false;
     }
 
     private static async Task CheckDeclarativeTemplateFactoryAsync(Gtk.Window window, IUiDispatcher dispatcher)

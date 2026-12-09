@@ -978,6 +978,17 @@ public abstract class ItemsBindingBuilderBase<T, TSelf> : IPendingBinding
         return Self;
     }
 
+    public TSelf AllowReorder(ReorderOptions options, Action<int, int>? onReorder = null)
+    {
+        EnsureConfigurable();
+        ArgumentNullException.ThrowIfNull(options);
+        Configuration.AllowReorder = true;
+        Configuration.ReorderOptions = options;
+        if (onReorder is not null)
+            Configuration.OnReorder = onReorder;
+        return Self;
+    }
+
     public TSelf OnReorder(Action<int, int> handler)
     {
         EnsureConfigurable();
