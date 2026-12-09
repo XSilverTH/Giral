@@ -92,11 +92,34 @@ internal sealed partial class ObserveShowcaseView(ObserveShowcaseVm viewModel, O
     internal readonly List<string> ServiceEvents = [];
     internal readonly List<int> ActivationCounterEvents = [];
     internal readonly List<string> ChangesOnlyEvents = [];
+    internal readonly List<string> SecondaryBindingsObserveEvents = [];
+    internal readonly List<bool> ToggleActionEvents = [];
     internal bool CallbackVerifiedUiThread = true;
 
     internal Gtk.Label StateControl => StateLabel;
     internal Gtk.Label NestedControl => NestedLabel;
     internal Gtk.Label ServiceControl => ServiceLabel;
+
+    protected override void BindActions()
+    {
+        // GIRAL-012 regression: non-intercepted AddToggle(string, bool, Action<bool>, ...) with Blueprint-generated
+        // widget references inside both expression and block lambdas (and named arguments initialState:/metadata:).
+        Actions.AddToggle("toggle-inline", false, active => ServiceLabel.SetSensitive(active));
+        Actions.AddToggle("toggle-expr", false, active =>
+        {
+            ToggleActionEvents.Add(active);
+            StateLabel.SetVisible(active);
+        });
+        Actions.AddToggle(
+            "toggle-named",
+            initialState: false,
+            active =>
+            {
+                ToggleActionEvents.Add(active);
+                NestedLabel.SetVisible(active);
+            },
+            metadata: new CommandMetadata { Title = "Toggle Named", Category = "Observe" });
+    }
 
     protected override void OnInitialized()
     {
@@ -131,6 +154,14 @@ internal sealed partial class ObserveShowcaseView(ObserveShowcaseVm viewModel, O
             Context.Dispatcher.VerifyAccess();
             NestedEvents.Add(title);
             NestedLabel.SetLabel(title ?? "<none>");
+        });
+
+        // GIRAL-012 regression: explicit secondary source on View<TRoot, TViewModel>.Bindings with a
+        // Blueprint-generated widget reference inside the callback lambda (3 args -> 4-param explicit-source overload).
+        Bindings.Observe(statusService, static s => s.Status, status =>
+        {
+            SecondaryBindingsObserveEvents.Add(status);
+            ServiceLabel.SetTooltipText(status);
         });
     }
 

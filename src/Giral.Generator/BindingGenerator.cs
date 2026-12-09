@@ -129,29 +129,9 @@ public sealed class BindingGenerator : IIncrementalGenerator
             ? ClassifyMethod(method.OriginalDefinition)
             : InvocationKind.None;
 
-        if (kind == InvocationKind.None)
+        if (kind == InvocationKind.None && symbolInfo.Symbol is null)
         {
-            var argCount = invocation.ArgumentList.Arguments.Count;
-            foreach (var candidate in symbolInfo.CandidateSymbols.OfType<IMethodSymbol>())
-            {
-                if (candidate.OriginalDefinition.ContainingNamespace?.ToDisplayString() != "Giral")
-                    continue;
-                var minArgs = 0;
-                foreach (var p in candidate.Parameters)
-                {
-                    if (!p.IsOptional)
-                        minArgs++;
-                }
-                if (argCount < minArgs || argCount > candidate.Parameters.Length)
-                    continue;
-                var candidateKind = ClassifyMethod(candidate.OriginalDefinition);
-                if (candidateKind != InvocationKind.None)
-                {
-                    method = candidate;
-                    kind = candidateKind;
-                    break;
-                }
-            }
+            TrySelectCandidate(invocation, symbolInfo, model, ct, out method, out kind);
         }
 
         if (method is null || kind == InvocationKind.None)
@@ -191,6 +171,149 @@ public sealed class BindingGenerator : IIncrementalGenerator
             InvocationKind.ObserveSource => BuildObserveSite(invocation, method, model, attrSyntax, diagLocation, ct),
             _ => null
         };
+    }
+
+    private static void TrySelectCandidate(
+        InvocationExpressionSyntax invocation,
+        SymbolInfo symbolInfo,
+        SemanticModel model,
+        CancellationToken ct,
+        out IMethodSymbol? selectedMethod,
+        out InvocationKind selectedKind)
+    {
+        selectedMethod = null;
+        selectedKind = InvocationKind.None;
+
+        var args = invocation.ArgumentList.Arguments;
+        IMethodSymbol? firstIntercepted = null;
+        var firstInterceptedKind = InvocationKind.None;
+        var hasApplicableNonIntercepted = false;
+
+        foreach (var candidate in symbolInfo.CandidateSymbols.OfType<IMethodSymbol>())
+        {
+            if (candidate.OriginalDefinition.ContainingNamespace?.ToDisplayString() != "Giral")
+                continue;
+            if (!IsCandidateApplicable(candidate, args, model, ct))
+                continue;
+
+            var candidateKind = ClassifyMethod(candidate.OriginalDefinition);
+            if (candidateKind == InvocationKind.None)
+            {
+                hasApplicableNonIntercepted = true;
+            }
+            else if (firstIntercepted is null)
+            {
+                firstIntercepted = candidate;
+                firstInterceptedKind = candidateKind;
+            }
+        }
+
+        if (firstIntercepted is not null && !hasApplicableNonIntercepted)
+        {
+            selectedMethod = firstIntercepted;
+            selectedKind = firstInterceptedKind;
+        }
+    }
+
+    private static bool IsCandidateApplicable(
+        IMethodSymbol candidate,
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        SemanticModel model,
+        CancellationToken ct)
+    {
+        var parameters = candidate.Parameters;
+        if (args.Count > parameters.Length)
+            return false;
+
+        var assigned = new bool[parameters.Length];
+        var nextPositional = 0;
+
+        for (var i = 0; i < args.Count; i++)
+        {
+            var arg = args[i];
+            int paramIndex;
+            if (arg.NameColon is { } nameColon)
+            {
+                var argName = nameColon.Name.Identifier.ValueText;
+                paramIndex = -1;
+                for (var p = 0; p < parameters.Length; p++)
+                {
+                    if (parameters[p].Name == argName)
+                    {
+                        paramIndex = p;
+                        break;
+                    }
+                }
+                if (paramIndex < 0 || assigned[paramIndex])
+                    return false;
+            }
+            else
+            {
+                if (nextPositional >= parameters.Length || assigned[nextPositional])
+                    return false;
+                paramIndex = nextPositional++;
+            }
+
+            assigned[paramIndex] = true;
+            if (!IsArgumentShapeCompatible(parameters[paramIndex], arg.Expression, model, ct))
+                return false;
+        }
+
+        for (var p = 0; p < parameters.Length; p++)
+        {
+            if (!assigned[p] && !parameters[p].IsOptional)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsArgumentShapeCompatible(
+        IParameterSymbol parameter,
+        ExpressionSyntax expr,
+        SemanticModel model,
+        CancellationToken ct)
+    {
+        var paramType = parameter.OriginalDefinition.Type;
+        var isLambda = expr is AnonymousFunctionExpressionSyntax;
+
+        // A lambda cannot bind to a non-delegate parameter (including unconstrained type parameters like TOther/TSource).
+        if (isLambda)
+            return paramType.TypeKind == TypeKind.Delegate;
+
+        var argTypeInfo = model.GetTypeInfo(expr, ct);
+        var argType = argTypeInfo.Type ?? argTypeInfo.ConvertedType;
+        var hasKnownArgType = argType is not null && !ContainsUnresolvedType(argType);
+
+        // A Func<,> or Action<> delegate parameter requires a lambda, method group, or delegate-typed expression.
+        if (paramType.TypeKind == TypeKind.Delegate)
+        {
+            if (hasKnownArgType && argType!.TypeKind != TypeKind.Delegate)
+                return false;
+            return true;
+        }
+
+        if (!hasKnownArgType)
+            return true;
+
+        // Reference-type constrained generic parameter (e.g. AddToggle<TSource> where TSource : class) cannot accept value types (like bool).
+        if (paramType is ITypeParameterSymbol tp && tp.HasReferenceTypeConstraint && argType!.IsValueType)
+            return false;
+
+        // Check concrete bool mismatch (e.g. non-bool passed to bool initialState / invokeImmediately).
+        if (paramType.SpecialType == SpecialType.System_Boolean && argType!.SpecialType != SpecialType.System_Boolean)
+            return false;
+
+        // Check BindingEndpoint<T> mismatch so BindingEndpoint<T> arguments route to the non-intercepted endpoint overload.
+        var paramIsEndpoint = paramType is INamedTypeSymbol { Name: "BindingEndpoint", Arity: 1 } pEp &&
+            pEp.ContainingNamespace?.ToDisplayString() == "Giral";
+        var argIsEndpoint = argType is INamedTypeSymbol { Name: "BindingEndpoint", Arity: 1 } aEp &&
+            aEp.ContainingNamespace?.ToDisplayString() == "Giral";
+
+        if (paramIsEndpoint != argIsEndpoint && paramType.SpecialType != SpecialType.System_Object)
+            return false;
+
+        return true;
     }
 
     private static SiteItem? TryTransformUnresolvedChainCall(

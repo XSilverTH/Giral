@@ -1482,7 +1482,9 @@ internal static class BindingChecks
             itemA.Title = "Alpha-2";
             await DrainAsync(dispatcher);
             Require(view.ServiceEvents.SequenceEqual(["Idle", "Connected"]) &&
-                    view.ChangesOnlyEvents.SequenceEqual(["Connected"]),
+                    view.ChangesOnlyEvents.SequenceEqual(["Connected"]) &&
+                    view.SecondaryBindingsObserveEvents.SequenceEqual(["Idle", "Connected"]) &&
+                    view.ServiceControl.GetTooltipText() == "Connected",
                 "Observe did not propagate service status change accurately.");
             Require(view.StateEvents.SequenceEqual(["Loading", "Playing"]),
                 "Observe did not propagate ViewModel property change.");
