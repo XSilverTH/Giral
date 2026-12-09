@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-version=${GiralTestPackageVersion:-0.1.0-alpha.5}
+version=${GiralTestPackageVersion:-0.1.0-alpha.6}
 prev_version=${GiralPreviousPackageVersion:-0.1.0-alpha.2}
 prev_feed=${GiralPreviousFeed:-"$repo/artifacts/feed"}
 
