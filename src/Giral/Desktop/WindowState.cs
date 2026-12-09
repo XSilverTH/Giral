@@ -137,12 +137,30 @@ public sealed class JsonWindowStateStore(string path) : IWindowStateStore
     }
 }
 
+/// <summary>Configures which aspects of native window state are restored and persisted by <see cref="WindowStateTracking"/>.</summary>
+public sealed record WindowStateOptions(
+    bool TrackSize = true,
+    bool TrackMaximized = true,
+    bool TrackFullscreen = true)
+{
+    /// <summary>Default behavior: tracks normal window size, maximized state, and fullscreen state.</summary>
+    public static WindowStateOptions Default { get; } = new();
+
+    /// <summary>Tracks normal window size and maximized state while ignoring transient fullscreen state.</summary>
+    public static WindowStateOptions WithoutFullscreen { get; } = new(TrackFullscreen: false);
+}
+
 /// <summary>Restores and persists a GTK window's size and state without requesting a screen position.</summary>
 public static class WindowStateTracking
 {
     /// <summary>Restores state immediately and tracks native maximize/fullscreen changes until the context releases.</summary>
     /// <remarks>Call before presenting the window. GTK/Wayland does not provide portable placement control.</remarks>
-    public static void Attach(Gtk.Window window, ViewContext context, IWindowStateStore store, string key)
+    public static void Attach(
+        Gtk.Window window,
+        ViewContext context,
+        IWindowStateStore store,
+        string key,
+        WindowStateOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(window);
         ArgumentNullException.ThrowIfNull(context);
@@ -151,19 +169,28 @@ public static class WindowStateTracking
         context.Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(!context.Lifetime.IsActive, context.Lifetime);
 
+        var resolvedOptions = options ?? WindowStateOptions.Default;
         var state = store.Load(key);
-        var tracking = new Tracking(window, context, store, key, state);
+        var tracking = new Tracking(window, context, store, key, state, resolvedOptions);
         tracking.Restore();
         tracking.Connect();
         context.Lifetime.OnRetire(tracking.Release);
     }
 
-    private sealed class Tracking(Gtk.Window window, ViewContext context, IWindowStateStore store, string key, WindowState? saved)
+    private sealed class Tracking(
+        Gtk.Window window,
+        ViewContext context,
+        IWindowStateStore store,
+        string key,
+        WindowState? saved,
+        WindowStateOptions options)
     {
         private int width = saved?.Width ?? 0;
         private int height = saved?.Height ?? 0;
         private bool maximized;
         private bool fullscreen;
+        private bool nativeMaximized;
+        private bool nativeFullscreen;
         private bool released;
         private readonly Relay callbacks = new();
 
@@ -173,9 +200,12 @@ public static class WindowStateTracking
             {
                 width = state.Width;
                 height = state.Height;
-                maximized = state.Maximized;
-                fullscreen = state.Fullscreen;
-                window.SetDefaultSize(width, height);
+                maximized = options.TrackMaximized && state.Maximized;
+                fullscreen = options.TrackFullscreen && state.Fullscreen;
+                nativeMaximized = maximized;
+                nativeFullscreen = fullscreen;
+                if (options.TrackSize)
+                    window.SetDefaultSize(width, height);
                 if (maximized)
                     window.Maximize();
                 if (fullscreen)
@@ -184,6 +214,10 @@ public static class WindowStateTracking
             else
             {
                 window.GetDefaultSize(out width, out height);
+                nativeMaximized = window.IsMaximized();
+                nativeFullscreen = window.IsFullscreen();
+                maximized = options.TrackMaximized && nativeMaximized;
+                fullscreen = options.TrackFullscreen && nativeFullscreen;
             }
         }
 
@@ -192,6 +226,8 @@ public static class WindowStateTracking
             callbacks.Target = this;
             GObject.Object.NotifySignal.Connect(window, callbacks.Notify, detail: "maximized");
             GObject.Object.NotifySignal.Connect(window, callbacks.Notify, detail: "fullscreened");
+            GObject.Object.NotifySignal.Connect(window, callbacks.SizeNotify, detail: "default-width");
+            GObject.Object.NotifySignal.Connect(window, callbacks.SizeNotify, detail: "default-height");
             window.OnUnmap += callbacks.Unmap;
         }
 
@@ -202,6 +238,11 @@ public static class WindowStateTracking
             {
                 try { Target?.OnWindowNotify(); }
                 catch (Exception error) { Target?.Report(error, "WindowStateNotify", ErrorPhase.Execution); }
+            }
+            internal void SizeNotify(GObject.Object sender, GObject.Object.NotifySignalArgs args)
+            {
+                try { Target?.CaptureNormalSize(); }
+                catch (Exception error) { Target?.Report(error, "WindowSizeNotify", ErrorPhase.Execution); }
             }
             internal void Unmap(Gtk.Widget sender, EventArgs args)
             {
@@ -215,8 +256,19 @@ public static class WindowStateTracking
             if (released)
                 return;
 
-            maximized = window.IsMaximized();
-            fullscreen = window.IsFullscreen();
+            var wasFullscreen = nativeFullscreen;
+            var wasMaximized = nativeMaximized;
+            nativeMaximized = window.IsMaximized();
+            nativeFullscreen = window.IsFullscreen();
+
+            // Capture normal size immediately when returning from fullscreen/maximized to normal state.
+            if ((wasFullscreen || wasMaximized) && !nativeFullscreen && !nativeMaximized)
+                CaptureNormalSize();
+
+            if (options.TrackMaximized && !nativeFullscreen)
+                maximized = nativeMaximized;
+            if (options.TrackFullscreen)
+                fullscreen = nativeFullscreen;
         }
 
         internal void Release()
@@ -227,19 +279,32 @@ public static class WindowStateTracking
             callbacks.Target = null;
             try { GObject.Object.NotifySignal.Disconnect(window, callbacks.Notify); }
             catch (Exception error) { Report(error, "DisconnectWindowState", ErrorPhase.Teardown); }
+            try { GObject.Object.NotifySignal.Disconnect(window, callbacks.SizeNotify); }
+            catch (Exception error) { Report(error, "DisconnectWindowSize", ErrorPhase.Teardown); }
             try { window.OnUnmap -= callbacks.Unmap; }
             catch (Exception error) { Report(error, "DisconnectWindowUnmap", ErrorPhase.Teardown); }
-            try { CaptureNormalSize(); }
+            try
+            {
+                nativeMaximized = window.IsMaximized();
+                nativeFullscreen = window.IsFullscreen();
+                if (options.TrackMaximized && !nativeFullscreen)
+                    maximized = nativeMaximized;
+                if (options.TrackFullscreen)
+                    fullscreen = nativeFullscreen;
+                CaptureNormalSize();
+            }
             catch (Exception error) { Report(error, "CaptureWindowSize", ErrorPhase.Teardown); }
             Save();
         }
 
         private void CaptureNormalSize()
         {
-            if (maximized || fullscreen)
+            if (!options.TrackSize || nativeMaximized || nativeFullscreen || window.IsMaximized() || window.IsFullscreen())
                 return;
             var currentWidth = window.GetWidth();
             var currentHeight = window.GetHeight();
+            if (currentWidth <= 0 || currentHeight <= 0)
+                window.GetDefaultSize(out currentWidth, out currentHeight);
             if (currentWidth > 0 && currentHeight > 0)
             {
                 width = currentWidth;
@@ -249,11 +314,19 @@ public static class WindowStateTracking
 
         private void Save()
         {
-            if (width <= 0 || height <= 0)
+            if (!options.TrackSize && !options.TrackMaximized && !options.TrackFullscreen)
                 return;
+
+            var persistedWidth = options.TrackSize ? width : (saved?.Width ?? width);
+            var persistedHeight = options.TrackSize ? height : (saved?.Height ?? height);
+            if (persistedWidth <= 0 || persistedHeight <= 0)
+                return;
+
+            var persistedMaximized = options.TrackMaximized && maximized;
+            var persistedFullscreen = options.TrackFullscreen && fullscreen;
             try
             {
-                store.Save(key, new WindowState(width, height, maximized, fullscreen));
+                store.Save(key, new WindowState(persistedWidth, persistedHeight, persistedMaximized, persistedFullscreen));
             }
             catch (Exception error)
             {

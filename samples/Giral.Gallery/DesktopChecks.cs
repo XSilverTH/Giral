@@ -203,6 +203,63 @@ internal static class DesktopChecks
             await owner.DisposeAsync();
             native.Destroy();
 
+            // GIRAL-009: Excluding fullscreen state must not restore previously persisted fullscreen,
+            // must not persist transient fullscreen, and must not overwrite normal geometry with fullscreen size.
+            store.Save("player", new WindowState(840, 520, Maximized: false, Fullscreen: true));
+            using (var playerWindow = Gtk.Window.New())
+            {
+                var playerOwner = context.Lifetime.CreateChild();
+                WindowStateTracking.Attach(
+                    playerWindow,
+                    new ViewContext(context.Services, playerOwner, context.Dispatcher),
+                    store,
+                    "player",
+                    WindowStateOptions.WithoutFullscreen);
+
+                playerWindow.GetDefaultSize(out var pw, out var ph);
+                Require(pw == 840 && ph == 520, "Normal size was not restored when TrackFullscreen is false.");
+                Require(!playerWindow.IsFullscreen(), "Previously persisted fullscreen state was restored despite TrackFullscreen=false.");
+
+                playerWindow.Present();
+                await context.Dispatcher.InvokeAsync(static () => { });
+
+                // Enter fullscreen, exit fullscreen, then enter fullscreen again and close while fullscreen
+                playerWindow.Fullscreen();
+                await context.Dispatcher.InvokeAsync(static () => { });
+                playerWindow.Unfullscreen();
+                await context.Dispatcher.InvokeAsync(static () => { });
+                playerWindow.SetDefaultSize(860, 540);
+                await context.Dispatcher.InvokeAsync(static () => { });
+                playerWindow.Fullscreen();
+                await context.Dispatcher.InvokeAsync(static () => { });
+
+                await playerOwner.DisposeAsync();
+                playerWindow.Destroy();
+            }
+
+            var savedAfterFullscreen = store.Load("player");
+            Require(savedAfterFullscreen is { Fullscreen: false },
+                $"Transient fullscreen state was persisted despite TrackFullscreen=false: {savedAfterFullscreen}.");
+            Require(savedAfterFullscreen is { Width: > 0 and <= 900, Height: > 0 and <= 600 },
+                $"Fullscreen dimensions overwrote normal window geometry: {savedAfterFullscreen}.");
+
+            // Subsequent window restoration with WithoutFullscreen starts in normal mode with saved normal size
+            using (var restoredWindow = Gtk.Window.New())
+            {
+                var restoredOwner = context.Lifetime.CreateChild();
+                WindowStateTracking.Attach(
+                    restoredWindow,
+                    new ViewContext(context.Services, restoredOwner, context.Dispatcher),
+                    store,
+                    "player",
+                    WindowStateOptions.WithoutFullscreen);
+                restoredWindow.GetDefaultSize(out var rw, out var rh);
+                Require(rw == savedAfterFullscreen!.Value.Width && rh == savedAfterFullscreen.Value.Height && !restoredWindow.IsFullscreen(),
+                    "Subsequent restoration did not restore saved normal geometry without fullscreen.");
+                await restoredOwner.DisposeAsync();
+                restoredWindow.Destroy();
+            }
+
             File.WriteAllText(path, "{ invalid json");
             Require(store.Load("gallery") is null, "A corrupt window state file produced a saved state.");
             var corruptContent = File.ReadAllText(path);

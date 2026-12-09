@@ -103,11 +103,11 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
 
     protected UriLauncher Launcher => launcher ??= new UriLauncher(RequireHostWindow(nameof(Launcher)), Context);
 
-    protected void TrackWindowState(IWindowStateStore store, string key) =>
-        WindowStateTracking.Attach(RequireHostWindow(nameof(TrackWindowState)), Context, store, key);
+    protected void TrackWindowState(IWindowStateStore store, string key, WindowStateOptions? options = null) =>
+        WindowStateTracking.Attach(RequireHostWindow(nameof(TrackWindowState)), Context, store, key, options);
 
-    protected void TrackWindowState(string stateFilePath, string key) =>
-        TrackWindowState(new JsonWindowStateStore(stateFilePath), key);
+    protected void TrackWindowState(string stateFilePath, string key, WindowStateOptions? options = null) =>
+        TrackWindowState(new JsonWindowStateStore(stateFilePath), key, options);
 
     private Gtk.Window RequireHostWindow(string featureName) =>
         Root as Gtk.Window ?? Root.GetRoot() as Gtk.Window
