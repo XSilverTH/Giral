@@ -16,6 +16,7 @@
     <NoWarn>$(NoWarn);RS2008</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Giral.IdeTests" />
     <Compile Include="../Giral.Build/PoCatalog.cs" Link="Shared/PoCatalog.cs" />
     <Compile Include="../Giral.Build/LocalizationConfig.cs" Link="Shared/LocalizationConfig.cs" />
     <Compile Include="../Giral.Build/NativeSchemaDiscovery.cs" Link="Shared/NativeSchemaDiscovery.cs" />

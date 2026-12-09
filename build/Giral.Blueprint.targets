@@ -16,7 +16,7 @@
     <InterceptorsNamespaces>$(InterceptorsNamespaces);Giral.Generated</InterceptorsNamespaces>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(TargetFramework)' != '' and '$(MSBuildProjectName)' != 'Giral' and '$(MSBuildProjectName)' != 'Giral.Adwaita' and '$(MSBuildProjectName)' != 'Giral.Build' and '$(MSBuildProjectName)' != 'Giral.Generator' and '$(MSBuildProjectName)' != 'Giral.Templates'">
+  <ItemGroup Condition="'$(TargetFramework)' != '' and '$(GiralDisableInRepoGenerator)' != 'true' and '$(MSBuildProjectName)' != 'Giral' and '$(MSBuildProjectName)' != 'Giral.Adwaita' and '$(MSBuildProjectName)' != 'Giral.Build' and '$(MSBuildProjectName)' != 'Giral.Generator' and '$(MSBuildProjectName)' != 'Giral.Templates'">
     <ProjectReference Include="$(MSBuildThisFileDirectory)../src/Giral.Generator/Giral.Generator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false"
@@ -43,7 +43,6 @@
     <AdditionalFiles Include="@(_GiralUserBlueprintFile)"
                      Exclude="@(AdditionalFiles)"
                      GiralSourceKind="Blueprint"
-                     GiralLogicalPath="%(_GiralUserBlueprintFile.Link)"
                      Condition="'@(_GiralUserBlueprintFile)' != ''" />
 
     <_GiralUserLocalizationFile Include="@(GiralLocalizationFile)" />
@@ -59,7 +58,6 @@
     <AdditionalFiles Include="@(_GiralUserLocalizationFile)"
                      Exclude="@(AdditionalFiles)"
                      GiralSourceKind="Localization"
-                     GiralLogicalPath="%(_GiralUserLocalizationFile.Link)"
                      Condition="'@(_GiralUserLocalizationFile)' != ''" />
 
     <GiralAsset Include="Assets/**/*"

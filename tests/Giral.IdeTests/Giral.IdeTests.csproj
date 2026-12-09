@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <GiralBlueprint>false</GiralBlueprint>
+    <GiralDisableInRepoGenerator>true</GiralDisableInRepoGenerator>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Giral/Giral.csproj" />
+    <ProjectReference Include="../../src/Giral.Adwaita/Giral.Adwaita.csproj" />
+    <ProjectReference Include="../../src/Giral.Generator/Giral.Generator.csproj" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <PackageReference Include="GirCore.Gtk-4.0" />
+    <PackageReference Include="GirCore.Adw-1" />
+  </ItemGroup>
+  <Target Name="GiralExportTestAnalyzerPaths"
+          BeforeTargets="GetAssemblyAttributes"
+          DependsOnTargets="ResolveReferences">
+    <ItemGroup>
+      <_GiralTestGObjectIntegrationAnalyzer
+          Include="@(Analyzer)"
+          Condition="'%(Filename)%(Extension)' == 'GObject-2.0.Integration.dll'" />
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute"
+                         Condition="'@(_GiralTestGObjectIntegrationAnalyzer)' != ''">
+        <_Parameter1>GiralTestGObjectIntegrationAnalyzerPath</_Parameter1>
+        <_Parameter2>@(_GiralTestGObjectIntegrationAnalyzer->'%(FullPath)')</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
+</Project>
