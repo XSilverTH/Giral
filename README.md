@@ -6,14 +6,14 @@ Giral is a .NET 10 application framework for GTK 4. It adds managed hosting, dep
 
 The preview targets Linux x64. The pinned development stack is .NET SDK 10, Gir.Core GTK/Adwaita 0.8.1, GTK 4.24.2, Libadwaita 1.10.0, GLib 2.90.2, and Blueprint 0.22.2. Managed package versions are `Microsoft.Extensions.DependencyInjection` 10.0.14 and `Microsoft.CodeAnalysis.CSharp` 4.14.0. These pins are not a compatibility promise for other versions or platforms. Install the GTK/Adwaita development libraries and typelibs as needed, plus `blueprint-compiler`, `glib-compile-resources`, `msgfmt` (GNU gettext, when using `.po`/`.mo` localization), and (for native model projection) `g-ir-compiler`. D-Bus session support is needed for single-instance activation and command forwarding.
 
-Preview package IDs are `Giral`, `Giral.Adwaita`, and `Giral.Templates` at `0.1.0-alpha.2`; these are local packages, not published on NuGet. Pack the app packages into a local feed, then pack and install the templates:
+Preview package IDs are `Giral`, `Giral.Adwaita`, and `Giral.Templates` at `0.1.0-alpha.3`; these are local packages, not published on NuGet. Pack the app packages into a local feed, then pack and install the templates:
 
 ```sh
 mkdir -p artifacts/feed
 dotnet pack src/Giral -o artifacts/feed
 dotnet pack src/Giral.Adwaita -o artifacts/feed
 dotnet pack templates/Giral.Templates.csproj -o artifacts/feed
-dotnet new install "$PWD/artifacts/feed/Giral.Templates.0.1.0-alpha.2.nupkg"
+dotnet new install "$PWD/artifacts/feed/Giral.Templates.0.1.0-alpha.3.nupkg"
 ```
 
 Restore generated apps with that feed plus NuGet.org for ordinary dependencies. The template commands are:
@@ -124,7 +124,9 @@ internal sealed partial class PlayerView(PlayerState state) : View<Gtk.Box, Play
 
 For imperative UI orchestration, `Async` (`ViewContext.Async`, `View.Async`, `View.ViewAsync`, `View.ActivationAsync`, and `ItemContext<T>.Async`) provides scoped `LatestWins`, `Exclusive`, `Sequential`, and `Concurrent` operations with observable `INotifyPropertyChanged` state, `Debounce`/`Throttle` coalescers, resettable `ScopedDelay` timers, repeating timers, idle/frame callbacks, and lifetime-guarded `Run`/`Post`/`InvokeAsync`.
 
-The view supplies its own `ViewModel`, `IUiDispatcher`, and `BindingLifetime` (detached cleanly on `ReplaceViewModelAsync` and view recycling/deactivation), while `Giral.Generator` resolves Gir.Core `PropertyDefinition` fields and `INotifyPropertyChanged` dependency paths at compile time for full NativeAOT compatibility. Low-level `BindingEndpoint<T>` and `Binding.Connect` remain available when dynamic endpoints are needed.
+The view supplies its own `ViewModel`, `IUiDispatcher`, and `BindingLifetime` (detached cleanly on `ReplaceViewModelAsync` and view recycling/deactivation), while `Giral.Generator` resolves Gir.Core `PropertyDefinition` fields and `INotifyPropertyChanged` dependency paths at compile time for full NativeAOT compatibility. For DI-provided primary ViewModels, pass the injected instance to the base constructor (`sealed partial class ChannelView(ChannelViewModel vm) : View<Gtk.Box, ChannelViewModel>(vm)`) so `OnViewModelBound()` and `Bindings` bind automatically; for parent- or template-provided ViewModels, use the parameterless base constructor and bind inside `OnViewModelBound()`; for secondary DI observable services, bind or observe via `ViewBindings` (view lifetime), `Bindings` (binding lifetime), or `ActivationBindings` (activation lifetime).
+
+When reacting to state requires coordinated side effects or multi-widget updates that don't map cleanly to a single declarative `Bind(...)` property, use compile-time `Observe(...)` (`ViewBindings.Observe(service, s => s.Prop, OnChanged)`, `ViewBindings.For(vm).Observe(v => v.State, Render)`, `Bindings.Observe(vm => vm.State, Render)`, `Observe(vm => vm.State, Render)`, or `ActivationBindings.Observe(...)`—invoking immediately by default with `invokeImmediately: false` for changes-only). Prefer declarative `Bind(...)` for ordinary widget property synchronization, and trigger async reactions from `Observe` through scoped `Async` / `ViewAsync` / `ActivationAsync` operations rather than `async void` callbacks. Low-level `BindingEndpoint<T>` and `Binding.Connect` remain available when dynamic endpoints are needed.
 
 ### Collections & data templates
 
