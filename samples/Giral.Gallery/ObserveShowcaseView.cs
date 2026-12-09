@@ -1,0 +1,146 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using Giral;
+
+internal sealed class ObserveItem(string title) : INotifyPropertyChanged
+{
+    private string title = title;
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public string Title
+    {
+        get => title;
+        set
+        {
+            if (title == value) return;
+            title = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Title)));
+        }
+    }
+}
+
+internal sealed class ObserveShowcaseVm(string initialState, ObserveItem? selected = null) : INotifyPropertyChanged
+{
+    private string state = initialState;
+    private ObserveItem? selected = selected;
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public string State
+    {
+        get => state;
+        set
+        {
+            if (state == value) return;
+            state = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public ObserveItem? Selected
+    {
+        get => selected;
+        set
+        {
+            if (ReferenceEquals(selected, value)) return;
+            selected = value;
+            OnPropertyChanged();
+        }
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+internal sealed class ObserveStatusService : INotifyPropertyChanged
+{
+    private string status = "Idle";
+    private int liveCounter;
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public string Status
+    {
+        get => status;
+        set
+        {
+            if (status == value) return;
+            status = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public int LiveCounter
+    {
+        get => liveCounter;
+        set
+        {
+            if (liveCounter == value) return;
+            liveCounter = value;
+            OnPropertyChanged();
+        }
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+[View]
+internal sealed partial class ObserveShowcaseView(ObserveShowcaseVm viewModel, ObserveStatusService statusService)
+    : View<Gtk.Box, ObserveShowcaseVm>(viewModel)
+{
+    internal readonly List<string> StateEvents = [];
+    internal readonly List<string?> NestedEvents = [];
+    internal readonly List<string> ServiceEvents = [];
+    internal readonly List<int> ActivationCounterEvents = [];
+    internal readonly List<string> ChangesOnlyEvents = [];
+    internal bool CallbackVerifiedUiThread = true;
+
+    internal Gtk.Label StateControl => StateLabel;
+    internal Gtk.Label NestedControl => NestedLabel;
+    internal Gtk.Label ServiceControl => ServiceLabel;
+
+    protected override void OnInitialized()
+    {
+        // DI-provided observable service observed for the entire view lifetime
+        ViewBindings.Observe(statusService, s => s.Status, status =>
+        {
+            Context.Dispatcher.VerifyAccess();
+            ServiceEvents.Add(status);
+            ServiceLabel.SetLabel(status);
+        });
+
+        // Changes-only observation (invokeImmediately: false)
+        ViewBindings.For(statusService).Observe(s => s.Status, status =>
+        {
+            ChangesOnlyEvents.Add(status);
+        }, invokeImmediately: false);
+    }
+
+    protected override void OnViewModelBound()
+    {
+        // Concise ViewModel observation (binding lifetime; cleanly replaced on ReplaceViewModelAsync)
+        Observe(vm => vm.State, state =>
+        {
+            Context.Dispatcher.VerifyAccess();
+            StateEvents.Add(state);
+            StateLabel.SetLabel(state);
+        });
+
+        // Nested property path via Bindings.Observe(...)
+        Bindings.Observe(vm => vm.Selected!.Title, title =>
+        {
+            Context.Dispatcher.VerifyAccess();
+            NestedEvents.Add(title);
+            NestedLabel.SetLabel(title ?? "<none>");
+        });
+    }
+
+    protected override void OnActivated()
+    {
+        // Activation-scoped observation: disconnected on OnDeactivated(), reconnected without duplicates on re-activation
+        ActivationBindings.Observe(statusService, s => s.LiveCounter, count =>
+        {
+            Context.Dispatcher.VerifyAccess();
+            ActivationCounterEvents.Add(count);
+        });
+    }
+}

@@ -72,6 +72,63 @@ public sealed class BindingScope
 
     public BindingScope<TSource> For<TSource>(TSource source) => new(this, source);
 
+    /// <summary>
+    /// Observes a property or derived path on <paramref name="source"/> and invokes <paramref name="onChanged"/>
+    /// on the GTK UI thread using Giral's compile-time binding infrastructure.
+    /// </summary>
+    /// <param name="source">The observable source object.</param>
+    /// <param name="selector">An inline lambda selecting a property or nested property path on <paramref name="source"/>.</param>
+    /// <param name="onChanged">Synchronous callback invoked on the UI thread with the observed value.</param>
+    /// <param name="invokeImmediately">
+    /// When <see langword="true"/> (default), invokes <paramref name="onChanged"/> immediately with the current value
+    /// before subscribing to subsequent changes. Pass <see langword="false"/> to receive only subsequent changes.
+    /// </param>
+    public BindingHandle Observe<TSource, TValue>(
+        TSource source,
+        Func<TSource, TValue> selector,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(onChanged);
+        throw new NotSupportedException(
+            $"Observation selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression (for example model => model.Property) with Giral.Generator enabled, " +
+            "or pass a BindingEndpoint<T>.");
+    }
+
+    /// <summary>
+    /// Observes an explicit <see cref="BindingEndpoint{T}"/> and invokes <paramref name="onChanged"/>
+    /// on the GTK UI thread for the lifetime of this <see cref="BindingScope"/>.
+    /// </summary>
+    public BindingHandle Observe<TValue>(
+        BindingEndpoint<TValue> source,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(onChanged);
+        Dispatcher.VerifyAccess();
+        ObjectDisposedException.ThrowIf(retired || !Lifetime.IsActive, Lifetime);
+
+        var suppressNext = !invokeImmediately;
+        var target = BindingEndpoint<TValue>.WriteOnly(value =>
+        {
+            if (suppressNext)
+            {
+                suppressNext = false;
+                return;
+            }
+            onChanged(value);
+        });
+        return Binding.Connect(Lifetime, Dispatcher, source, target, new BindingOptions<TValue, TValue>
+        {
+            Mode = BindingMode.OneWay,
+            HasFallbackValue = true,
+            FallbackValue = default!
+        });
+    }
+
     public TargetBinding<TTargetValue> Bind<TTarget, TTargetValue>(
         TTarget target,
         Func<TTarget, TTargetValue> property)
@@ -302,6 +359,49 @@ public sealed class BindingScope<TSource>
 
     public BindingScope Scope { get; }
     public TSource Source { get; }
+
+    public BindingScope<TOther> For<TOther>(TOther source) => Scope.For(source);
+
+    /// <summary>
+    /// Observes a property or derived path on <see cref="Source"/> and invokes <paramref name="onChanged"/>
+    /// on the GTK UI thread using Giral's compile-time binding infrastructure.
+    /// </summary>
+    public BindingHandle Observe<TValue>(
+        Func<TSource, TValue> selector,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(onChanged);
+        throw new NotSupportedException(
+            $"Observation selector for '{typeof(TSource).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression (for example vm => vm.Property) with Giral.Generator enabled, " +
+            "or pass a BindingEndpoint<T>.");
+    }
+
+    /// <summary>
+    /// Observes a property or derived path on an explicit <paramref name="source"/> object within this scope.
+    /// </summary>
+    public BindingHandle Observe<TOther, TValue>(
+        TOther source,
+        Func<TOther, TValue> selector,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        ArgumentNullException.ThrowIfNull(onChanged);
+        throw new NotSupportedException(
+            $"Observation selector for '{typeof(TOther).Name}' was not intercepted at compile time. " +
+            "Pass an inline lambda expression (for example model => model.Property) with Giral.Generator enabled, " +
+            "or pass a BindingEndpoint<T>.");
+    }
+
+    /// <summary>Observes an explicit <see cref="BindingEndpoint{T}"/> within this scope.</summary>
+    public BindingHandle Observe<TValue>(
+        BindingEndpoint<TValue> source,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true) =>
+        Scope.Observe(source, onChanged, invokeImmediately);
 
     public TargetBinding<TSource, TTargetValue> Bind<TTarget, TTargetValue>(
         TTarget target,

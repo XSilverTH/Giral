@@ -12,6 +12,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     private LifetimeScope? bindingLifetime;
     private BindingScope? bindingScope;
     private BindingScope? viewBindingScope;
+    private BindingScope? activationBindingScope;
     private AsyncScope? asyncScope;
     private AsyncScope? viewAsyncScope;
     private AsyncScope? activationAsyncScope;
@@ -40,6 +41,11 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
     protected BindingScope Bindings => bindingScope ??= new BindingScope(BindingLifetime, Context.Dispatcher, context);
 
     protected BindingScope ViewBindings => viewBindingScope ??= new BindingScope(Lifetime, Context.Dispatcher, context);
+
+    protected BindingScope ActivationBindings => activationBindingScope ??= new BindingScope(
+        ActivationLifetime ?? throw new InvalidOperationException("The view is not currently active."),
+        Context.Dispatcher,
+        context);
 
     protected AsyncScope Async => asyncScope ??= new AsyncScope(BindingLifetime, Context.Dispatcher, ErrorSubsystem.View);
 
@@ -218,6 +224,19 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             ?? throw new InvalidOperationException($"Object '{id}' is missing or is not a {typeof(T).FullName}.");
     }
 
+    protected BindingHandle Observe<TSource, TValue>(
+        TSource source,
+        Func<TSource, TValue> selector,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true) =>
+        Bindings.Observe(source, selector, onChanged, invokeImmediately);
+
+    protected BindingHandle Observe<TValue>(
+        BindingEndpoint<TValue> source,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true) =>
+        Bindings.Observe(source, onChanged, invokeImmediately);
+
     protected TargetBinding<TTargetValue> Bind<TTarget, TTargetValue>(
         TTarget target,
         Func<TTarget, TTargetValue> property)
@@ -350,11 +369,13 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         if (ActivationLifetime is not null)
             return;
         var activation = scope.CreateChild();
+        activationBindingScope = null;
         activationAsyncScope = null;
         activation.OnRetire(() =>
         {
             if (ReferenceEquals(ActivationLifetime, activation))
                 ActivationLifetime = null;
+            activationBindingScope = null;
             activationAsyncScope = null;
             activationShortcuts = null;
             OnDeactivated();
@@ -374,6 +395,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             return;
         activationCoordinator?.Deactivate();
         ActivationLifetime = null;
+        activationBindingScope = null;
         activationAsyncScope = null;
         activationShortcuts = null;
         previous.Retire();
@@ -386,6 +408,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         if (previous is null)
             return ValueTask.CompletedTask;
         ActivationLifetime = null;
+        activationBindingScope = null;
         activationAsyncScope = null;
         activationShortcuts = null;
         return DeactivateCoreAsync(previous);
@@ -589,6 +612,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
         bindingLifetime = null;
         bindingScope = null;
         viewBindingScope = null;
+        activationBindingScope = null;
         asyncScope = null;
         viewAsyncScope = null;
         activationAsyncScope = null;
@@ -631,6 +655,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             action();
             bindingScope?.Commit();
             viewBindingScope?.Commit();
+            activationBindingScope?.Commit();
             return;
         }
         activeScope.BeginBatch();
@@ -643,6 +668,7 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             activeScope.EndBatch();
             bindingScope?.Commit();
             viewBindingScope?.Commit();
+            activationBindingScope?.Commit();
         }
     }
 
@@ -689,7 +715,10 @@ public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewM
         get
         {
             if (!hasViewModel)
-                throw new InvalidOperationException("No view model is currently bound to this view.");
+                throw new InvalidOperationException(
+                    "No view model is currently bound to this view. " +
+                    "For a DI-provided view model, pass it to the base constructor (': View<TRoot, TViewModel>(viewModel)'); " +
+                    "for a parent- or template-provided view model, access ViewModel inside OnViewModelBound().");
             return viewModel;
         }
         private set
@@ -709,72 +738,80 @@ public abstract class View<TRoot, TViewModel> : View<TRoot>, IBindingHost<TViewM
         return hasViewModel;
     }
 
-    BindingScope<TViewModel> IBindingHost<TViewModel>.ViewModelBindingScope => Bindings.For(ViewModel);
+    protected new BindingScope<TViewModel> Bindings => base.Bindings.For(ViewModel);
+
+    BindingScope<TViewModel> IBindingHost<TViewModel>.ViewModelBindingScope => base.Bindings.For(ViewModel);
+
+    protected BindingHandle Observe<TValue>(
+        Func<TViewModel, TValue> selector,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true) =>
+        Bindings.Observe(selector, onChanged, invokeImmediately);
 
     protected new TargetBinding<TViewModel, TTargetValue> Bind<TTarget, TTargetValue>(
         TTarget target,
         Func<TTarget, TTargetValue> property)
         where TTarget : GObject.Object =>
-        Bindings.For(ViewModel).Bind(target, property);
+        Bindings.Bind(target, property);
 
     protected new TargetBinding<TViewModel, TTargetValue> Bind<TTarget, TOwner, TTargetValue>(
         TTarget target,
         GObject.Property<TTargetValue, TOwner> property)
         where TTarget : GObject.Object, TOwner
         where TOwner : class =>
-        Bindings.For(ViewModel).Bind(target, property);
+        Bindings.Bind(target, property);
 
     protected new TargetBinding<TViewModel, TTargetValue> Bind<TTargetValue>(BindingEndpoint<TTargetValue> target) =>
-        Bindings.For(ViewModel).Bind(target);
+        Bindings.Bind(target);
 
     protected new TargetBinding<TViewModel, TItem?> Bind<TItem>(ItemSelection<TItem> selection) where TItem : class =>
-        Bindings.For(ViewModel).Bind(selection);
+        Bindings.Bind(selection);
 
     protected new TargetBinding<TViewModel, TTargetViewModel> Bind<TTargetViewModel>(IViewModelHost<TTargetViewModel> host) =>
-        Bindings.For(ViewModel).Bind(host);
+        Bindings.Bind(host);
 
     protected new TargetBinding<TViewModel, TTargetValue> BindProperty<TTargetValue>(
         GObject.Object target,
         string nativePropertyName,
         Func<GObject.Object, TTargetValue> read,
         Action<GObject.Object, TTargetValue>? write = null) =>
-        Bindings.For(ViewModel).BindProperty(target, nativePropertyName, read, write);
+        Bindings.BindProperty(target, nativePropertyName, read, write);
 
     protected new TargetBinding<TViewModel, TEnum> BindEnum<TEnum>(
         Gtk.DropDown dropDown,
         Func<TEnum, string>? format = null)
         where TEnum : struct, Enum =>
-        Bindings.For(ViewModel).BindEnum(dropDown, format);
+        Bindings.BindEnum(dropDown, format);
 
     protected new TargetBinding<TViewModel, TItem?> BindSelection<TItem>(
         Gtk.DropDown dropDown,
         IReadOnlyList<TItem> items,
         Func<TItem, string>? format = null,
         IEqualityComparer<TItem>? comparer = null) =>
-        Bindings.For(ViewModel).BindSelection(dropDown, items, format, comparer);
+        Bindings.BindSelection(dropDown, items, format, comparer);
 
-    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.ListView target) => Bindings.For(ViewModel).BindItems(target);
-    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.GridView target) => Bindings.For(ViewModel).BindItems(target);
-    protected new ColumnItemsBindingTarget<TViewModel> BindItems(Gtk.ColumnView target) => Bindings.For(ViewModel).BindItems(target);
-    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.Box target) => Bindings.For(ViewModel).BindItems(target);
-    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.ListBox target) => Bindings.For(ViewModel).BindItems(target);
-    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.FlowBox target) => Bindings.For(ViewModel).BindItems(target);
-    protected new ItemsBindingTarget<TViewModel> BindItems(IItemsSurface target) => Bindings.For(ViewModel).BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.ListView target) => Bindings.BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.GridView target) => Bindings.BindItems(target);
+    protected new ColumnItemsBindingTarget<TViewModel> BindItems(Gtk.ColumnView target) => Bindings.BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.Box target) => Bindings.BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.ListBox target) => Bindings.BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(Gtk.FlowBox target) => Bindings.BindItems(target);
+    protected new ItemsBindingTarget<TViewModel> BindItems(IItemsSurface target) => Bindings.BindItems(target);
 
     protected new TargetBinding<TViewModel, TValue> BindMenu<TValue>(Gio.Menu menu, Action<MenuBuilder, TValue> populate) =>
-        Bindings.For(ViewModel).BindMenu(menu, populate);
+        Bindings.BindMenu(menu, populate);
 
     protected new MenuBindingTarget<TViewModel> BindMenu(Gio.Menu menu) =>
-        Bindings.For(ViewModel).BindMenu(menu);
+        Bindings.BindMenu(menu);
 
     protected new MenuBindingTarget<TViewModel> BindMenu(Gtk.MenuButton button) =>
-        Bindings.For(ViewModel).BindMenu(button);
+        Bindings.BindMenu(button);
 
     protected new IDisposable BindMenuItems<T>(Gio.Menu menu, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
-        Bindings.For(ViewModel).BindMenuItems(menu, items, buildItem);
+        Bindings.BindMenuItems(menu, items, buildItem);
 
     protected new IDisposable BindMenuItems<T>(Gtk.MenuButton button, IEnumerable<T> items, Action<MenuBuilder, T> buildItem) =>
-        Bindings.For(ViewModel).BindMenuItems(button, items, buildItem);
+        Bindings.BindMenuItems(button, items, buildItem);
 
     private protected override void ReleaseViewState()
     {

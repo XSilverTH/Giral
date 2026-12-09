@@ -33,6 +33,7 @@ internal static class BindingChecks
         await CheckFluentScopesAndEndpointsAsync(dispatcher);
         await CheckSelectionAndEnumBindingsAsync(dispatcher);
         await CheckShowcaseViewsAsync(dispatcher);
+        await CheckObserveAsync(dispatcher);
     }
 
     private static async Task CheckOneWayAsync(IUiDispatcher dispatcher)
@@ -1443,6 +1444,163 @@ internal static class BindingChecks
     {
         private Action? dispose = dispose;
         public void Dispose() => Interlocked.Exchange(ref dispose, null)?.Invoke();
+    }
+
+    private static async Task CheckObserveAsync(IUiDispatcher dispatcher)
+    {
+        // 1. Gallery view with DI-provided ViewModel & DI-provided observable service:
+        //    initial callback, changes-only, nested path + null transition, source replacement,
+        //    activation/deactivation + repeated activation without duplicate subscriptions,
+        //    background-thread notifications, and retirement cleanup.
+        var service = new ObserveStatusService();
+        var itemA = new ObserveItem("Alpha");
+        var vm1 = new ObserveShowcaseVm("Loading", itemA);
+        var vm2 = new ObserveShowcaseVm("Ready", new ObserveItem("Gamma"));
+
+        await using (var owner = new LifetimeScope())
+        {
+            var services = new ServiceCollection()
+                .AddSingleton(service)
+                .BuildServiceProvider();
+            var view = new ObserveShowcaseView(vm1, service);
+            view.AttachContext(new ViewContext(services, owner, dispatcher));
+            _ = view.CreateWidget();
+
+            // Initial invocation (invokeImmediately: true) vs changes-only (invokeImmediately: false)
+            Require(view.StateEvents.SequenceEqual(["Loading"]),
+                $"Observe did not deliver initial ViewModel state: [{string.Join(", ", view.StateEvents)}].");
+            Require(view.NestedEvents.SequenceEqual(["Alpha"]),
+                $"Bindings.Observe did not deliver initial nested value: [{string.Join(", ", view.NestedEvents)}].");
+            Require(view.ServiceEvents.SequenceEqual(["Idle"]),
+                $"ViewBindings.Observe did not deliver initial service status: [{string.Join(", ", view.ServiceEvents)}].");
+            Require(view.ChangesOnlyEvents.Count == 0,
+                "Observe(invokeImmediately: false) unexpectedly invoked callback immediately.");
+
+            // Subsequent property changes (direct + nested leaf + intermediate replacement + null transition)
+            service.Status = "Connected";
+            vm1.State = "Playing";
+            itemA.Title = "Alpha-2";
+            await DrainAsync(dispatcher);
+            Require(view.ServiceEvents.SequenceEqual(["Idle", "Connected"]) &&
+                    view.ChangesOnlyEvents.SequenceEqual(["Connected"]),
+                "Observe did not propagate service status change accurately.");
+            Require(view.StateEvents.SequenceEqual(["Loading", "Playing"]),
+                "Observe did not propagate ViewModel property change.");
+            Require(view.NestedEvents.SequenceEqual(["Alpha", "Alpha-2"]),
+                "Bindings.Observe did not propagate nested leaf property change.");
+
+            // Intermediate null transition -> delivers null without throwing, then recovers when non-null
+            vm1.Selected = null;
+            await DrainAsync(dispatcher);
+            Require(view.NestedEvents[^1] is null && view.NestedControl.GetLabel() == "<none>",
+                "Bindings.Observe did not deliver null on broken nested path.");
+
+            var itemB = new ObserveItem("Beta");
+            vm1.Selected = itemB;
+            await DrainAsync(dispatcher);
+            Require(view.NestedEvents[^1] == "Beta",
+                "Bindings.Observe did not recover after nested path became non-null.");
+
+            // Background-thread PropertyChanged notification marshals onto GTK UI thread
+            await Task.Run(() =>
+            {
+                service.Status = "FromWorker";
+                itemB.Title = "Beta-Worker";
+            });
+            await DrainAsync(dispatcher);
+            Require(view.ServiceEvents[^1] == "FromWorker" && view.NestedEvents[^1] == "Beta-Worker",
+                "Observe did not marshal background-thread PropertyChanged onto the UI thread.");
+
+            // ViewModel replacement (ReplaceViewModelAsync): old vm1 stops notifying, new vm2 notifies cleanly
+            await view.ReplaceViewModelAsync(vm2);
+            await DrainAsync(dispatcher);
+            var stateCountAfterReplace = view.StateEvents.Count;
+            Require(view.StateEvents[^1] == "Ready" && view.NestedEvents[^1] == "Gamma",
+                "ReplaceViewModelAsync did not rebind Observe subscriptions to new ViewModel.");
+            vm1.State = "StaleVm1";
+            itemB.Title = "StaleItemB";
+            await DrainAsync(dispatcher);
+            Require(view.StateEvents.Count == stateCountAfterReplace,
+                "Old ViewModel still triggered Observe after ReplaceViewModelAsync.");
+
+            // Activation / deactivation & repeated activation without duplicate subscriptions
+            view.Activate();
+            Require(view.ActivationCounterEvents.SequenceEqual([0]),
+                "ActivationBindings.Observe did not invoke immediately on Activate.");
+            service.LiveCounter = 1;
+            await DrainAsync(dispatcher);
+            Require(view.ActivationCounterEvents.SequenceEqual([0, 1]),
+                "ActivationBindings.Observe did not receive change while active.");
+
+            view.Deactivate();
+            service.LiveCounter = 2;
+            await DrainAsync(dispatcher);
+            Require(view.ActivationCounterEvents.SequenceEqual([0, 1]),
+                "ActivationBindings.Observe fired while view was deactivated.");
+
+            // Repeated activation: must deliver current value once and NOT duplicate subscriptions
+            view.Activate();
+            Require(view.ActivationCounterEvents.SequenceEqual([0, 1, 2]),
+                "Repeated Activate did not re-subscribe ActivationBindings.Observe.");
+            service.LiveCounter = 3;
+            await DrainAsync(dispatcher);
+            Require(view.ActivationCounterEvents.SequenceEqual([0, 1, 2, 3]),
+                $"Repeated Activate created duplicate ActivationBindings.Observe subscriptions: [{string.Join(", ", view.ActivationCounterEvents)}].");
+
+            // Retire view -> no callbacks after retirement
+            var serviceCountBeforeRetire = view.ServiceEvents.Count;
+            var activationCountBeforeRetire = view.ActivationCounterEvents.Count;
+            await owner.DisposeAsync();
+            service.Status = "AfterRetire";
+            service.LiveCounter = 99;
+            vm2.State = "AfterRetireVm";
+            await DrainAsync(dispatcher);
+            Require(view.ServiceEvents.Count == serviceCountBeforeRetire &&
+                    view.ActivationCounterEvents.Count == activationCountBeforeRetire,
+                "Observe callbacks fired after view lifetime retirement.");
+        }
+
+        // 2. Callback exception handling:
+        //    - Initial callback exception propagates & tears down subscription
+        //    - Subsequent change callback exception is contained and reported to ErrorReporter (ErrorSubsystem.Binding)
+        var reportedErrors = new List<ErrorReport>();
+        await using (var errorOwner = new LifetimeScope(reportedErrors.Add))
+        {
+            var errModel = new ObserveShowcaseVm("Init");
+            var errScope = new BindingScope(errorOwner, dispatcher);
+
+            var initialThrew = false;
+            try
+            {
+                errScope.Observe(errModel, m => m.State, _ => throw new InvalidOperationException("Initial boom"));
+            }
+            catch (InvalidOperationException ex) when (ex.Message == "Initial boom")
+            {
+                initialThrew = true;
+            }
+            Require(initialThrew, "Initial Observe callback exception did not propagate.");
+
+            // Subsequent change after failed initial subscription must NOT invoke the torn-down callback
+            errModel.State = "AfterInitialFail";
+            await DrainAsync(dispatcher);
+            Require(reportedErrors.Count == 0,
+                "Failed initial Observe subscription was not cleaned up.");
+
+            // Runtime callback exception on subsequent change is reported via ErrorReporter without crashing
+            var throwOnNext = false;
+            errScope.Observe(errModel, m => m.State, value =>
+            {
+                if (throwOnNext)
+                    throw new InvalidOperationException("Runtime observe boom: " + value);
+            });
+            throwOnNext = true;
+            errModel.State = "TriggerError";
+            await DrainAsync(dispatcher);
+            Require(reportedErrors.Count == 1 &&
+                    reportedErrors[0].Subsystem == ErrorSubsystem.Binding &&
+                    reportedErrors[0].Exception.Message.Contains("Runtime observe boom: TriggerError", StringComparison.Ordinal),
+                $"Runtime Observe callback exception was not reported via ErrorReporter: count={reportedErrors.Count}.");
+        }
     }
 
     private sealed class EmptyServices : IServiceProvider

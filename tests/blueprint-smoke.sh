@@ -292,6 +292,7 @@ internal sealed class InvalidManagedBindings
         var scoped = scope.For(model);
         Func<InvalidManagedBindings, string> dynamicSelector = m => m.ReadOnlyName;
         scoped.Bind(label, l => l.Label_).From(dynamicSelector);
+        scoped.Observe(dynamicSelector, _ => { });
         scoped.Bind(label, l => l.GetLabel()).From(m => m.ReadOnlyName);
         scoped.Bind(label, l => l.Label_).From(m => m.ReadOnlyName).TwoWay();
     }

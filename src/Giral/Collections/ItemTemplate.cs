@@ -64,6 +64,18 @@ public sealed class ItemContext<T> : IBindingHost<T> where T : class
 
     BindingScope<T> IBindingHost<T>.ViewModelBindingScope => EnsureBindings();
 
+    public BindingHandle Observe<TValue>(
+        Func<T, TValue> selector,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true) =>
+        Bindings.Observe(selector, onChanged, invokeImmediately);
+
+    public BindingHandle Observe<TValue>(
+        BindingEndpoint<TValue> source,
+        Action<TValue> onChanged,
+        bool invokeImmediately = true) =>
+        Bindings.Observe(source, onChanged, invokeImmediately);
+
     public TargetBinding<T, TTargetValue> Bind<TTarget, TTargetValue>(
         TTarget target,
         Func<TTarget, TTargetValue> property)

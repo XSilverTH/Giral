@@ -112,7 +112,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
             _ => null
         };
 
-        return name is "Bind" or "From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo"
+        return name is "Bind" or "Observe" or "From" or "FromAsync" or "ValidationTo" or "ValidatingTo" or "LoadingTo" or "ErrorTo"
             or "ItemsSource" or "SelectedItem" or "SelectedItems" or "Filter" or "Sort"
             or "AddToggle" or "TextColumn";
     }
@@ -136,7 +136,13 @@ public sealed class BindingGenerator : IIncrementalGenerator
             {
                 if (candidate.OriginalDefinition.ContainingNamespace?.ToDisplayString() != "Giral")
                     continue;
-                if (candidate.Parameters.Length != argCount)
+                var minArgs = 0;
+                foreach (var p in candidate.Parameters)
+                {
+                    if (!p.IsOptional)
+                        minArgs++;
+                }
+                if (argCount < minArgs || argCount > candidate.Parameters.Length)
                     continue;
                 var candidateKind = ClassifyMethod(candidate.OriginalDefinition);
                 if (candidateKind != InvocationKind.None)
@@ -182,6 +188,7 @@ public sealed class BindingGenerator : IIncrementalGenerator
             InvocationKind.MenuSourceSingle => BuildMenuSourceSite(invocation, method, model, attrSyntax, diagLocation, ct),
             InvocationKind.ActionToggleSource => BuildActionToggleSite(invocation, method, model, attrSyntax, diagLocation, ct),
             InvocationKind.ColumnText => BuildColumnTextSite(invocation, method, model, attrSyntax, diagLocation, ct),
+            InvocationKind.ObserveSource => BuildObserveSite(invocation, method, model, attrSyntax, diagLocation, ct),
             _ => null
         };
     }
@@ -1247,6 +1254,13 @@ public sealed class BindingGenerator : IIncrementalGenerator
             ("View`2", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
             ("ItemContext`1", "Bind", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.BindTarget,
 
+            ("BindingScope", "Observe", 4) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ObserveSource,
+            ("BindingScope`1", "Observe", 3) when IsFunc2(original.Parameters[0].Type) => InvocationKind.ObserveSource,
+            ("BindingScope`1", "Observe", 4) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ObserveSource,
+            ("View`1", "Observe", 4) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ObserveSource,
+            ("View`2", "Observe", 3) when IsFunc2(original.Parameters[0].Type) => InvocationKind.ObserveSource,
+            ("ItemContext`1", "Observe", 3) when IsFunc2(original.Parameters[0].Type) => InvocationKind.ObserveSource,
+
             ("BindingBuilder`2", "ValidationTo", 3) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ValidationTo,
             ("BindingBuilder`2", "ValidatingTo", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.ValidatingTo,
             ("AsyncBindingBuilder`3", "LoadingTo", 2) when IsFunc2(original.Parameters[1].Type) => InvocationKind.LoadingTo,
@@ -1300,6 +1314,168 @@ public sealed class BindingGenerator : IIncrementalGenerator
     private static bool IsFunc2(ITypeSymbol type) =>
         type is INamedTypeSymbol { Name: "Func", Arity: 2 } named &&
         named.ContainingNamespace?.ToDisplayString() == "System";
+
+    private static SiteItem BuildObserveSite(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol method,
+        SemanticModel model,
+        string attrSyntax,
+        Location diagLocation,
+        CancellationToken ct)
+    {
+        var original = method.OriginalDefinition;
+        var typeName = original.ContainingType.MetadataName;
+        var isImplicitSource = original.Parameters.Length == 3;
+        var selectorArgIndex = isImplicitSource ? 0 : 1;
+        var selectorExpr = invocation.ArgumentList.Arguments[selectorArgIndex].Expression;
+        var compilation = model.Compilation;
+
+        var sourceType = isImplicitSource
+            ? (typeName == "View`2" ? method.ContainingType.TypeArguments[1] : method.ContainingType.TypeArguments[0])
+            : method.TypeArguments[0];
+        var valueType = isImplicitSource ? method.TypeArguments[0] : method.TypeArguments[1];
+
+        if (!isImplicitSource && ContainsUnresolvedType(sourceType))
+        {
+            var srcArgType = model.GetTypeInfo(invocation.ArgumentList.Arguments[0].Expression, ct).Type;
+            if (srcArgType is not null && !ContainsUnresolvedType(srcArgType))
+                sourceType = srcArgType;
+        }
+
+        if (!TryGetSingleParamLambda(selectorExpr, model, ct, out var paramSymbol, out var lambdaBody))
+        {
+            return SiteItem.Error(
+                InvalidSourceSelector,
+                diagLocation,
+                "Observe selector must be an inline lambda expression (such as vm => vm.State).");
+        }
+
+        var activeModel = model;
+        if (ContainsUnresolvedType(paramSymbol!.Type) &&
+            !ContainsUnresolvedType(sourceType) &&
+            IsAccessible(sourceType, compilation) &&
+            TryBindLambdaSpeculatively(invocation, selectorExpr, sourceType, model, ct,
+                out var specModel, out var specParam, out var specBody, out _))
+        {
+            activeModel = specModel!;
+            paramSymbol = specParam!;
+            lambdaBody = specBody!;
+        }
+
+        if (ContainsUnresolvedType(valueType))
+        {
+            var inferredVal = activeModel.GetTypeInfo(lambdaBody!, ct).Type ?? activeModel.GetTypeInfo(lambdaBody!, ct).ConvertedType;
+            if (inferredVal is not null && !ContainsUnresolvedType(inferredVal))
+                valueType = inferredVal;
+        }
+
+        var analysis = AnalyzeLambdaSource(paramSymbol!, lambdaBody!, valueType, activeModel, ct);
+
+        var isView1 = typeName == "View`1";
+        var isView2 = typeName == "View`2";
+        var isItemContext1 = typeName == "ItemContext`1";
+        var isScope1 = typeName == "BindingScope`1";
+
+        var useGeneric = !IsAccessible(sourceType, compilation) ||
+                         !IsAccessible(valueType, compilation) ||
+                         !IsAccessible(method.ContainingType, compilation);
+
+        if (!useGeneric && analysis.InaccessibleType is { } badType && (analysis.RequiresConcreteTypes || !analysis.IsSingleHop))
+        {
+            return SiteItem.Error(
+                InaccessibleBindingType,
+                diagLocation,
+                $"Type '{badType.ToDisplayString()}' must be internal or public for nested or multi-value compile-time observation; use BindingEndpoint<T> for private types.");
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"        {attrSyntax}");
+
+        if (!useGeneric)
+        {
+            var receiverFull = method.ContainingType.ToDisplayString(FullTypeFormat);
+            var sourceFull = sourceType.ToDisplayString(FullTypeFormat);
+            var valueFull = valueType.ToDisplayString(FullTypeFormat);
+
+            if (isImplicitSource)
+            {
+                sb.AppendLine($"        internal static global::Giral.BindingHandle Intercept_{SitePlaceholder}(this {receiverFull} host, global::System.Func<{sourceFull}, {valueFull}> selector, global::System.Action<{valueFull}> onChanged, bool invokeImmediately = true)");
+                if (isView2 || isItemContext1)
+                {
+                    sb.AppendLine("        {");
+                    sb.AppendLine($"            var __b = ((global::Giral.IBindingHost<{sourceFull}>)host).ViewModelBindingScope;");
+                    sb.AppendLine($"            return __b.Scope.Observe({EmitEndpointExpression("__b.Scope", "__b.Source", "selector", sourceType, valueType, analysis, isOneTime: false, compilation)}, onChanged, invokeImmediately);");
+                    sb.AppendLine("        }");
+                }
+                else
+                {
+                    sb.AppendLine($"            => host.Scope.Observe({EmitEndpointExpression("host.Scope", "host.Source", "selector", sourceType, valueType, analysis, isOneTime: false, compilation)}, onChanged, invokeImmediately);");
+                }
+            }
+            else
+            {
+                sb.AppendLine($"        internal static global::Giral.BindingHandle Intercept_{SitePlaceholder}(this {receiverFull} host, {sourceFull} source, global::System.Func<{sourceFull}, {valueFull}> selector, global::System.Action<{valueFull}> onChanged, bool invokeImmediately = true)");
+                var scopeExpr = isView1
+                    ? "((global::Giral.IBindingHost)host).BindingScope"
+                    : isScope1
+                        ? "host.Scope"
+                        : "host";
+                sb.AppendLine($"            => {scopeExpr}.Observe({EmitEndpointExpression(scopeExpr, "source", "selector", sourceType, valueType, analysis, isOneTime: false, compilation)}, onChanged, invokeImmediately);");
+            }
+        }
+        else
+        {
+            if (!analysis.IsSingleHop)
+            {
+                return SiteItem.Error(
+                    InaccessibleBindingType,
+                    diagLocation,
+                    $"Type '{sourceType.ToDisplayString()}' must be internal or public for nested or multi-value compile-time observation; use BindingEndpoint<T> for private types.");
+            }
+
+            if (isImplicitSource)
+            {
+                if (isView2)
+                {
+                    sb.AppendLine($"        internal static global::Giral.BindingHandle Intercept_{SitePlaceholder}<TRoot, TSrc, TVal>(this global::Giral.View<TRoot, TSrc> host, global::System.Func<TSrc, TVal> selector, global::System.Action<TVal> onChanged, bool invokeImmediately = true) where TRoot : global::Gtk.Widget");
+                    sb.AppendLine("        {");
+                    sb.AppendLine("            var __b = ((global::Giral.IBindingHost<TSrc>)host).ViewModelBindingScope;");
+                    sb.AppendLine($"            return __b.Scope.Observe({EmitGenericSingleHopEndpoint("__b.Source", "selector", analysis)}, onChanged, invokeImmediately);");
+                    sb.AppendLine("        }");
+                }
+                else if (isItemContext1)
+                {
+                    sb.AppendLine($"        internal static global::Giral.BindingHandle Intercept_{SitePlaceholder}<TSrc, TVal>(this global::Giral.ItemContext<TSrc> host, global::System.Func<TSrc, TVal> selector, global::System.Action<TVal> onChanged, bool invokeImmediately = true) where TSrc : class");
+                    sb.AppendLine("        {");
+                    sb.AppendLine("            var __b = ((global::Giral.IBindingHost<TSrc>)host).ViewModelBindingScope;");
+                    sb.AppendLine($"            return __b.Scope.Observe({EmitGenericSingleHopEndpoint("__b.Source", "selector", analysis)}, onChanged, invokeImmediately);");
+                    sb.AppendLine("        }");
+                }
+                else
+                {
+                    sb.AppendLine($"        internal static global::Giral.BindingHandle Intercept_{SitePlaceholder}<TSrc, TVal>(this global::Giral.BindingScope<TSrc> host, global::System.Func<TSrc, TVal> selector, global::System.Action<TVal> onChanged, bool invokeImmediately = true)");
+                    sb.AppendLine($"            => host.Scope.Observe({EmitGenericSingleHopEndpoint("host.Source", "selector", analysis)}, onChanged, invokeImmediately);");
+                }
+            }
+            else if (isView1)
+            {
+                sb.AppendLine($"        internal static global::Giral.BindingHandle Intercept_{SitePlaceholder}<TRoot, TSrc, TVal>(this global::Giral.View<TRoot> host, TSrc source, global::System.Func<TSrc, TVal> selector, global::System.Action<TVal> onChanged, bool invokeImmediately = true) where TRoot : global::Gtk.Widget");
+                sb.AppendLine($"            => ((global::Giral.IBindingHost)host).BindingScope.Observe({EmitGenericSingleHopEndpoint("source", "selector", analysis)}, onChanged, invokeImmediately);");
+            }
+            else if (isScope1)
+            {
+                sb.AppendLine($"        internal static global::Giral.BindingHandle Intercept_{SitePlaceholder}<TOwner, TSrc, TVal>(this global::Giral.BindingScope<TOwner> host, TSrc source, global::System.Func<TSrc, TVal> selector, global::System.Action<TVal> onChanged, bool invokeImmediately = true)");
+                sb.AppendLine($"            => host.Scope.Observe({EmitGenericSingleHopEndpoint("source", "selector", analysis)}, onChanged, invokeImmediately);");
+            }
+            else
+            {
+                sb.AppendLine($"        internal static global::Giral.BindingHandle Intercept_{SitePlaceholder}<TSrc, TVal>(this global::Giral.BindingScope host, TSrc source, global::System.Func<TSrc, TVal> selector, global::System.Action<TVal> onChanged, bool invokeImmediately = true)");
+                sb.AppendLine($"            => host.Observe({EmitGenericSingleHopEndpoint("source", "selector", analysis)}, onChanged, invokeImmediately);");
+            }
+        }
+
+        return SiteItem.Code(sb.ToString());
+    }
 
     private static SiteItem BuildTargetSite(
         InvocationExpressionSyntax invocation,
@@ -3788,7 +3964,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
         CollectionSortArg,
         MenuSourceSingle,
         ActionToggleSource,
-        ColumnText
+        ColumnText,
+        ObserveSource
     }
 
     private enum TargetFeedbackKind
