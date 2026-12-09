@@ -35,11 +35,11 @@ internal sealed class BlueprintMetadataLookup
 
     private readonly Compilation compilation;
     private readonly NativeTypeCatalog nativeCatalog;
-    private readonly List<MetadataEntry> entries;
+    private readonly List<BlueprintDocument> entries;
     private readonly Dictionary<INamedTypeSymbol, Dictionary<string, ResolvedMember>> typeCache =
         new(SymbolEqualityComparer.Default);
 
-    private BlueprintMetadataLookup(Compilation compilation, NativeTypeCatalog nativeCatalog, List<MetadataEntry> entries)
+    private BlueprintMetadataLookup(Compilation compilation, NativeTypeCatalog nativeCatalog, List<BlueprintDocument> entries)
     {
         this.compilation = compilation;
         this.nativeCatalog = nativeCatalog;
@@ -53,27 +53,7 @@ internal sealed class BlueprintMetadataLookup
         CancellationToken ct)
     {
         var nativeCatalog = NativeTypeCatalog.Create(compilation, optionsProvider);
-        var entries = new List<MetadataEntry>();
-        foreach (var file in files)
-        {
-            if (!file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
-                continue;
-            var text = file.GetText(ct);
-            if (text is null)
-                continue;
-            try
-            {
-                var doc = XDocument.Parse(text.ToString(), LoadOptions.None);
-                var root = doc.Root;
-                var source = (string?)root?.Attribute("giral-source");
-                if (root?.Name.LocalName != "interface" || string.IsNullOrWhiteSpace(source))
-                    continue;
-                entries.Add(new MetadataEntry(Normalize(source!), root));
-            }
-            catch (Exception ex) when (ex is System.Xml.XmlException || ex is IOException)
-            {
-            }
-        }
+        var entries = BlueprintSourceLoader.Load(compilation, files, optionsProvider, nativeCatalog, ct);
         return new BlueprintMetadataLookup(compilation, nativeCatalog, entries);
     }
 
@@ -238,7 +218,7 @@ internal sealed class BlueprintMetadataLookup
         return result;
     }
 
-    private MetadataEntry? SelectMetadata(string? requestedPath, INamedTypeSymbol symbol, bool isView)
+    private BlueprintDocument? SelectMetadata(string? requestedPath, INamedTypeSymbol symbol, bool isView)
     {
         if (!string.IsNullOrWhiteSpace(requestedPath))
         {
@@ -272,7 +252,7 @@ internal sealed class BlueprintMetadataLookup
         return matches.Count == 1 ? matches[0] : null;
     }
 
-    private List<MetadataEntry> ConventionalMatches(string name)
+    private List<BlueprintDocument> ConventionalMatches(string name)
     {
         var normalized = Normalize(name);
         return entries.Where(e => string.Equals(Path.GetFileName(e.Source), normalized, StringComparison.Ordinal)).ToList();
@@ -403,16 +383,5 @@ internal sealed class BlueprintMetadataLookup
         if (result.Length == 0 || char.IsDigit(result[0]))
             result.Insert(0, '_');
         return result.ToString();
-    }
-
-    private sealed class MetadataEntry
-    {
-        public MetadataEntry(string source, XElement root)
-        {
-            Source = source;
-            Root = root;
-        }
-        public string Source { get; }
-        public XElement Root { get; }
     }
 }

@@ -30,7 +30,11 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             AttributeName,
             static (node, _) => node is ClassDeclarationSyntax,
             static (ctx, _) => (INamedTypeSymbol)ctx.TargetSymbol);
-        var input = context.CompilationProvider.Combine(context.AdditionalTextsProvider.Collect())
+        var blueprintFiles = context.AdditionalTextsProvider
+            .Where(static file => file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase) ||
+                                  file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase))
+            .Collect();
+        var input = context.CompilationProvider.Combine(blueprintFiles)
             .Combine(context.AnalyzerConfigOptionsProvider);
         context.RegisterSourceOutput(components.Combine(input), static (spc, pair) =>
         {
@@ -66,7 +70,10 @@ public sealed class ComponentGeneration : IIncrementalGenerator
             return;
         }
 
-        var metadata = ParseMetadata(context, files);
+        var loadErrors = new List<BlueprintLoadError>();
+        var metadata = BlueprintSourceLoader.Load(compilation, files, optionsProvider, nativeCatalog, context.CancellationToken, loadErrors);
+        foreach (var err in loadErrors)
+            context.ReportDiagnostic(Diagnostic.Create(InvalidMetadata, Location.None, err.Path, err.Message));
         var matches = SelectMetadata(metadata, requestedPath, component);
         if (matches.Count == 0)
         {
@@ -209,38 +216,7 @@ public sealed class ComponentGeneration : IIncrementalGenerator
         Emit(context, component, selected.Resource, children, callbacks, closures, nestedComponents, properties, signals, inheritedCreate);
     }
 
-    private static List<BlueprintMetadata> ParseMetadata(SourceProductionContext context, ImmutableArray<AdditionalText> files)
-    {
-        var result = new List<BlueprintMetadata>();
-        foreach (var file in files)
-        {
-            if (!file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
-                continue;
-            var text = file.GetText(context.CancellationToken);
-            if (text == null)
-                continue;
-            try
-            {
-                var root = XDocument.Parse(text.ToString()).Root;
-                var source = (string?)root?.Attribute("giral-source");
-                var resource = (string?)root?.Attribute("giral-resource");
-                if (root?.Name.LocalName != "interface" || source is null || resource is null ||
-                    string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(resource))
-                {
-                    context.ReportDiagnostic(Diagnostic.Create(InvalidMetadata, Location.None, file.Path, "expected interface metadata with giral-source and giral-resource attributes"));
-                    continue;
-                }
-                result.Add(new BlueprintMetadata(Normalize(source), resource, root));
-            }
-            catch (Exception ex) when (ex is System.Xml.XmlException || ex is IOException)
-            {
-                context.ReportDiagnostic(Diagnostic.Create(InvalidMetadata, Location.None, file.Path, ex.Message));
-            }
-        }
-        return result;
-    }
-
-    private static List<BlueprintMetadata> SelectMetadata(List<BlueprintMetadata> metadata, string? requestedPath, INamedTypeSymbol component)
+    private static List<BlueprintDocument> SelectMetadata(List<BlueprintDocument> metadata, string? requestedPath, INamedTypeSymbol component)
     {
         if (requestedPath is not null && !string.IsNullOrWhiteSpace(requestedPath))
         {
@@ -764,13 +740,6 @@ public sealed class ComponentGeneration : IIncrementalGenerator
     private static string CallbackName(Callback callback) => "_giral_callback_" + callback.Index;
     private static DiagnosticDescriptor Rule(string id, string title, string message) => new(id, title, message, "Giral", DiagnosticSeverity.Error, true);
 
-    private sealed class BlueprintMetadata
-    {
-        public BlueprintMetadata(string source, string resource, XElement root) { Source = source; Resource = resource; Root = root; }
-        public string Source { get; }
-        public string Resource { get; }
-        public XElement Root { get; }
-    }
     private sealed class Child
     {
         public Child(string id, string name, string typeFullName) { Id = id; Name = name; TypeFullName = typeFullName; }

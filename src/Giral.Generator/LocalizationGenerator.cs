@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Xml.Linq;
@@ -53,8 +54,15 @@ public sealed class LocalizationGenerator : IIncrementalGenerator
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
+        var relevantFiles = context.AdditionalTextsProvider
+            .Where(static file =>
+                file.Path.EndsWith(".po", StringComparison.OrdinalIgnoreCase) ||
+                file.Path.EndsWith(".pot", StringComparison.OrdinalIgnoreCase) ||
+                file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase) ||
+                file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
+            .Collect();
         var input = context.CompilationProvider
-            .Combine(context.AdditionalTextsProvider.Collect())
+            .Combine(relevantFiles)
             .Combine(context.AnalyzerConfigOptionsProvider);
 
         context.RegisterSourceOutput(input, static (spc, pair) =>
@@ -196,7 +204,7 @@ public sealed class LocalizationGenerator : IIncrementalGenerator
         if (invalidPo)
             return;
 
-        ValidateBlueprints(context, additionalFiles, catalog, config.SourcePoFile);
+        ValidateBlueprints(context, compilation, additionalFiles, optionsProvider, catalog, config.SourcePoFile);
         EmitStrings(context, config.Domain, catalog, entrySpecs);
     }
 
@@ -215,7 +223,39 @@ public sealed class LocalizationGenerator : IIncrementalGenerator
             }
         }
 
-        var normalizedConfigured = NormalizePath(configuredSourcePoFile);
+        var normalizedConfigured = BlueprintSourceLoader.NormalizePath(configuredSourcePoFile);
+        foreach (var file in additionalFiles)
+        {
+            if (!file.Path.EndsWith(".po", StringComparison.OrdinalIgnoreCase) &&
+                !file.Path.EndsWith(".pot", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var logical = BlueprintSourceLoader.ResolveLogicalPath(file, optionsProvider);
+            if (string.Equals(logical, normalizedConfigured, StringComparison.Ordinal))
+                return file;
+        }
+
+        if (optionsProvider.GlobalOptions.TryGetValue("build_property.MSBuildProjectDirectory", out var projectDir) &&
+            !string.IsNullOrWhiteSpace(projectDir))
+        {
+            var fullConfigured = BlueprintSourceLoader.NormalizePath(Path.GetFullPath(Path.Combine(projectDir, configuredSourcePoFile)));
+            var pathComparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var file in additionalFiles)
+            {
+                if (!file.Path.EndsWith(".po", StringComparison.OrdinalIgnoreCase) &&
+                    !file.Path.EndsWith(".pot", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var fullFile = BlueprintSourceLoader.NormalizePath(Path.GetFullPath(file.Path));
+                if (string.Equals(fullFile, fullConfigured, pathComparison))
+                    return file;
+            }
+        }
+
         foreach (var file in additionalFiles)
         {
             if (!file.Path.EndsWith(".po", StringComparison.OrdinalIgnoreCase) &&
@@ -237,35 +277,23 @@ public sealed class LocalizationGenerator : IIncrementalGenerator
 
     private static void ValidateBlueprints(
         SourceProductionContext context,
+        Compilation compilation,
         ImmutableArray<AdditionalText> additionalFiles,
+        AnalyzerConfigOptionsProvider optionsProvider,
         PoCatalog catalog,
         string sourcePoPath)
     {
-        foreach (var file in additionalFiles)
+        var documents = BlueprintSourceLoader.Load(
+            compilation,
+            additionalFiles,
+            optionsProvider,
+            NativeTypeCatalog.Empty,
+            context.CancellationToken);
+
+        foreach (var doc in documents)
         {
-            if (!file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            var xmlText = file.GetText(context.CancellationToken)?.ToString();
-            if (string.IsNullOrWhiteSpace(xmlText))
-                continue;
-
-            XDocument doc;
-            try
-            {
-                doc = XDocument.Parse(xmlText!, LoadOptions.None);
-            }
-            catch (System.Xml.XmlException)
-            {
-                continue;
-            }
-
-            var root = doc.Root;
-            if (root is null)
-                continue;
-
-            var blpSource = (string?)root.Attribute("giral-source") ?? file.Path;
-            foreach (var element in root.Descendants())
+            var blpSource = doc.Source;
+            foreach (var element in doc.Root.Descendants())
             {
                 var translatable = (string?)element.Attribute("translatable");
                 if (!string.Equals(translatable, "yes", StringComparison.OrdinalIgnoreCase) &&

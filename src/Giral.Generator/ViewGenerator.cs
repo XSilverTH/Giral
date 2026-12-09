@@ -31,7 +31,11 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             AttributeName,
             static (node, _) => node is TypeDeclarationSyntax,
             static (ctx, _) => (INamedTypeSymbol)ctx.TargetSymbol);
-        var input = context.CompilationProvider.Combine(context.AdditionalTextsProvider.Collect())
+        var blueprintFiles = context.AdditionalTextsProvider
+            .Where(static file => file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase) ||
+                                  file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase))
+            .Collect();
+        var input = context.CompilationProvider.Combine(blueprintFiles)
             .Combine(context.AnalyzerConfigOptionsProvider);
         context.RegisterSourceOutput(views.Combine(input), static (spc, pair) =>
         {
@@ -97,7 +101,10 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             return;
         }
         var nativeCatalog = NativeTypeCatalog.Create(compilation, optionsProvider);
-        var metadata = ParseMetadata(context, files);
+        var loadErrors = new List<BlueprintLoadError>();
+        var metadata = BlueprintSourceLoader.Load(compilation, files, optionsProvider, nativeCatalog, context.CancellationToken, loadErrors);
+        foreach (var err in loadErrors)
+            context.ReportDiagnostic(Diagnostic.Create(InvalidMetadata, Location.None, err.Path, err.Message));
 
         if (metadata.Count == 0)
         {
@@ -247,40 +254,9 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         Emit(context, view, selected.Resource, rootId, members, signals, projections, components, contextFactories, closures, actionPlan, implementsFeatureScope);
     }
 
-    private static List<UiMetadata> ParseMetadata(SourceProductionContext context, ImmutableArray<AdditionalText> files)
+    private static BlueprintDocument? SelectMetadata(List<BlueprintDocument> files, string? requestedPath, INamedTypeSymbol view, SourceProductionContext context, Location location, bool designTime)
     {
-        var result = new List<UiMetadata>();
-        foreach (var file in files)
-        {
-            if (!file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase))
-                continue;
-            var text = file.GetText(context.CancellationToken);
-            if (text == null)
-                continue;
-            try
-            {
-                var document = XDocument.Parse(text.ToString(), LoadOptions.None);
-                var root = document.Root;
-                var source = (string?)root?.Attribute("giral-source");
-                var resource = (string?)root?.Attribute("giral-resource");
-                if (root?.Name.LocalName != "interface" || string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(resource))
-                {
-                    context.ReportDiagnostic(Diagnostic.Create(InvalidMetadata, Location.None, file.Path, "expected interface metadata with giral-source and giral-resource attributes"));
-                    continue;
-                }
-                result.Add(new UiMetadata(Normalize(source!), resource!, root));
-            }
-            catch (Exception ex) when (ex is System.Xml.XmlException || ex is IOException)
-            {
-                context.ReportDiagnostic(Diagnostic.Create(InvalidMetadata, Location.None, file.Path, ex.Message));
-            }
-        }
-        return result;
-    }
-
-    private static UiMetadata? SelectMetadata(List<UiMetadata> files, string? requestedPath, INamedTypeSymbol view, SourceProductionContext context, Location location, bool designTime)
-    {
-        List<UiMetadata> matches;
+        List<BlueprintDocument> matches;
         if (!string.IsNullOrWhiteSpace(requestedPath))
         {
             var wanted = Normalize(requestedPath!);
@@ -318,7 +294,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         return matches[0];
     }
 
-    private static List<UiMetadata> ConventionalMatches(List<UiMetadata> files, string name)
+    private static List<BlueprintDocument> ConventionalMatches(List<BlueprintDocument> files, string name)
     {
         var conventional = Normalize(name);
         return files.Where(f => string.Equals(Path.GetFileName(f.Source), conventional, StringComparison.Ordinal)).ToList();
@@ -382,11 +358,11 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
         return Normalize(Path.GetDirectoryName(path) ?? "");
     }
 
-    private static List<UiMetadata> FindSubpathMatches(List<UiMetadata> metadata, INamedTypeSymbol view)
+    private static List<BlueprintDocument> FindSubpathMatches(List<BlueprintDocument> metadata, INamedTypeSymbol view)
     {
         var sourceDirectory = ViewDirectory(view);
         if (sourceDirectory.Length == 0)
-            return new List<UiMetadata>();
+            return new List<BlueprintDocument>();
         var parts = sourceDirectory.Split('/');
         for (var length = Math.Min(3, parts.Length); length > 0; length--)
         {
@@ -395,7 +371,7 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
             if (matches.Count > 0)
                 return matches;
         }
-        return new List<UiMetadata>();
+        return new List<BlueprintDocument>();
     }
 
     private static bool IsPartial(INamedTypeSymbol type) => type.DeclaringSyntaxReferences.Length > 0 && type.DeclaringSyntaxReferences.All(r => r.GetSyntax() is ClassDeclarationSyntax c && c.Modifiers.Any(SyntaxKind.PartialKeyword));
@@ -706,11 +682,4 @@ public sealed partial class ViewGenerator : IIncrementalGenerator
     }
 
     private static DiagnosticDescriptor Rule(string id, string title, string message) => new(id, title, message, "Giral", DiagnosticSeverity.Error, true);
-    private sealed class UiMetadata
-    {
-        public UiMetadata(string source, string resource, XElement root) { Source = source; Resource = resource; Root = root; }
-        public string Source { get; }
-        public string Resource { get; }
-        public XElement Root { get; }
-    }
 }

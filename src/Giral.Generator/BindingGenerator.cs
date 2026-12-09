@@ -64,9 +64,11 @@ public sealed class BindingGenerator : IIncrementalGenerator
             static (node, _) => IsCandidateInvocation(node),
             static (ctx, _) => (InvocationExpressionSyntax)ctx.Node);
 
-        var input = context.CompilationProvider
-            .Combine(context.AdditionalTextsProvider.Collect())
-            .Combine(context.AnalyzerConfigOptionsProvider);
+        var blueprintFiles = context.AdditionalTextsProvider
+            .Where(static file => file.Path.EndsWith(".giral.xml", StringComparison.OrdinalIgnoreCase) ||
+                                  file.Path.EndsWith(".blp", StringComparison.OrdinalIgnoreCase))
+            .Collect();
+        var input = context.CompilationProvider.Combine(blueprintFiles).Combine(context.AnalyzerConfigOptionsProvider);
         context.RegisterSourceOutput(candidates.Collect().Combine(input), static (spc, pair) =>
         {
             var invocations = pair.Left;
