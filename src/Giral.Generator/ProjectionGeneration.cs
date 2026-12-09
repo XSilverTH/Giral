@@ -67,7 +67,19 @@ internal static class ProjectionGeneration
             }
             var adapter = compilation.GetTypeByMetadataName(adapterName);
             var modelType = viewModel;
-            if (adapter != null)
+            if (nativeCatalog.TryGetByManagedType(adapterName, out var entry) &&
+                entry!.Kind == NativeTypeKind.Projection &&
+                entry.ModelTypeSymbol is { } catalogModelType)
+            {
+                if (!SymbolEqualityComparer.Default.Equals(catalogModelType, viewModel))
+                {
+                    Report(context, view, $"Mapped type '{adapterName}' on object '{id}' projects '{catalogModelType.ToDisplayString()}', but view '{view.Name}' declares view model '{viewModel.ToDisplayString()}'.");
+                    valid = false;
+                    continue;
+                }
+                modelType = catalogModelType;
+            }
+            else if (adapter != null)
             {
                 var projection = adapter.AllInterfaces.FirstOrDefault(i =>
                     SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, projectionInterface));
@@ -84,18 +96,6 @@ internal static class ProjectionGeneration
                     continue;
                 }
                 modelType = projection.TypeArguments[0];
-            }
-            else if (nativeCatalog.TryGetByManagedType(adapterName, out var entry) &&
-                     entry!.Kind == NativeTypeKind.Projection &&
-                     entry.ModelTypeSymbol is { } catalogModelType)
-            {
-                if (!SymbolEqualityComparer.Default.Equals(catalogModelType, viewModel))
-                {
-                    Report(context, view, $"Mapped type '{adapterName}' on object '{id}' projects '{catalogModelType.ToDisplayString()}', but view '{view.Name}' declares view model '{viewModel.ToDisplayString()}'.");
-                    valid = false;
-                    continue;
-                }
-                modelType = catalogModelType;
             }
 
             if (!memberById.TryGetValue(id, out var member))

@@ -138,10 +138,20 @@
                          Sources="@(Compile)"
                          References="@(ReferencePath)"
                          ReferencedTypelibFiles="@(_GiralReferencedTypelib)">
+      <Output TaskParameter="CompileFiles" ItemName="Compile" />
       <Output TaskParameter="TypeMapFiles" ItemName="_GiralNativeTypeMap" />
       <Output TaskParameter="TypelibFiles" ItemName="_GiralNativeTypelib" />
       <Output TaskParameter="WrittenFiles" ItemName="FileWrites" />
     </PrepareNativeModels>
+  </Target>
+
+  <Target Name="GiralNativeSubclassesDesignTime"
+          BeforeTargets="CoreCompile"
+          Condition="'$(GiralNativeModelsEnabled)' == 'true' and '$(TargetFramework)' != '' and '$(DesignTimeBuild)' == 'true'">
+    <ItemGroup>
+      <Compile Include="$(GiralNativeModelsOutputDirectory)/NativeSubclasses.g.cs"
+               Condition="Exists('$(GiralNativeModelsOutputDirectory)/NativeSubclasses.g.cs')" />
+    </ItemGroup>
   </Target>
 
   <Target Name="GiralPrepareBlueprint"

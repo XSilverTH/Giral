@@ -139,6 +139,11 @@ internal sealed class BlueprintMetadataLookup
         return null;
     }
 
+    internal ITypeSymbol? TryFindViewHostModelType(ITypeSymbol type) =>
+        nativeCatalog.TryFindViewHostByType(type, out var entry)
+            ? entry!.ViewModelTypeSymbol
+            : null;
+
     private static ITypeSymbol? ExtractViewModelHostArg(INamedTypeSymbol type)
     {
         foreach (var iface in type.AllInterfaces)

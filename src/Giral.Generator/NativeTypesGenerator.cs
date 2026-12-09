@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using Giral.NativeSchema;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.Text;
 
@@ -87,21 +88,31 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
                 context.ReportDiagnostic(Diagnostic.Create(InvalidNativeContract, err.Location ?? Location.None, err.Message));
         }
 
-        if (models.Count != 0)
-            context.AddSource("NativeModels.Giral.g.cs", SourceText.From(EmitModels(models), Encoding.UTF8));
+        var compiledModels = models
+            .Where(m => compilation.GetTypeByMetadataName(m.ManagedType) is not null)
+            .ToArray();
+        var compiledTemplateFactories = templateFactories
+            .Where(f => compilation.GetTypeByMetadataName(f.ManagedType) is not null)
+            .ToArray();
+        var compiledViewHosts = viewHosts
+            .Where(h => compilation.GetTypeByMetadataName(h.ManagedType) is not null)
+            .ToArray();
 
-        if (templateFactories.Count != 0)
-            context.AddSource("TemplateFactories.Giral.g.cs", SourceText.From(EmitTemplateFactories(templateFactories), Encoding.UTF8));
+        if (compiledModels.Length != 0)
+            context.AddSource("NativeModels.Giral.g.cs", SourceText.From(EmitModels(compiledModels), Encoding.UTF8));
 
-        if (viewHosts.Count != 0)
-            context.AddSource("ViewHosts.Giral.g.cs", SourceText.From(EmitViewHosts(viewHosts), Encoding.UTF8));
+        if (compiledTemplateFactories.Length != 0)
+            context.AddSource("TemplateFactories.Giral.g.cs", SourceText.From(EmitTemplateFactories(compiledTemplateFactories), Encoding.UTF8));
+
+        if (compiledViewHosts.Length != 0)
+            context.AddSource("ViewHosts.Giral.g.cs", SourceText.From(EmitViewHosts(compiledViewHosts), Encoding.UTF8));
 
         if (compilation.GetTypeByMetadataName("Giral.Internal.GiralNativeTypeAttribute") is not null &&
-            (models.Count != 0 || components.Count != 0 || templateFactories.Count != 0 || viewHosts.Count != 0))
+            (compiledModels.Length != 0 || components.Count != 0 || compiledTemplateFactories.Length != 0 || compiledViewHosts.Length != 0))
         {
             context.AddSource(
                 "GiralNativeTypeExports.Giral.g.cs",
-                SourceText.From(EmitExports(models, components, templateFactories, viewHosts), Encoding.UTF8));
+                SourceText.From(EmitExports(compiledModels, components, compiledTemplateFactories, compiledViewHosts), Encoding.UTF8));
         }
     }
 
@@ -191,38 +202,16 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
         {
             output.AppendLine();
             var modelType = model.ModelTypeName;
-            var rawClassName = model.Name + "Projection";
-            var typeName = "@" + rawClassName;
+            var typeName = EscapeIdentifier(model.Name + "Projection");
             output.AppendLine($"namespace Giral.Generated.{model.Namespace}");
             output.AppendLine("{");
-            output.AppendLine($"internal sealed unsafe partial class {typeName} : global::GObject.Object, global::GObject.GTypeProvider, global::Giral.INativeModelProjection<{modelType}>");
+            output.AppendLine($"sealed unsafe partial class {typeName} : global::Giral.INativeModelProjection<{modelType}>");
             output.AppendLine("{");
-            output.AppendLine($"    private static readonly global::GObject.Type GType = global::GObject.Internal.SubclassRegistrar.Register<{typeName}, global::GObject.Object>(&ClassInit, &InstanceInit, \"{EscapeString(model.NativeType)}\");");
+            output.AppendLine($"    private readonly global::Giral.ProjectionAttachment<{modelType}> state = new();");
+            output.AppendLine($"    private static readonly (string Managed, string Native)[] Names = [{string.Join(", ", model.Properties.Select(p => $"(\"{EscapeString(p.ManagedName)}\", \"{EscapeString(p.NativeName)}\")"))}];");
             output.AppendLine();
-            output.AppendLine("    public static new global::GObject.Type GetGType() => GType;");
-            output.AppendLine();
-            output.AppendLine($"    public static new {typeName} NewWithProperties(global::GObject.ConstructArgument[] constructArguments)");
+            output.AppendLine("    static partial void CompositeTemplateClassInit(nint cls, nint clsData)");
             output.AppendLine("    {");
-            output.AppendLine("        var ptr = global::GObject.Internal.Object.NewWithProperties(GetGType(), constructArguments);");
-            output.AppendLine("        if (!global::GObject.Internal.InstanceCache.TryGetObject(ptr, out var obj))");
-            output.AppendLine($"            throw new global::System.Exception($\"Could not find {EscapeString(rawClassName)} instance for {{ptr}}.\");");
-            output.AppendLine("        global::GObject.Internal.Object.Unref(ptr);");
-            output.AppendLine($"        return ({typeName})obj;");
-            output.AppendLine("    }");
-            output.AppendLine();
-            output.AppendLine($"    public static new {typeName} NewFromPointer(global::System.IntPtr ptr, bool ownsHandle) =>");
-            output.AppendLine($"        ({typeName})global::GObject.Internal.InstanceWrapper.WrapHandle<{typeName}>(ptr, ownsHandle);");
-            output.AppendLine();
-            output.AppendLine($"    internal {typeName}(global::GObject.Internal.ObjectHandle handle) : base(handle)");
-            output.AppendLine("    {");
-            output.AppendLine("    }");
-            output.AppendLine();
-            output.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            output.AppendLine("    private static void ClassInit(global::System.IntPtr cls, global::System.IntPtr clsData)");
-            output.AppendLine("    {");
-            output.AppendLine("        var classDefinition = (global::GObject.Internal.ObjectClassUnmanaged*)cls;");
-            output.AppendLine("        classDefinition->Dispose = &Dispose;");
-            output.AppendLine("        classDefinition->Constructed = &Constructed;");
             output.AppendLine("        try");
             output.AppendLine("        {");
             output.AppendLine("            global::Giral.NativeProjectionInterop.Install(cls, &GetNativeProperty, &SetNativeProperty, [");
@@ -234,38 +223,6 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
             output.AppendLine("        }");
             output.AppendLine("        catch (global::System.Exception exception) { global::Giral.NativeProjectionInterop.Report(exception, \"ProjectionClassInit\"); }");
             output.AppendLine("    }");
-            output.AppendLine();
-            output.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            output.AppendLine("    private static void InstanceInit(global::System.IntPtr instance, global::System.IntPtr cls)");
-            output.AppendLine("    {");
-            output.AppendLine("    }");
-            output.AppendLine();
-            output.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            output.AppendLine("    private static void Dispose(global::System.IntPtr instance)");
-            output.AppendLine("    {");
-            output.AppendLine("        GetParentTypeClass()->Dispose(instance);");
-            output.AppendLine("    }");
-            output.AppendLine();
-            output.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            output.AppendLine("    private static void Constructed(global::System.IntPtr instance)");
-            output.AppendLine("    {");
-            output.AppendLine("        if (!global::GObject.Internal.InstanceCache.TryGetObject(instance, out _))");
-            output.AppendLine("        {");
-            output.AppendLine("            var handle = new global::GObject.Internal.ObjectHandle(instance);");
-            output.AppendLine($"            var obj = new {typeName}(handle);");
-            output.AppendLine("            global::GObject.Internal.InstanceCache.AddToggleRef(obj);");
-            output.AppendLine("        }");
-            output.AppendLine("        GetParentTypeClass()->Constructed(instance);");
-            output.AppendLine("    }");
-            output.AppendLine();
-            output.AppendLine("    private static global::GObject.Internal.ObjectClassUnmanaged* GetParentTypeClass()");
-            output.AppendLine("    {");
-            output.AppendLine("        var parentType = global::GObject.Internal.Functions.TypeParent(GType);");
-            output.AppendLine("        return (global::GObject.Internal.ObjectClassUnmanaged*)global::GObject.Internal.TypeClass.Peek(parentType).DangerousGetHandle();");
-            output.AppendLine("    }");
-            output.AppendLine();
-            output.AppendLine($"    private readonly global::Giral.ProjectionAttachment<{modelType}> state = new();");
-            output.AppendLine($"    private static readonly (string Managed, string Native)[] Names = [{string.Join(", ", model.Properties.Select(p => $"(\"{EscapeString(p.ManagedName)}\", \"{EscapeString(p.NativeName)}\")"))}];");
             output.AppendLine();
             output.AppendLine($"    public void Attach({modelType} model, global::Giral.LifetimeScope lifetime) =>");
             output.AppendLine("        state.Attach(this, model, lifetime, Names);");
@@ -288,7 +245,7 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
             for (var i = 0; i < model.Properties.Count; i++)
             {
                 var p = model.Properties[i];
-                output.AppendLine($"                case {i + 1}: global::Giral.NativeProjectionInterop.Set{p.Kind}(value, model.@{p.ManagedName}); return;");
+                output.AppendLine($"                case {i + 1}: global::Giral.NativeProjectionInterop.Set{p.Kind}(value, model.{EscapeIdentifier(p.ManagedName)}); return;");
             }
             output.AppendLine("                default: return;");
             output.AppendLine("            }");
@@ -322,7 +279,7 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
                         ? "(global::Giral.NativeProjectionInterop.GetString(value) ?? string.Empty)"
                         : $"global::Giral.NativeProjectionInterop.Get{p.Kind}(value)";
                 output.AppendLine($"                case {i + 1}:");
-                output.AppendLine($"                    model.@{p.ManagedName} = {read};");
+                output.AppendLine($"                    model.{EscapeIdentifier(p.ManagedName)} = {read};");
                 output.AppendLine($"                    if ((object)model is not global::System.ComponentModel.INotifyPropertyChanged) self!.Notify(\"{EscapeString(p.NativeName)}\");");
                 output.AppendLine("                    return;");
             }
@@ -350,59 +307,11 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
         foreach (var f in factories)
         {
             sb.AppendLine();
-            var vis = f.IsPublic ? "public" : "internal";
-            var className = f.Name + "Factory";
+            var className = EscapeIdentifier(f.Name + "Factory");
             sb.AppendLine($"namespace Giral.Generated.{f.Namespace}");
             sb.AppendLine("{");
-            sb.AppendLine($"{vis} sealed unsafe partial class {className} : global::Gtk.SignalListItemFactory, global::GObject.GTypeProvider, global::Giral.IItemTemplateFactory<{f.ItemTypeName}>");
+            sb.AppendLine($"sealed partial class {className} : global::Giral.IItemTemplateFactory<{f.ItemTypeName}>");
             sb.AppendLine("{");
-            sb.AppendLine($"    private static readonly global::GObject.Type GType = global::GObject.Internal.SubclassRegistrar.Register<{className}, global::Gtk.SignalListItemFactory>(&ClassInit, &InstanceInit, \"{EscapeString(f.NativeType)}\");");
-            sb.AppendLine("    public static new global::GObject.Type GetGType() => GType;");
-            sb.AppendLine($"    public static new {className} NewWithProperties(global::GObject.ConstructArgument[] constructArguments)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        var ptr = global::GObject.Internal.Object.NewWithProperties(GetGType(), constructArguments);");
-            sb.AppendLine("        if (!global::GObject.Internal.InstanceCache.TryGetObject(ptr, out var obj))");
-            sb.AppendLine($"            throw new global::System.Exception($\"Could not find {EscapeString(className)} instance for {{ptr}}.\");");
-            sb.AppendLine("        global::GObject.Internal.Object.Unref(ptr);");
-            sb.AppendLine($"        return ({className})obj;");
-            sb.AppendLine("    }");
-            sb.AppendLine($"    public static new {className} NewFromPointer(global::System.IntPtr ptr, bool ownsHandle) =>");
-            sb.AppendLine($"        ({className})global::GObject.Internal.InstanceWrapper.WrapHandle<{className}>(ptr, ownsHandle);");
-            sb.AppendLine($"    internal {className}(global::Gtk.Internal.SignalListItemFactoryHandle handle) : base(handle)");
-            sb.AppendLine("    {");
-            sb.AppendLine("    }");
-            sb.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            sb.AppendLine("    private static void ClassInit(global::System.IntPtr cls, global::System.IntPtr clsData)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        var classDefinition = (global::GObject.Internal.ObjectClassUnmanaged*)cls;");
-            sb.AppendLine("        classDefinition->Dispose = &Dispose;");
-            sb.AppendLine("        classDefinition->Constructed = &Constructed;");
-            sb.AppendLine("    }");
-            sb.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            sb.AppendLine("    private static void InstanceInit(global::System.IntPtr instance, global::System.IntPtr cls)");
-            sb.AppendLine("    {");
-            sb.AppendLine("    }");
-            sb.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            sb.AppendLine("    private static void Dispose(global::System.IntPtr instance)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        GetParentTypeClass()->Dispose(instance);");
-            sb.AppendLine("    }");
-            sb.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            sb.AppendLine("    private static void Constructed(global::System.IntPtr instance)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        if (!global::GObject.Internal.InstanceCache.TryGetObject(instance, out _))");
-            sb.AppendLine("        {");
-            sb.AppendLine("            var handle = new global::Gtk.Internal.SignalListItemFactoryHandle(instance);");
-            sb.AppendLine($"            var obj = new {className}(handle);");
-            sb.AppendLine("            global::GObject.Internal.InstanceCache.AddToggleRef(obj);");
-            sb.AppendLine("        }");
-            sb.AppendLine("        GetParentTypeClass()->Constructed(instance);");
-            sb.AppendLine("    }");
-            sb.AppendLine("    private static global::GObject.Internal.ObjectClassUnmanaged* GetParentTypeClass()");
-            sb.AppendLine("    {");
-            sb.AppendLine("        var parentType = global::GObject.Internal.Functions.TypeParent(GType);");
-            sb.AppendLine("        return (global::GObject.Internal.ObjectClassUnmanaged*)global::GObject.Internal.TypeClass.Peek(parentType).DangerousGetHandle();");
-            sb.AppendLine("    }");
             sb.AppendLine($"    private readonly global::Giral.Internal.TemplateFactoryAdapter<{f.ItemTypeName}, {f.ViewTypeName}> _adapter = new();");
             sb.AppendLine("    public global::Gtk.ListItemFactory NativeFactory => this;");
             sb.AppendLine($"    global::Giral.Internal.ITemplateFactoryBridge<{f.ItemTypeName}> global::Giral.IItemTemplateFactory<{f.ItemTypeName}>.Bridge => _adapter;");
@@ -422,65 +331,14 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
         foreach (var h in hosts)
         {
             sb.AppendLine();
-            var vis = h.IsPublic ? "public" : "internal";
-            var className = h.Name + "Host";
+            var className = EscapeIdentifier(h.Name + "Host");
             sb.AppendLine($"namespace Giral.Generated.{h.Namespace}");
             sb.AppendLine("{");
             var ifaceClause = h.ViewModelTypeName is { } vmType
-                ? $", global::Giral.IViewModelHost<{vmType}>"
+                ? $" : global::Giral.IViewModelHost<{vmType}>"
                 : string.Empty;
-            sb.AppendLine($"{vis} sealed unsafe partial class {className} : global::Giral.ViewHost, global::GObject.GTypeProvider{ifaceClause}");
+            sb.AppendLine($"sealed partial class {className}{ifaceClause}");
             sb.AppendLine("{");
-            sb.AppendLine($"    private static readonly global::GObject.Type GType = global::GObject.Internal.SubclassRegistrar.Register<{className}, global::Giral.ViewHost>(&ClassInit, &InstanceInit, \"{EscapeString(h.NativeType)}\");");
-            sb.AppendLine("    public static new global::GObject.Type GetGType() => GType;");
-            sb.AppendLine($"    public static new {className} NewWithProperties(global::GObject.ConstructArgument[] constructArguments)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        var ptr = global::GObject.Internal.Object.NewWithProperties(GetGType(), constructArguments);");
-            sb.AppendLine("        if (!global::GObject.Internal.InstanceCache.TryGetObject(ptr, out var obj))");
-            sb.AppendLine($"            throw new global::System.Exception($\"Could not find {EscapeString(className)} instance for {{ptr}}.\");");
-            sb.AppendLine("        global::GObject.Internal.Object.RefSink(ptr);");
-            sb.AppendLine("        global::GObject.Internal.Object.Unref(ptr);");
-            sb.AppendLine($"        return ({className})obj;");
-            sb.AppendLine("    }");
-            sb.AppendLine($"    public static new {className} NewFromPointer(global::System.IntPtr ptr, bool ownsHandle) =>");
-            sb.AppendLine($"        ({className})global::GObject.Internal.InstanceWrapper.WrapHandle<{className}>(ptr, ownsHandle);");
-            sb.AppendLine($"    internal {className}(global::Gtk.Internal.WidgetHandle handle) : base(handle)");
-            sb.AppendLine("    {");
-            if (h.IsLazy)
-                sb.AppendLine("        Lazy = true;");
-            sb.AppendLine("    }");
-            sb.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            sb.AppendLine("    private static void ClassInit(global::System.IntPtr cls, global::System.IntPtr clsData)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        var classDefinition = (global::GObject.Internal.ObjectClassUnmanaged*)cls;");
-            sb.AppendLine("        classDefinition->Dispose = &Dispose;");
-            sb.AppendLine("        classDefinition->Constructed = &Constructed;");
-            sb.AppendLine("    }");
-            sb.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            sb.AppendLine("    private static void InstanceInit(global::System.IntPtr instance, global::System.IntPtr cls)");
-            sb.AppendLine("    {");
-            sb.AppendLine("    }");
-            sb.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            sb.AppendLine("    private static void Dispose(global::System.IntPtr instance)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        GetParentTypeClass()->Dispose(instance);");
-            sb.AppendLine("    }");
-            sb.AppendLine("    [global::System.Runtime.InteropServices.UnmanagedCallersOnly]");
-            sb.AppendLine("    private static void Constructed(global::System.IntPtr instance)");
-            sb.AppendLine("    {");
-            sb.AppendLine("        if (!global::GObject.Internal.InstanceCache.TryGetObject(instance, out _))");
-            sb.AppendLine("        {");
-            sb.AppendLine("            var handle = new global::Gtk.Internal.WidgetHandle(instance);");
-            sb.AppendLine($"            var obj = new {className}(handle);");
-            sb.AppendLine("            global::GObject.Internal.InstanceCache.AddToggleRef(obj);");
-            sb.AppendLine("        }");
-            sb.AppendLine("        GetParentTypeClass()->Constructed(instance);");
-            sb.AppendLine("    }");
-            sb.AppendLine("    private static global::GObject.Internal.ObjectClassUnmanaged* GetParentTypeClass()");
-            sb.AppendLine("    {");
-            sb.AppendLine("        var parentType = global::GObject.Internal.Functions.TypeParent(GType);");
-            sb.AppendLine("        return (global::GObject.Internal.ObjectClassUnmanaged*)global::GObject.Internal.TypeClass.Peek(parentType).DangerousGetHandle();");
-            sb.AppendLine("    }");
             sb.AppendLine($"    public {h.ViewTypeName}? View => MountedView as {h.ViewTypeName};");
             if (h.ViewModelTypeName is { } modelType)
             {
@@ -496,6 +354,13 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
             sb.AppendLine($"    protected override global::System.Type DefaultViewType => typeof({h.ViewTypeName});");
             if (h.ImplementsFeatureScope)
                 sb.AppendLine($"    protected override global::System.Action<global::Microsoft.Extensions.DependencyInjection.IServiceCollection>? DefaultFeatureConfigurator => {h.ViewTypeName}.ConfigureServices;");
+            if (h.IsLazy)
+            {
+                sb.AppendLine("    partial void Initialize()");
+                sb.AppendLine("    {");
+                sb.AppendLine("        Lazy = true;");
+                sb.AppendLine("    }");
+            }
             sb.AppendLine($"    protected override global::Giral.IManagedView CreateDefaultView(global::System.IServiceProvider services) =>");
             sb.AppendLine($"        global::Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance<{h.ViewTypeName}>(services);");
             sb.AppendLine($"    public new global::System.Threading.Tasks.ValueTask<{h.ViewTypeName}> LoadAsync(");
@@ -551,6 +416,9 @@ public sealed class NativeTypesGenerator : IIncrementalGenerator
             .Append("global::Giral.Internal.GiralNativeTypeKind.").Append(kindName)
             .AppendLine(")]");
     }
+
+    private static string EscapeIdentifier(string name) =>
+        SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : name;
 
     private static string EscapeString(string value) =>
         value.Replace("\\", "\\\\").Replace("\"", "\\\"");

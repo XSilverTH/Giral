@@ -467,6 +467,8 @@ public sealed class BindingGenerator : IIncrementalGenerator
                         i.ContainingNamespace?.ToDisplayString() == "Giral");
                     if (vmHostIface is not null)
                         targetValType = vmHostIface.TypeArguments[0];
+                    else if (blueprintLookup.TryFindViewHostModelType(argType) is { } catalogHostVm)
+                        targetValType = catalogHostVm;
                     else if (argType.OriginalDefinition.MetadataName == "ItemSelection`1")
                         targetValType = argType.TypeArguments[0];
                 }

@@ -17,6 +17,8 @@
                               Condition="Exists('$(IntermediateOutputPath)giral/localization')" />
       <_GiralToolingGenerated Include="$(GiralNativeModelsOutputDirectory)/NativeModels.giral-types"
                               Condition="Exists('$(GiralNativeModelsOutputDirectory)/NativeModels.giral-types')" />
+      <_GiralToolingGenerated Include="$(GiralNativeModelsOutputDirectory)/NativeSubclasses.g.cs"
+                              Condition="Exists('$(GiralNativeModelsOutputDirectory)/NativeSubclasses.g.cs')" />
       <_GiralToolingTypelib Include="$(GiralNativeModelsOutputDirectory)/typelibs/*.typelib"
                             Condition="Exists('$(GiralNativeModelsOutputDirectory)/typelibs')" />
       <_GiralToolingTypelib Include="@(_GiralReferencedTypelib)" />
