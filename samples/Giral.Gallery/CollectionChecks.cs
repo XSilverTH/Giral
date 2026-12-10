@@ -1,11 +1,12 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Giral;
 using Giral.Adwaita;
 using Microsoft.Extensions.DependencyInjection;
 
-internal static class CollectionChecks
+internal static partial class CollectionChecks
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
@@ -1186,6 +1187,36 @@ internal static class CollectionChecks
             Require(!binding.ReorderByDisplayPosition(0, 1, ReorderDropPlacement.Before),
                 "Moving an item immediately before its current successor should be a no-op.");
 
+            // End-to-end GTK4 DragSource -> ContentProvider -> DropTarget format match & drop check (GIRAL-016):
+            // Visible is currently [5, 3, 1]. Drag Track 1 (visible[2]) before Track 5 (visible[0]).
+            var row1 = tracker.Views.First(v => v.BoundItem?.Id == 1);
+            var row5 = tracker.Views.First(v => v.BoundItem?.Id == 5);
+            var dragSource = FindController<Gtk.DragSource>(row1.DragHandleControl)
+                ?? throw new InvalidOperationException("Track 1 drag handle missing Gtk.DragSource.");
+            var dropTarget = FindController<Gtk.DropTarget>(row5.RootControl)
+                ?? throw new InvalidOperationException("Track 5 root missing Gtk.DropTarget.");
+
+            var providerPtr = EmitDragPrepare(dragSource.Handle.DangerousGetHandle(), "prepare", 0.0, 0.0);
+            Require(providerPtr != nint.Zero,
+                "Gtk.DragSource.prepare returned null ContentProvider.");
+            using var provider = (Gdk.ContentProvider)GObject.Internal.InstanceWrapper.WrapHandle<Gdk.ContentProvider>(providerPtr, ownedRef: true);
+            using var providerFormats = provider.RefFormats();
+            var targetFormats = dropTarget.GetFormats()
+                ?? throw new InvalidOperationException("Gtk.DropTarget.GetFormats() returned null.");
+            Require(providerFormats.Match(targetFormats),
+                $"DragSource ContentProvider formats ({providerFormats}) did not match DropTarget formats ({targetFormats}).");
+
+            var rowGType = GObject.Functions.TypeFromName("GiralCollectionRow");
+            using var dropValue = new GObject.Value(rowGType);
+            Require(ContentProviderGetValue(provider.Handle.DangerousGetHandle(), dropValue.Handle.DangerousGetHandle(), out _) != 0,
+                "ContentProvider.GetValue failed for DropTarget's expected GType.");
+            var dropped = EmitDrop(dropTarget.Handle.DangerousGetHandle(), "drop", dropValue.Handle.DangerousGetHandle(), 0.0, 0.0);
+            Require(dropped != 0,
+                "Gtk.DropTarget.drop returned false for a valid reorder drag.");
+            await DrainAsync(dispatcher);
+            Require(binding[0].Id == 1 && binding[1].Id == 5 && binding[2].Id == 3,
+                $"After GTK4 DropTarget.drop of Track 1 before Track 5, expected visible [1, 5, 3], got [{binding[0].Id}, {binding[1].Id}, {binding[2].Id}].");
+
             // Recycled item cleanup: simulate stale CSS class on a row, remove item to trigger EndBind, verify cleared
             var rootWidget = row3.RootControl;
             rootWidget.AddCssClass("queue-drop-before");
@@ -1216,17 +1247,43 @@ internal static class CollectionChecks
             "Sorted collection unexpectedly permitted ReorderByDisplayPosition.");
     }
 
-    private static bool HasController<TController>(Gtk.Widget widget) where TController : Gtk.EventController
+    private static bool HasController<TController>(Gtk.Widget widget) where TController : Gtk.EventController =>
+        FindController<TController>(widget) is not null;
+
+    private static TController? FindController<TController>(Gtk.Widget widget) where TController : Gtk.EventController
     {
         using var controllers = widget.ObserveControllers();
         var n = controllers.GetNItems();
         for (uint i = 0; i < n; i++)
         {
-            if (controllers.GetObject(i) is TController)
-                return true;
+            if (controllers.GetObject(i) is TController controller)
+                return controller;
         }
-        return false;
+        return null;
     }
+
+    private static nint EmitDragPrepare(nint dragSource, string signalName, double x, double y)
+    {
+        nint provider = nint.Zero;
+        SignalEmitPrepare(dragSource, signalName, x, y, ref provider);
+        return provider;
+    }
+
+    private static int EmitDrop(nint dropTarget, string signalName, nint valuePtr, double x, double y)
+    {
+        int accepted = 0;
+        SignalEmitDrop(dropTarget, signalName, valuePtr, x, y, ref accepted);
+        return accepted;
+    }
+
+    [DllImport("libgobject-2.0.so.0", EntryPoint = "g_signal_emit_by_name", CharSet = CharSet.Ansi)]
+    private static extern void SignalEmitPrepare(nint instance, string detailedSignal, double x, double y, ref nint result);
+
+    [DllImport("libgobject-2.0.so.0", EntryPoint = "g_signal_emit_by_name", CharSet = CharSet.Ansi)]
+    private static extern void SignalEmitDrop(nint instance, string detailedSignal, nint value, double x, double y, ref int result);
+
+    [DllImport("libgtk-4.so.1", EntryPoint = "gdk_content_provider_get_value")]
+    private static extern int ContentProviderGetValue(nint provider, nint value, out nint error);
 
     private static async Task CheckDeclarativeTemplateFactoryAsync(Gtk.Window window, IUiDispatcher dispatcher)
     {

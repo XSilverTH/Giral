@@ -750,7 +750,8 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
             prepareX = args.X;
             prepareY = args.Y;
             activeDraggedRow = row;
-            using var val = new GObject.Value(row);
+            using var val = new GObject.Value(CollectionRow.GetGType());
+            val.SetObject(row);
             return Gdk.ContentProvider.NewForValue(val);
         };
 
