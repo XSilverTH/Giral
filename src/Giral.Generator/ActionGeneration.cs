@@ -738,6 +738,7 @@ internal static class ActionGeneration
         var actionAllowWhenEditing = GetNamedBool(actionAttr, "AllowWhenEditing") == true;
         var actionAllowBareKeys = GetNamedBool(actionAttr, "AllowBareKeys") == true;
         var actionEditingPolicyInt = actionAllowWhenEditing ? 2 : (GetNamedInt(actionAttr, "EditingPolicy") ?? 0);
+        var actionPhaseInt = GetNamedInt(actionAttr, "PropagationPhase") ?? 2; // Bubble = 2
 
         if (actionShortcut is { Length: > 0 } trigger)
         {
@@ -746,8 +747,8 @@ internal static class ActionGeneration
             var metaExpr = BuildMetadataExpr(
                 key, actionTitle, actionDesc, actionCat, actionCatOrder, actionOrder,
                 trigger, actionRemappable, actionVisible, actionAllowBareKeys,
-                actionEditingPolicyInt, scopeInt, actionActiveOnly, actionContextGroup);
-            if (!TryAddShortcut(context, view, GetLocation(member, view), trigger, detailed, key, actionActiveOnly, actionAllowBareKeys, actionEditingPolicyInt, scopeInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys))
+                actionEditingPolicyInt, scopeInt, actionPhaseInt, actionActiveOnly, actionContextGroup);
+            if (!TryAddShortcut(context, view, GetLocation(member, view), trigger, detailed, key, actionActiveOnly, actionAllowBareKeys, actionEditingPolicyInt, scopeInt, actionPhaseInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys))
                 success = false;
         }
         else if (actionAttr is not null && (actionTitle is not null || actionDesc is not null || actionCat is not null || actionShortcutId is not null || !actionVisible || !actionRemappable || actionContextGroup is not null))
@@ -757,7 +758,7 @@ internal static class ActionGeneration
             var metaExpr = BuildMetadataExpr(
                 key, actionTitle, actionDesc, actionCat, actionCatOrder, actionOrder,
                 defaultShortcut: null, actionRemappable, actionVisible, actionAllowBareKeys,
-                actionEditingPolicyInt, scopeInt, actionActiveOnly, actionContextGroup);
+                actionEditingPolicyInt, scopeInt, actionPhaseInt, actionActiveOnly, actionContextGroup);
             EmitCatalogRegistration(plan, view, detailed, prefix, actionActiveOnly, metaExpr);
         }
 
@@ -772,6 +773,7 @@ internal static class ActionGeneration
             var allowBareKeys = GetNamedBool(attr, "AllowBareKeys") == true;
             var editingPolicyInt = allowWhenEditing ? 2 : (GetNamedInt(attr, "EditingPolicy") ?? 0);
             var scopeInt = GetNamedInt(attr, "Scope") ?? (activeOnly ? 1 : 0);
+            var phaseInt = GetNamedInt(attr, "PropagationPhase") ?? actionPhaseInt;
             if (string.IsNullOrWhiteSpace(scTrigger))
             {
                 context.ReportDiagnostic(Diagnostic.Create(InvalidShortcut, GetLocation(member, view),
@@ -792,9 +794,10 @@ internal static class ActionGeneration
                 allowBareKeys,
                 editingPolicyInt,
                 scopeInt,
+                phaseInt,
                 activeOnly,
                 GetNamedString(attr, "ContextGroup") ?? actionContextGroup);
-            if (!TryAddShortcut(context, view, GetLocation(member, view), scTrigger!, targetAction, key, activeOnly, allowBareKeys, editingPolicyInt, scopeInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys))
+            if (!TryAddShortcut(context, view, GetLocation(member, view), scTrigger!, targetAction, key, activeOnly, allowBareKeys, editingPolicyInt, scopeInt, phaseInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys))
                 success = false;
         }
 
@@ -826,6 +829,7 @@ internal static class ActionGeneration
         var allowBareKeys = GetNamedBool(attr, "AllowBareKeys") == true;
         var editingPolicyInt = allowWhenEditing ? 2 : (GetNamedInt(attr, "EditingPolicy") ?? 0);
         var scopeInt = GetNamedInt(attr, "Scope") ?? (activeOnly ? 1 : 0);
+        var phaseInt = GetNamedInt(attr, "PropagationPhase") ?? 2;
         var metaExpr = BuildMetadataExpr(
             key,
             GetNamedString(attr, "Title"),
@@ -839,9 +843,10 @@ internal static class ActionGeneration
             allowBareKeys,
             editingPolicyInt,
             scopeInt,
+            phaseInt,
             activeOnly,
             GetNamedString(attr, "ContextGroup"));
-        return TryAddShortcut(context, view, location, trigger!, action!, key, activeOnly, allowBareKeys, editingPolicyInt, scopeInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys);
+        return TryAddShortcut(context, view, location, trigger!, action!, key, activeOnly, allowBareKeys, editingPolicyInt, scopeInt, phaseInt, metaExpr, plan, viewShortcutKeys, activeShortcutKeys);
     }
 
     private static bool TryAddShortcut(
@@ -855,6 +860,7 @@ internal static class ActionGeneration
         bool allowBareKeys,
         int editingPolicyInt,
         int scopeInt,
+        int phaseInt,
         string metadataExpr,
         Plan plan,
         HashSet<string> viewKeys,
@@ -880,7 +886,8 @@ internal static class ActionGeneration
 
         var editingPolicy = $"(global::Giral.ShortcutEditingPolicy){editingPolicyInt.ToString(CultureInfo.InvariantCulture)}";
         var scopeExpr = $"(global::Gtk.ShortcutScope){scopeInt.ToString(CultureInfo.InvariantCulture)}";
-        var optionsExpr = $"new global::Giral.ShortcutOptions({scopeExpr}, {(allowBareKeys ? "true" : "false")}, {editingPolicy})";
+        var phaseExpr = $"(global::Gtk.PropagationPhase){phaseInt.ToString(CultureInfo.InvariantCulture)}";
+        var optionsExpr = $"new global::Giral.ShortcutOptions({scopeExpr}, {(allowBareKeys ? "true" : "false")}, {editingPolicy}, {phaseExpr})";
         var targetList = activeOnly ? plan.ActivationShortcuts : plan.ViewShortcuts;
         var hostExpr = activeOnly ? "ActivationShortcuts" : "ViewShortcuts";
         targetList.Add($"{hostExpr}.Set({Literal(key)}, {Literal(trigger)}, {Literal(detailedAction)}, {optionsExpr}, {metadataExpr});");
@@ -929,6 +936,7 @@ internal static class ActionGeneration
         bool allowBareKeys,
         int editingPolicyInt,
         int scopeInt,
+        int phaseInt,
         bool activeOnly,
         string? contextGroup)
     {
@@ -945,6 +953,7 @@ internal static class ActionGeneration
         if (allowBareKeys) sb.Append(", AllowBareKeys = true");
         if (editingPolicyInt != 0) sb.Append(", EditingPolicy = (global::Giral.ShortcutEditingPolicy)").Append(editingPolicyInt.ToString(CultureInfo.InvariantCulture));
         if (scopeInt != 0) sb.Append(", ShortcutScope = (global::Gtk.ShortcutScope)").Append(scopeInt.ToString(CultureInfo.InvariantCulture));
+        if (phaseInt != 2) sb.Append(", PropagationPhase = (global::Gtk.PropagationPhase)").Append(phaseInt.ToString(CultureInfo.InvariantCulture));
         if (activeOnly) sb.Append(", ActiveOnly = true");
         if (contextGroup is not null) sb.Append(", ContextGroup = ").Append(Literal(contextGroup));
         sb.Append(" }");

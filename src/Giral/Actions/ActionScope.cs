@@ -205,7 +205,7 @@ public sealed class ActionScope : IDisposable
             var key = string.IsNullOrWhiteSpace(metadata?.Id) ? detailedAction : metadata!.Id!.Trim();
             var options = metadata is null
                 ? ShortcutOptions.Default
-                : new ShortcutOptions(metadata.ShortcutScope, metadata.AllowBareKeys, metadata.EditingPolicy);
+                : new ShortcutOptions(metadata.ShortcutScope, metadata.AllowBareKeys, metadata.EditingPolicy, metadata.PropagationPhase);
             shortcuts.Set(key, trigger, detailedAction, options, metadata);
             return () =>
             {

@@ -30,6 +30,7 @@ public sealed record CommandMetadata
     public bool AllowBareKeys { get; init; }
     public ShortcutEditingPolicy EditingPolicy { get; init; } = ShortcutEditingPolicy.Auto;
     public Gtk.ShortcutScope ShortcutScope { get; init; } = Gtk.ShortcutScope.Local;
+    public Gtk.PropagationPhase PropagationPhase { get; init; } = Gtk.PropagationPhase.Bubble;
     public bool ActiveOnly { get; init; }
     public string? ContextGroup { get; init; }
     public bool SyncMenuAccelerator { get; init; } = true;
@@ -109,6 +110,9 @@ public sealed class ActionAttribute : Attribute
     /// <summary>When <see langword="true"/>, allows unmodified or Shift-only printable triggers such as <c>k</c> or <c>space|k</c>.</summary>
     public bool AllowBareKeys { get; set; }
 
+    /// <summary>Event propagation phase for this action's shortcut controller. Use <see cref="Gtk.PropagationPhase.Capture"/> for playback or canvas shortcuts that should intercept keys such as arrow keys or Space before child widgets or window focus navigation.</summary>
+    public Gtk.PropagationPhase PropagationPhase { get; set; } = Gtk.PropagationPhase.Bubble;
+
     /// <summary>Excludes this member from convention-based action registration.</summary>
     public bool Ignore { get; set; }
 }
@@ -143,6 +147,7 @@ public sealed class ShortcutAttribute : Attribute
     public ShortcutEditingPolicy EditingPolicy { get; set; } = ShortcutEditingPolicy.Auto;
     public bool AllowBareKeys { get; set; }
     public Gtk.ShortcutScope Scope { get; set; } = Gtk.ShortcutScope.Local;
+    public Gtk.PropagationPhase PropagationPhase { get; set; } = Gtk.PropagationPhase.Bubble;
 }
 
 /// <summary>Simple synchronous <see cref="ICommand"/> implementation without external MVVM dependencies.</summary>

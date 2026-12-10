@@ -15,16 +15,17 @@ public enum ShortcutEditingPolicy
     AllowWhenEditing
 }
 
-/// <summary>Options configuring scope, bare-key allowance, and editing-focus safety for a shortcut.</summary>
+/// <summary>Options configuring scope, bare-key allowance, editing-focus safety, and GTK propagation phase for a shortcut.</summary>
 public sealed record ShortcutOptions(
     Gtk.ShortcutScope Scope = Gtk.ShortcutScope.Local,
     bool AllowBareKeys = false,
-    ShortcutEditingPolicy EditingPolicy = ShortcutEditingPolicy.Auto)
+    ShortcutEditingPolicy EditingPolicy = ShortcutEditingPolicy.Auto,
+    Gtk.PropagationPhase PropagationPhase = Gtk.PropagationPhase.Bubble)
 {
     public static ShortcutOptions Default { get; } = new();
-    public static ShortcutOptions Playback { get; } = new(Gtk.ShortcutScope.Local, AllowBareKeys: true, ShortcutEditingPolicy.IgnoreWhenEditing);
+    public static ShortcutOptions Playback { get; } = new(Gtk.ShortcutScope.Local, AllowBareKeys: true, ShortcutEditingPolicy.IgnoreWhenEditing, Gtk.PropagationPhase.Capture);
     public static ShortcutOptions ActiveView { get; } = new(Gtk.ShortcutScope.Managed, AllowBareKeys: false, ShortcutEditingPolicy.Auto);
-    public static ShortcutOptions ActivePlayback { get; } = new(Gtk.ShortcutScope.Managed, AllowBareKeys: true, ShortcutEditingPolicy.IgnoreWhenEditing);
+    public static ShortcutOptions ActivePlayback { get; } = new(Gtk.ShortcutScope.Managed, AllowBareKeys: true, ShortcutEditingPolicy.IgnoreWhenEditing, Gtk.PropagationPhase.Capture);
 }
 
 /// <summary>Event arguments raised when a shortcut mapping changes.</summary>
@@ -74,7 +75,10 @@ public sealed class Shortcuts : IDisposable
     private readonly CommandScopeKind defaultScopeKind;
     private readonly Type? ownerType;
     private readonly Dictionary<string, ShortcutEntry> entries = new(StringComparer.Ordinal);
-    private readonly Dictionary<Gtk.ShortcutScope, Gtk.ShortcutController> controllers = new();
+    private readonly Dictionary<(Gtk.ShortcutScope Scope, Gtk.PropagationPhase Phase), Gtk.ShortcutController> controllers = new();
+    private Gtk.ShortcutController? rootCaptureController;
+    private Gtk.Widget? attachedCaptureRoot;
+    private GObject.SignalHandler<GObject.Object, GObject.Object.NotifySignalArgs>? rootNotifyHandler;
     private readonly IDisposable release;
     private bool disposed;
 
@@ -108,7 +112,7 @@ public sealed class Shortcuts : IDisposable
         this.ownerType = ownerType;
         ObjectDisposedException.ThrowIf(!lifetime.IsActive, lifetime);
         release = lifetime.OnRetire(Dispose);
-        GetOrCreateController(defaultScope);
+        GetOrCreateController(defaultScope, Gtk.PropagationPhase.Bubble);
     }
 
     /// <summary>Raised when a shortcut mapping in this collection is added, replaced, remapped, or removed.</summary>
@@ -194,9 +198,9 @@ public sealed class Shortcuts : IDisposable
     public void Set(string key, string trigger, string detailedAction) =>
         Set(key, trigger, detailedAction, new ShortcutOptions(defaultScope), metadata: null);
 
-    /// <summary>Set or atomically replace a playback shortcut (allows bare keys like <c>space</c> or <c>k</c> while guarding text entries).</summary>
+    /// <summary>Set or atomically replace a playback shortcut (allows bare keys like <c>space</c> or <c>k</c>, captures before child/window focus navigation, and guards text entries).</summary>
     public void SetPlayback(string key, string trigger, string detailedAction, Gtk.ShortcutScope? scope = null) =>
-        Set(key, trigger, detailedAction, new ShortcutOptions(scope ?? defaultScope, AllowBareKeys: true, ShortcutEditingPolicy.IgnoreWhenEditing), metadata: null);
+        Set(key, trigger, detailedAction, new ShortcutOptions(scope ?? defaultScope, AllowBareKeys: true, ShortcutEditingPolicy.IgnoreWhenEditing, Gtk.PropagationPhase.Capture), metadata: null);
 
     /// <summary>Set or atomically replace a shortcut with explicit scope and editing-focus options.</summary>
     public void Set(string key, string trigger, string detailedAction, ShortcutOptions options) =>
@@ -299,12 +303,25 @@ public sealed class Shortcuts : IDisposable
         widget = null;
         if (nativeWidget is not null)
         {
+            if (rootNotifyHandler is not null)
+            {
+                try { GObject.Object.NotifySignal.Disconnect(nativeWidget, rootNotifyHandler); }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
+                rootNotifyHandler = null;
+            }
             foreach (var controller in controllers.Values)
             {
                 try { nativeWidget.RemoveController(controller); }
                 catch (Exception ex) { (errors ??= []).Add(ex); }
             }
         }
+        if (attachedCaptureRoot is not null && rootCaptureController is not null)
+        {
+            try { attachedCaptureRoot.RemoveController(rootCaptureController); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
+        }
+        attachedCaptureRoot = null;
+        rootCaptureController = null;
         controllers.Clear();
         if (errors is { Count: 1 }) throw errors[0];
         if (errors is { Count: > 1 }) throw new AggregateException(errors);
@@ -327,6 +344,38 @@ public sealed class Shortcuts : IDisposable
                 break;
         }
 
+        return false;
+    }
+
+    internal static bool IsFocusInForeignOverlay(Gtk.Widget contextWidget)
+    {
+        var root = contextWidget.GetRoot();
+        if (root is not Gtk.Window window)
+            return false;
+        var focus = window.GetFocus();
+        if (focus is null)
+            return false;
+
+        for (var current = focus; current is not null; current = current.GetParent())
+        {
+            if (ReferenceEquals(current, contextWidget))
+                return false;
+            if (current is Gtk.Popover || IsDialogOverlayWidget(current))
+                return !contextWidget.IsAncestor(current);
+            if (ReferenceEquals(current, root))
+                break;
+        }
+
+        return false;
+    }
+
+    private static bool IsDialogOverlayWidget(Gtk.Widget widget)
+    {
+        for (var type = widget.GetType(); type is not null; type = type.BaseType)
+        {
+            if (string.Equals(type.FullName, "Adw.Dialog", StringComparison.Ordinal))
+                return true;
+        }
         return false;
     }
 
@@ -538,6 +587,7 @@ public sealed class Shortcuts : IDisposable
                 AllowBareKeys = metadata?.AllowBareKeys ?? options.AllowBareKeys,
                 EditingPolicy = metadata is not null ? metadata.EditingPolicy : options.EditingPolicy,
                 ShortcutScope = options.Scope,
+                PropagationPhase = options.PropagationPhase,
                 ActiveOnly = metadata?.ActiveOnly ?? (defaultScopeKind == CommandScopeKind.Activation)
             };
             var scopeKind = effectiveMetadata.ActiveOnly ? CommandScopeKind.Activation : defaultScopeKind;
@@ -618,12 +668,15 @@ public sealed class Shortcuts : IDisposable
         if (leaves.Count == 0 || widget is null)
             return;
 
-        var controller = GetOrCreateController(entry.Options.Scope);
+        var isRootCapture = UsesRootCapture(entry.Options);
+        var controller = isRootCapture
+            ? GetOrCreateRootCaptureController()
+            : GetOrCreateController(entry.Options.Scope, entry.Options.PropagationPhase);
         foreach (var leaf in leaves)
         {
             var namedAction = Gtk.NamedAction.New(entry.ActionName);
             var blockWhileEditing = RequiresEditingGuard(leaf, entry.Options.EditingPolicy);
-            var relay = new ActivationRelay(widget, namedAction, entry.TargetVariant, blockWhileEditing);
+            var relay = new ActivationRelay(widget, namedAction, entry.TargetVariant, blockWhileEditing, isRootCapture);
             var callbackAction = Gtk.CallbackAction.New(relay.Activate);
             var shortcut = Gtk.Shortcut.New(leaf.NativeTrigger, callbackAction);
             if (entry.TargetVariant is not null)
@@ -635,7 +688,10 @@ public sealed class Shortcuts : IDisposable
 
     private void DetachEntryShortcuts(ShortcutEntry entry)
     {
-        if (controllers.TryGetValue(entry.Options.Scope, out var controller))
+        var controller = UsesRootCapture(entry.Options)
+            ? rootCaptureController
+            : controllers.GetValueOrDefault((entry.Options.Scope, entry.Options.PropagationPhase));
+        if (controller is not null)
         {
             foreach (var shortcut in entry.Shortcuts)
                 controller.RemoveShortcut(shortcut);
@@ -643,16 +699,66 @@ public sealed class Shortcuts : IDisposable
         entry.ClearBindings();
     }
 
-    private Gtk.ShortcutController GetOrCreateController(Gtk.ShortcutScope scope)
+    private static bool UsesRootCapture(ShortcutOptions options) =>
+        options.PropagationPhase == Gtk.PropagationPhase.Capture && options.Scope != Gtk.ShortcutScope.Local;
+
+    private Gtk.ShortcutController GetOrCreateController(Gtk.ShortcutScope scope, Gtk.PropagationPhase phase)
     {
-        if (controllers.TryGetValue(scope, out var existing))
+        var key = (scope, phase);
+        if (controllers.TryGetValue(key, out var existing))
             return existing;
         var controller = Gtk.ShortcutController.New();
-        controller.SetPropagationPhase(Gtk.PropagationPhase.Bubble);
+        controller.SetPropagationPhase(phase);
         controller.SetScope(scope);
         widget!.AddController(controller);
-        controllers.Add(scope, controller);
+        controllers.Add(key, controller);
         return controller;
+    }
+
+    private Gtk.ShortcutController GetOrCreateRootCaptureController()
+    {
+        if (rootCaptureController is not null)
+        {
+            SyncCaptureRoot();
+            return rootCaptureController;
+        }
+
+        rootCaptureController = Gtk.ShortcutController.New();
+        rootCaptureController.SetPropagationPhase(Gtk.PropagationPhase.Capture);
+        rootCaptureController.SetScope(Gtk.ShortcutScope.Local);
+        rootNotifyHandler = OnWidgetNotify;
+        GObject.Object.NotifySignal.Connect(widget!, rootNotifyHandler);
+        SyncCaptureRoot();
+        return rootCaptureController;
+    }
+
+    private void OnWidgetNotify(GObject.Object sender, GObject.Object.NotifySignalArgs args)
+    {
+        if (string.Equals(args.Pspec.GetName(), "root", StringComparison.Ordinal))
+            SyncCaptureRoot();
+    }
+
+    private void SyncCaptureRoot()
+    {
+        if (disposed || widget is null || rootCaptureController is null)
+            return;
+
+        var currentRoot = widget.GetRoot() as Gtk.Widget;
+        if (ReferenceEquals(currentRoot, attachedCaptureRoot))
+            return;
+
+        if (attachedCaptureRoot is not null)
+        {
+            try { attachedCaptureRoot.RemoveController(rootCaptureController); }
+            catch { }
+            attachedCaptureRoot = null;
+        }
+
+        if (currentRoot is not null)
+        {
+            currentRoot.AddController(rootCaptureController);
+            attachedCaptureRoot = currentRoot;
+        }
     }
 
     internal static (string ActionName, GLib.Variant? Target) ParseDetailedAction(string detailedAction)
@@ -695,7 +801,10 @@ public sealed class Shortcuts : IDisposable
     {
         foreach (var entry in entries.Values.ToArray())
         {
-            if (controllers.TryGetValue(entry.Options.Scope, out var nativeController))
+            var nativeController = UsesRootCapture(entry.Options)
+                ? rootCaptureController
+                : controllers.GetValueOrDefault((entry.Options.Scope, entry.Options.PropagationPhase));
+            if (nativeController is not null)
             {
                 foreach (var shortcut in entry.Shortcuts)
                 {
@@ -719,7 +828,8 @@ public sealed class Shortcuts : IDisposable
         Gtk.Widget widget,
         Gtk.NamedAction namedAction,
         GLib.Variant? target,
-        bool blockWhileEditing)
+        bool blockWhileEditing,
+        bool isRootCapture)
     {
         private Gtk.Widget? widget = widget;
         private Gtk.NamedAction? namedAction = namedAction;
@@ -731,6 +841,13 @@ public sealed class Shortcuts : IDisposable
             var action = namedAction;
             if (currentWidget is null || action is null)
                 return false;
+            if (isRootCapture)
+            {
+                if (!currentWidget.GetMapped())
+                    return false;
+                if (IsFocusInForeignOverlay(currentWidget))
+                    return false;
+            }
             if (blockWhileEditing && IsTextInputFocused(currentWidget))
                 return false;
             return action.Activate((Gtk.ShortcutActionFlags)0, currentWidget, target);

@@ -892,6 +892,64 @@ internal static class ActionChecks
             await dispatcher.InvokeAsync(static () => { });
             presentedDialog.ForceClose();
             await dispatcher.InvokeAsync(static () => { });
+
+            // 7. Capture-phase shortcuts (Local + Capture and Managed + Capture / ActivePlayback)
+            var captureHits = 0;
+            var windowCaptureBefore = CountCaptureShortcutControllers(testWindow);
+            Gtk.ShortcutController? rootCaptureController = null;
+            await using (var captureLifetime = lifetime.CreateChild())
+            {
+                var captureActions = ActionScope.ForWidget(box, "cap", captureLifetime, dispatcher, registry);
+                captureActions.Add("seek", () => captureHits++);
+                var captureShortcuts = new Shortcuts(box, captureLifetime, Gtk.ShortcutScope.Managed, registry, CommandScopeKind.Activation, typeof(ActionChecks));
+
+                // Managed + Capture (ActivePlayback) attaches a Capture controller on the root window
+                captureShortcuts.Set("cap.seek", "Left|space", "cap.seek", ShortcutOptions.ActivePlayback);
+                Require(CountCaptureShortcutControllers(testWindow) == windowCaptureBefore + 1,
+                    "Managed + Capture shortcut did not attach a Capture controller to the root window.");
+                rootCaptureController = FindCaptureShortcutControllerWithTrigger(testWindow, "Left");
+                Require(rootCaptureController is not null, "Managed + Capture controller did not contain 'Left' trigger.");
+                var leftShortcut = FindShortcutByTrigger(rootCaptureController!, "Left");
+                var spaceShortcut = FindShortcutByTrigger(rootCaptureController!, "space");
+
+                // Fires when widget is mapped and a button has focus
+                button.GrabFocus();
+                await dispatcher.InvokeAsync(static () => { });
+                Require(leftShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, testWindow, leftShortcut.GetArguments()) && captureHits == 1,
+                    "Root-capture 'Left' did not fire while mapped with Button focused.");
+                Require(spaceShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, testWindow, spaceShortcut.GetArguments()) && captureHits == 2,
+                    "Root-capture 'space' did not fire while mapped with Button focused.");
+
+                // Blocked when a text input has focus
+                entry.GrabFocus();
+                await dispatcher.InvokeAsync(static () => { });
+                Require(!leftShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, testWindow, leftShortcut.GetArguments()) && captureHits == 2,
+                    "Root-capture 'Left' leaked into focused Entry!");
+                Require(!spaceShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, testWindow, spaceShortcut.GetArguments()) && captureHits == 2,
+                    "Root-capture 'space' leaked into focused Entry!");
+
+                // Blocked when widget is unmapped/hidden
+                button.GrabFocus();
+                box.SetVisible(false);
+                await dispatcher.InvokeAsync(static () => { });
+                Require(!leftShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, testWindow, leftShortcut.GetArguments()) && captureHits == 2,
+                    "Root-capture 'Left' fired while owning widget was unmapped!");
+                box.SetVisible(true);
+                await dispatcher.InvokeAsync(static () => { });
+
+                // Local + Capture attaches a Capture controller directly to the widget
+                captureShortcuts.Set("cap.local", "Right", "cap.seek", ShortcutOptions.Playback);
+                var localCaptureController = FindCaptureShortcutControllerWithTrigger(box, "Right");
+                Require(localCaptureController is not null, "Local + Capture shortcut did not attach a Capture controller to the widget.");
+                var rightShortcut = FindShortcutByTrigger(localCaptureController!, "Right");
+                button.GrabFocus();
+                await dispatcher.InvokeAsync(static () => { });
+                Require(rightShortcut.GetAction()!.Activate((Gtk.ShortcutActionFlags)0, box, rightShortcut.GetArguments()) && captureHits == 3,
+                    "Local + Capture 'Right' did not fire.");
+            }
+            Require(CountCaptureShortcutControllers(testWindow) == windowCaptureBefore &&
+                    FindCaptureShortcutControllerWithTrigger(testWindow, "Left") is null,
+                $"Disposing Managed + Capture shortcuts did not detach the Capture controller from the root window (before={windowCaptureBefore}, after={CountCaptureShortcutControllers(testWindow)}).");
         }
         finally
         {
@@ -899,6 +957,44 @@ internal static class ActionChecks
             try { Directory.Delete(tempDir, recursive: true); }
             catch { }
         }
+    }
+
+    private static int CountCaptureShortcutControllers(Gtk.Widget widget)
+    {
+        var count = 0;
+        var list = widget.ObserveControllers();
+        for (uint i = 0; i < list.GetNItems(); i++)
+        {
+            if (list.GetObject(i) is Gtk.ShortcutController sc &&
+                sc.GetScope() == Gtk.ShortcutScope.Local &&
+                sc.GetPropagationPhase() == Gtk.PropagationPhase.Capture)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static Gtk.ShortcutController? FindCaptureShortcutControllerWithTrigger(Gtk.Widget widget, string expectedTrigger)
+    {
+        var list = widget.ObserveControllers();
+        for (uint i = 0; i < list.GetNItems(); i++)
+        {
+            if (list.GetObject(i) is Gtk.ShortcutController sc &&
+                sc.GetScope() == Gtk.ShortcutScope.Local &&
+                sc.GetPropagationPhase() == Gtk.PropagationPhase.Capture)
+            {
+                for (uint j = 0; j < sc.GetNItems(); j++)
+                {
+                    if (sc.GetObject(j) is Gtk.Shortcut shortcut &&
+                        string.Equals(shortcut.GetTrigger()?.ToString(), expectedTrigger, StringComparison.Ordinal))
+                    {
+                        return sc;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private static Gtk.ShortcutController? FindLocalShortcutController(Gtk.Widget widget)

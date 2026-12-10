@@ -163,6 +163,7 @@ public sealed class CommandDefinition : INotifyPropertyChanged
     private bool allowBareKeys;
     private ShortcutEditingPolicy editingPolicy;
     private Gtk.ShortcutScope shortcutScope;
+    private Gtk.PropagationPhase propagationPhase;
     private bool activeOnly;
     private string? contextGroup;
     private bool syncMenuAccelerator;
@@ -193,6 +194,7 @@ public sealed class CommandDefinition : INotifyPropertyChanged
         allowBareKeys = metadata.AllowBareKeys;
         editingPolicy = metadata.EditingPolicy;
         shortcutScope = metadata.ShortcutScope;
+        propagationPhase = metadata.PropagationPhase;
         activeOnly = metadata.ActiveOnly || scopeKind == CommandScopeKind.Activation;
         contextGroup = metadata.ContextGroup;
         syncMenuAccelerator = metadata.SyncMenuAccelerator;
@@ -216,6 +218,7 @@ public sealed class CommandDefinition : INotifyPropertyChanged
     public bool AllowBareKeys => allowBareKeys;
     public ShortcutEditingPolicy EditingPolicy => editingPolicy;
     public Gtk.ShortcutScope ShortcutScope => shortcutScope;
+    public Gtk.PropagationPhase PropagationPhase => propagationPhase;
     public bool ActiveOnly => activeOnly;
     public string? ContextGroup => contextGroup;
     public bool SyncMenuAccelerator => syncMenuAccelerator;
@@ -292,6 +295,8 @@ public sealed class CommandDefinition : INotifyPropertyChanged
             editingPolicy = metadata.EditingPolicy;
         if (metadata.ShortcutScope != Gtk.ShortcutScope.Local)
             shortcutScope = metadata.ShortcutScope;
+        if (metadata.PropagationPhase != Gtk.PropagationPhase.Bubble)
+            propagationPhase = metadata.PropagationPhase;
         if (metadata.ActiveOnly)
             activeOnly = true;
         if (!string.IsNullOrWhiteSpace(metadata.ContextGroup) && string.IsNullOrWhiteSpace(contextGroup))
