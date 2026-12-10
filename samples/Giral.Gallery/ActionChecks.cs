@@ -430,7 +430,7 @@ internal static class ActionChecks
         testWindow.SetTransientFor(parentWindow);
         testWindow.SetChild(scrolled);
 
-        var createdWidgets = new List<(Gtk.Box Row, Gtk.Button Button, Gtk.ToggleButton Toggle)>();
+        var createdWidgets = new List<(Gtk.Box Row, Gtk.Button Button, Gtk.ToggleButton Toggle, Gtk.MenuButton MenuButton)>();
         var model = new CollectionModel<RecycledCmdItem, int>(owner, static i => i.Id);
         model.SetItems(items);
         var bindingScope = new BindingScope(owner, dispatcher);
@@ -446,9 +446,16 @@ internal static class ActionChecks
                     btn.SetActionName("item.run");
                     var toggle = Gtk.ToggleButton.NewWithLabel("Flag");
                     toggle.SetActionName("item.flag");
+                    var nested = Gtk.Box.New(Gtk.Orientation.Horizontal, 0);
+                    var menu = Gio.Menu.New();
+                    menu.Append("Run from menu", "item.run");
+                    var menuButton = Gtk.MenuButton.New();
+                    menuButton.SetMenuModel(menu);
+                    nested.Append(menuButton);
                     row.Append(btn);
                     row.Append(toggle);
-                    createdWidgets.Add((row, btn, toggle));
+                    row.Append(nested);
+                    createdWidgets.Add((row, btn, toggle, menuButton));
                     return row;
                 },
                 static (row, ctx) =>
@@ -477,6 +484,12 @@ internal static class ActionChecks
             Require(executedIds.SequenceEqual([2]),
                 $"Item-local command executed unexpected items: [{string.Join(", ", executedIds)}].");
 
+            // Descendant MenuButton popover must resolve item-local actions even when attached after rooting (GIRAL-017)
+            Require(evenRow.MenuButton.GetPopover()?.ActivateAction("item.run", null) == true,
+                "Descendant MenuButton popover could not activate item-local action 'item.run'.");
+            Require(executedIds.SequenceEqual([2, 2]),
+                $"MenuButton popover did not execute item-local command: [{string.Join(", ", executedIds)}].");
+
             evenRow.Row.ActivateAction("item.flag", null);
             Require(items[1].Flagged && evenRow.Toggle.GetActive(), "Item-local toggle did not update item state.");
 
@@ -501,6 +514,10 @@ internal static class ActionChecks
             Require(recycledOdd.Button is not null && recycledEven.Button is not null, "Expected recycled rows 1001/1002.");
             Require(!recycledOdd.Button!.GetSensitive() && recycledEven.Button!.GetSensitive(),
                 "Recycled item-local ICommand CanExecute state was stale.");
+            Require(recycledEven.MenuButton.GetPopover()?.ActivateAction("item.run", null) == true,
+                "Recycled descendant MenuButton popover could not activate item-local action 'item.run'.");
+            Require(executedIds[^1] == 1002,
+                $"Recycled MenuButton popover executed wrong item id: {executedIds[^1]}.");
         }
         finally
         {

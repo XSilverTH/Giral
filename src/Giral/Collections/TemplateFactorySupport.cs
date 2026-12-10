@@ -304,6 +304,8 @@ internal sealed class ItemFactoryController<T> where T : class
         {
             var widget = template.CreateWidget()
                 ?? throw new InvalidOperationException("The item template returned a null widget.");
+            if (widget is not Gtk.Window)
+                widget.InsertActionGroup("__giral_muxer", null);
             var state = new SlotState(slot, widget, null, itemContext, null);
             slots.Add(nativeObj, state);
             options.ConfigureReorder?.Invoke(widget, itemContext, () => slot.Position);

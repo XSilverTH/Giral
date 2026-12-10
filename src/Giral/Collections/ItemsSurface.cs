@@ -880,6 +880,8 @@ internal sealed class EagerSurfaceAdapter<T> : ICollectionSurfaceAdapter<T> wher
         {
             widget = itemTemplate.CreateWidget()
                 ?? throw new InvalidOperationException("The item template returned a null widget.");
+            if (widget is not Gtk.Window)
+                widget.InsertActionGroup("__giral_muxer", null);
         }
 
         var entry = new Entry(row, widget, view, itemContext, viewLifetime) { Position = position };

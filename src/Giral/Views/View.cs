@@ -493,6 +493,12 @@ public abstract partial class View<TRoot> : IManagedView, IBindingHost, IInterna
             root = builtRoot as TRoot
                 ?? throw new InvalidOperationException($"Root object '{blueprint.RootId}' is not a {typeof(TRoot).FullName}.");
 
+            // Ensure non-window view roots own a GtkActionMuxer before being attached to a window
+            // so descendant GtkPopover / GtkMenuButton muxers parent to this view even when actions
+            // are attached later (e.g. via ItemActions in OnViewModelBound or in OnActivated).
+            if (root is not Gtk.Window)
+                root.InsertActionGroup("__giral_muxer", null);
+
             if (context is not null)
                 ViewRootContexts.Register(root, context);
             BindBlueprint(builder);
