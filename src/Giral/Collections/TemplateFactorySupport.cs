@@ -483,8 +483,10 @@ internal sealed class ItemFactoryController<T> where T : class
     {
         uint? best = null;
         uint? visibleBest = null;
-        var hasViewportHeight = viewport is not null && viewport.GetMapped() && viewport.GetHeight() > 0;
-        var viewportHeight = hasViewportHeight ? viewport!.GetHeight() : 0;
+        var hasViewportBounds = viewport is not null && viewport.GetMapped() &&
+            viewport.GetWidth() > 0 && viewport.GetHeight() > 0;
+        var viewportWidth = hasViewportBounds ? viewport!.GetWidth() : 0;
+        var viewportHeight = hasViewportBounds ? viewport!.GetHeight() : 0;
 
         foreach (var state in slots.Values)
         {
@@ -496,19 +498,26 @@ internal sealed class ItemFactoryController<T> where T : class
             if (best is null || pos < best.Value)
                 best = pos;
 
-            if (hasViewportHeight && state.Widget.ComputeBounds(viewport!, out var bounds))
+            if (hasViewportBounds && state.Widget.GetMapped() && state.Widget.ComputeBounds(viewport!, out var bounds))
             {
                 using (bounds)
                 {
+                    var x = bounds.GetX();
                     var y = bounds.GetY();
+                    var w = bounds.GetWidth();
                     var h = bounds.GetHeight();
-                    if (y + h > 0 && y < viewportHeight && (visibleBest is null || pos < visibleBest.Value))
+                    if (w > 0 && h > 0 &&
+                        x + w > 0 && x < viewportWidth &&
+                        y + h > 0 && y < viewportHeight &&
+                        (visibleBest is null || pos < visibleBest.Value))
+                    {
                         visibleBest = pos;
+                    }
                 }
             }
         }
 
-        return visibleBest ?? best;
+        return hasViewportBounds ? visibleBest : best;
     }
 
     private static IListItemSlot WrapSlot(GObject.Object nativeObj) => nativeObj switch

@@ -28,6 +28,7 @@ internal static partial class CollectionChecks
         await CheckColumnViewAndTransformsAsync(window, dispatcher);
         await CheckEagerContainersAsync(window, dispatcher);
         await CheckContextActionsPagingReorderScrollAsync(window, dispatcher);
+        await CheckScrollPreservationOnAppendAndPrependAsync(window, dispatcher);
         await CheckDragHandleAndFilteredReorderAsync(window, dispatcher);
         await CheckDeclarativeTemplateFactoryAsync(window, dispatcher);
         await CheckMediaBrowserViewAsync(window, dispatcher);
@@ -1097,6 +1098,272 @@ internal static partial class CollectionChecks
         finally
         {
             pageGate.TrySetCanceled();
+        }
+    }
+
+    private static async Task CheckScrollPreservationOnAppendAndPrependAsync(Gtk.Window window, IUiDispatcher dispatcher)
+    {
+        var tracker = new ProbeTracker();
+        var services = BuildServices(s => s.AddSingleton(tracker));
+
+        // 1. Scrolled Gtk.GridView: tail append via AppendItems and SetItems must not jump upward,
+        //    prepending above viewport must preserve the anchor item, and explicit save/restore must restore exact offset.
+        await using (var owner = new LifetimeScope())
+        {
+            var model = new CollectionModel<ProbeItem, int>(owner, static x => x.Id);
+            var initial = Enumerable.Range(1, 60)
+                .Select(i => new ProbeItem(i, $"Item {i:D3}", "G", i))
+                .ToList();
+            model.SetItems(initial);
+
+            var gridView = Gtk.GridView.New(null, null);
+            gridView.SetMinColumns(3);
+            gridView.SetMaxColumns(3);
+            var scroller = Gtk.ScrolledWindow.New();
+            scroller.SetChild(gridView);
+
+            var testWindow = Gtk.Window.New();
+            testWindow.SetTransientFor(window);
+            testWindow.SetDefaultSize(480, 240);
+            testWindow.SetChild(scroller);
+
+            var binding = new BindingScope(new ViewContext(services, owner, dispatcher))
+                .BindItems(gridView)
+                .ItemsSource(model)
+                .Selection(ItemSelectionMode.None)
+                .PreserveScroll()
+                .Template<ProbeCardView>()
+                .Connect();
+
+            testWindow.Present();
+            try
+            {
+                await WaitUntilAsync(dispatcher, () =>
+                {
+                    var v = scroller.GetVadjustment();
+                    return v is not null && v.GetUpper() > v.GetPageSize() + 100;
+                });
+                await WaitFramesAsync(dispatcher, 4);
+
+                var vadj = scroller.GetVadjustment()!;
+                // Scroll down to a mid-row offset (not aligned to item boundary)
+                var targetScroll = Math.Min(vadj.GetUpper() - vadj.GetPageSize() - 20, 333.0);
+                vadj.SetValue(targetScroll);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var beforeAppend = vadj.GetValue();
+                var savedBeforeAppend = binding.SaveScrollPosition();
+                Require(savedBeforeAppend.Position > 0 && savedBeforeAppend.AnchorKey is int key0 && key0 > 1,
+                    $"GridView SaveScrollPosition picked stale offscreen anchor pos={savedBeforeAppend.Position}, key={savedBeforeAppend.AnchorKey} at vadj={beforeAppend:F1}.");
+
+                // Tail append via AppendItems
+                var page2 = Enumerable.Range(61, 30)
+                    .Select(i => new ProbeItem(i, $"Item {i:D3}", "G", i))
+                    .ToArray();
+                model.AppendItems(page2);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var afterAppend = vadj.GetValue();
+                Require(Math.Abs(afterAppend - beforeAppend) <= 1.0,
+                    $"GridView AppendItems jumped scroll position from {beforeAppend:F1} to {afterAppend:F1}.");
+
+                // Tail append via SetItems (existing + page3)
+                var all = initial.Concat(page2).Concat(
+                    Enumerable.Range(91, 30).Select(i => new ProbeItem(i, $"Item {i:D3}", "G", i))).ToArray();
+                var beforeSetItems = vadj.GetValue();
+                model.SetItems(all);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var afterSetItems = vadj.GetValue();
+                Require(Math.Abs(afterSetItems - beforeSetItems) <= 1.0,
+                    $"GridView SetItems tail append jumped scroll position from {beforeSetItems:F1} to {afterSetItems:F1}.");
+
+                // Explicit SaveScrollPosition / RestoreScrollPosition restores exact offset when scrolled elsewhere
+                var savedMidRow = binding.SaveScrollPosition();
+                vadj.SetValue(0.0);
+                await WaitFramesAsync(dispatcher, 4);
+                binding.RestoreScrollPosition(savedMidRow);
+                await WaitFramesAsync(dispatcher, 4);
+                Require(Math.Abs(vadj.GetValue() - savedMidRow.VerticalValue) <= 1.0,
+                    $"GridView RestoreScrollPosition did not restore exact offset {savedMidRow.VerticalValue:F1}, got {vadj.GetValue():F1}.");
+
+                // Prepend 15 items (5 rows) above the viewport: anchor item must stay in view and scroll must shift down
+                var beforePrepend = binding.SaveScrollPosition();
+                var prepended = Enumerable.Range(-14, 15)
+                    .Select(i => new ProbeItem(i, $"Pre {i:D3}", "G", i))
+                    .Concat(all)
+                    .ToArray();
+                model.SetItems(prepended);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var afterPrepend = binding.SaveScrollPosition();
+                Require(afterPrepend.VerticalValue > beforePrepend.VerticalValue + 50.0,
+                    $"GridView prepend did not shift scroll down to preserve anchor (before={beforePrepend.VerticalValue:F1}, after={afterPrepend.VerticalValue:F1}).");
+                Require(afterPrepend.Position >= beforePrepend.Position + 12 &&
+                    afterPrepend.Position <= beforePrepend.Position + 18,
+                    $"GridView prepend did not keep anchor near top (beforePos={beforePrepend.Position}, afterPos={afterPrepend.Position}).");
+            }
+            finally
+            {
+                testWindow.Close();
+            }
+        }
+
+        // 2. Scrolled Gtk.ListView: tail append via AppendItems and SetItems + prepend above viewport
+        await using (var owner = new LifetimeScope())
+        {
+            var model = new CollectionModel<ProbeItem, int>(owner, static x => x.Id);
+            var initial = Enumerable.Range(1, 50)
+                .Select(i => new ProbeItem(i, $"Row {i:D3}", "G", i))
+                .ToList();
+            model.SetItems(initial);
+
+            var listView = Gtk.ListView.New(null, null);
+            var scroller = Gtk.ScrolledWindow.New();
+            scroller.SetChild(listView);
+
+            var testWindow = Gtk.Window.New();
+            testWindow.SetTransientFor(window);
+            testWindow.SetDefaultSize(360, 220);
+            testWindow.SetChild(scroller);
+
+            var binding = new BindingScope(new ViewContext(services, owner, dispatcher))
+                .BindItems(listView)
+                .ItemsSource(model)
+                .Selection(ItemSelectionMode.None)
+                .PreserveScroll()
+                .Template<ProbeCardView>()
+                .Connect();
+
+            testWindow.Present();
+            try
+            {
+                await WaitUntilAsync(dispatcher, () =>
+                {
+                    var v = scroller.GetVadjustment();
+                    return v is not null && v.GetUpper() > v.GetPageSize() + 100;
+                });
+                await WaitFramesAsync(dispatcher, 4);
+
+                var vadj = scroller.GetVadjustment()!;
+                var targetScroll = Math.Min(vadj.GetUpper() - vadj.GetPageSize() - 20, 417.0);
+                vadj.SetValue(targetScroll);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var beforeAppend = vadj.GetValue();
+                var savedBeforeAppend = binding.SaveScrollPosition();
+                Require(savedBeforeAppend.Position > 0 && savedBeforeAppend.AnchorKey is int key0 && key0 > 1,
+                    $"ListView SaveScrollPosition picked stale offscreen anchor pos={savedBeforeAppend.Position}, key={savedBeforeAppend.AnchorKey}.");
+
+                // Tail append via AppendItems
+                var page2 = Enumerable.Range(51, 25)
+                    .Select(i => new ProbeItem(i, $"Row {i:D3}", "G", i))
+                    .ToArray();
+                model.AppendItems(page2);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var afterAppend = vadj.GetValue();
+                Require(Math.Abs(afterAppend - beforeAppend) <= 1.0,
+                    $"ListView AppendItems jumped scroll position from {beforeAppend:F1} to {afterAppend:F1}.");
+
+                // Tail append via SetItems
+                var all = initial.Concat(page2).Concat(
+                    Enumerable.Range(76, 25).Select(i => new ProbeItem(i, $"Row {i:D3}", "G", i))).ToArray();
+                var beforeSetItems = vadj.GetValue();
+                model.SetItems(all);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var afterSetItems = vadj.GetValue();
+                Require(Math.Abs(afterSetItems - beforeSetItems) <= 1.0,
+                    $"ListView SetItems tail append jumped scroll position from {beforeSetItems:F1} to {afterSetItems:F1}.");
+
+                // Prepend 10 items above the viewport
+                var beforePrepend = binding.SaveScrollPosition();
+                var prepended = Enumerable.Range(-9, 10)
+                    .Select(i => new ProbeItem(i, $"Pre {i:D3}", "G", i))
+                    .Concat(all)
+                    .ToArray();
+                model.SetItems(prepended);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var afterPrepend = binding.SaveScrollPosition();
+                Require(afterPrepend.VerticalValue > beforePrepend.VerticalValue + 50.0,
+                    $"ListView prepend did not shift scroll down to preserve anchor (before={beforePrepend.VerticalValue:F1}, after={afterPrepend.VerticalValue:F1}).");
+                Require(afterPrepend.Position >= beforePrepend.Position + 9 &&
+                    afterPrepend.Position <= beforePrepend.Position + 11,
+                    $"ListView prepend did not keep anchor near top (beforePos={beforePrepend.Position}, afterPos={afterPrepend.Position}).");
+            }
+            finally
+            {
+                testWindow.Close();
+            }
+        }
+
+        // 3. Scrolled Gtk.ColumnView: tail append must not jump upward, prepend must preserve anchor
+        await using (var owner = new LifetimeScope())
+        {
+            var source = new ObservableCollection<ProbeItem>(
+                Enumerable.Range(1, 50).Select(i => new ProbeItem(i, $"Row {i:D3}", "G", i)));
+
+            var columnView = Gtk.ColumnView.New(null);
+            var scroller = Gtk.ScrolledWindow.New();
+            scroller.SetChild(columnView);
+
+            var testWindow = Gtk.Window.New();
+            testWindow.SetTransientFor(window);
+            testWindow.SetDefaultSize(360, 220);
+            testWindow.SetChild(scroller);
+
+            var binding = new BindingScope(new ViewContext(services, owner, dispatcher))
+                .BindItems(columnView)
+                .ItemsSource(source)
+                .Key(static x => x.Id)
+                .Selection(ItemSelectionMode.None)
+                .PreserveScroll()
+                .TextColumn("Name", static i => i.Name)
+                .Connect();
+
+            testWindow.Present();
+            try
+            {
+                await WaitUntilAsync(dispatcher, () =>
+                {
+                    var v = scroller.GetVadjustment();
+                    return v is not null && v.GetUpper() > v.GetPageSize() + 100;
+                });
+                await WaitFramesAsync(dispatcher, 4);
+
+                var vadj = scroller.GetVadjustment()!;
+                var targetScroll = Math.Min(vadj.GetUpper() - vadj.GetPageSize() - 20, 317.0);
+                vadj.SetValue(targetScroll);
+                await WaitFramesAsync(dispatcher, 5);
+
+                var beforeAppend = vadj.GetValue();
+                var savedBeforeAppend = binding.SaveScrollPosition();
+                Require(savedBeforeAppend.Position > 0 && savedBeforeAppend.AnchorKey is int key0 && key0 > 1,
+                    $"ColumnView SaveScrollPosition picked stale offscreen anchor pos={savedBeforeAppend.Position}, key={savedBeforeAppend.AnchorKey}.");
+
+                for (var i = 51; i <= 75; i++)
+                    source.Add(new ProbeItem(i, $"Row {i:D3}", "G", i));
+                await WaitFramesAsync(dispatcher, 5);
+
+                var afterAppend = vadj.GetValue();
+                Require(Math.Abs(afterAppend - beforeAppend) <= 1.0,
+                    $"ColumnView tail append jumped scroll position from {beforeAppend:F1} to {afterAppend:F1}.");
+
+                var beforePrepend = binding.SaveScrollPosition();
+                for (var i = 0; i < 10; i++)
+                    source.Insert(0, new ProbeItem(-i, $"Pre {-i:D3}", "G", -i));
+                await WaitFramesAsync(dispatcher, 5);
+
+                var afterPrepend = binding.SaveScrollPosition();
+                Require(afterPrepend.VerticalValue > beforePrepend.VerticalValue + 50.0,
+                    $"ColumnView prepend did not shift scroll down to preserve anchor (before={beforePrepend.VerticalValue:F1}, after={afterPrepend.VerticalValue:F1}).");
+            }
+            finally
+            {
+                testWindow.Close();
+            }
         }
     }
 

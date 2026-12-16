@@ -90,7 +90,7 @@ internal interface ICollectionSurfaceAdapter<T> : IDisposable where T : class
         Action<T>? onActivate);
     void ScrollTo(uint position, bool select, bool focus);
     CollectionScrollState CaptureScroll(Func<uint, object?> keyAtPosition);
-    void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode);
+    void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode, bool onlyIfMoved = false);
 }
 
 internal static class SurfaceScrollHelper
@@ -111,7 +111,9 @@ internal static class SurfaceScrollHelper
             return;
         var lower = adjustment.GetLower();
         var max = Math.Max(lower, adjustment.GetUpper() - adjustment.GetPageSize());
-        adjustment.SetValue(Math.Clamp(value, lower, max));
+        var clamped = Math.Clamp(value, lower, max);
+        if (Math.Abs(adjustment.GetValue() - clamped) > 0.01)
+            adjustment.SetValue(clamped);
     }
 
     public static Gtk.ListScrollFlags BuildScrollFlags(bool select, bool focus)
@@ -236,7 +238,7 @@ internal sealed class ListViewSurfaceAdapter<T>(Gtk.ListView listView) : ICollec
             HorizontalAdjustment?.GetValue() ?? 0);
     }
 
-    public void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode)
+    public void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode, bool onlyIfMoved = false)
     {
         if (disposed || presentedModel is null || mode == ScrollPreservation.None)
             return;
@@ -246,8 +248,16 @@ internal sealed class ListViewSurfaceAdapter<T>(Gtk.ListView listView) : ICollec
             var newPos = findKeyPosition(state.AnchorKey);
             if (newPos is { } pos && pos < presentedModel.GetNItems())
             {
-                listView.ScrollTo(pos, Gtk.ListScrollFlags.None, null);
-                return;
+                if (pos == state.Position)
+                {
+                    if (onlyIfMoved)
+                        return;
+                }
+                else
+                {
+                    listView.ScrollTo(pos, Gtk.ListScrollFlags.None, null);
+                    return;
+                }
             }
         }
 
@@ -375,7 +385,7 @@ internal sealed class GridViewSurfaceAdapter<T>(Gtk.GridView gridView) : ICollec
             HorizontalAdjustment?.GetValue() ?? 0);
     }
 
-    public void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode)
+    public void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode, bool onlyIfMoved = false)
     {
         if (disposed || presentedModel is null || mode == ScrollPreservation.None)
             return;
@@ -385,8 +395,16 @@ internal sealed class GridViewSurfaceAdapter<T>(Gtk.GridView gridView) : ICollec
             var newPos = findKeyPosition(state.AnchorKey);
             if (newPos is { } pos && pos < presentedModel.GetNItems())
             {
-                gridView.ScrollTo(pos, Gtk.ListScrollFlags.None, null);
-                return;
+                if (pos == state.Position)
+                {
+                    if (onlyIfMoved)
+                        return;
+                }
+                else
+                {
+                    gridView.ScrollTo(pos, Gtk.ListScrollFlags.None, null);
+                    return;
+                }
             }
         }
 
@@ -553,7 +571,7 @@ internal sealed class ColumnViewSurfaceAdapter<T>(
             HorizontalAdjustment?.GetValue() ?? 0);
     }
 
-    public void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode)
+    public void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode, bool onlyIfMoved = false)
     {
         if (disposed || presentedModel is null || mode == ScrollPreservation.None)
             return;
@@ -563,8 +581,16 @@ internal sealed class ColumnViewSurfaceAdapter<T>(
             var newPos = findKeyPosition(state.AnchorKey);
             if (newPos is { } pos && pos < presentedModel.GetNItems())
             {
-                columnView.ScrollTo(pos, null, Gtk.ListScrollFlags.None, null);
-                return;
+                if (pos == state.Position)
+                {
+                    if (onlyIfMoved)
+                        return;
+                }
+                else
+                {
+                    columnView.ScrollTo(pos, null, Gtk.ListScrollFlags.None, null);
+                    return;
+                }
             }
         }
 
@@ -1117,15 +1143,23 @@ internal sealed class EagerSurfaceAdapter<T> : ICollectionSurfaceAdapter<T> wher
         return new CollectionScrollState(key, anchorPos, vValue, hValue);
     }
 
-    public void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode)
+    public void RestoreScroll(CollectionScrollState state, Func<object, uint?> findKeyPosition, ScrollPreservation mode, bool onlyIfMoved = false)
     {
         if (disposed || mode == ScrollPreservation.None)
             return;
         if (mode == ScrollPreservation.AnchorItem && state.AnchorKey is not null &&
             findKeyPosition(state.AnchorKey) is { } pos && pos < (uint)entries.Count)
         {
-            ScrollTo(pos, select: false, focus: false);
-            return;
+            if (pos == state.Position)
+            {
+                if (onlyIfMoved)
+                    return;
+            }
+            else
+            {
+                ScrollTo(pos, select: false, focus: false);
+                return;
+            }
         }
         SurfaceScrollHelper.RestoreAdjustmentValue(VerticalAdjustment, state.VerticalValue);
         SurfaceScrollHelper.RestoreAdjustmentValue(HorizontalAdjustment, state.HorizontalValue);

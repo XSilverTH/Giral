@@ -639,7 +639,7 @@ public sealed class ItemsBinding<T> : IDisposable, IItemsCollectionContext where
                     var scroll = capturedScroll;
                     capturedScroll = null;
                     if (!disposed && context.Lifetime.IsActive && scroll is not null)
-                        surface.RestoreScroll(scroll, FindPresentedPositionByKey, scrollPreservation);
+                        surface.RestoreScroll(scroll, FindPresentedPositionByKey, scrollPreservation, onlyIfMoved: true);
                 });
             }
             catch
