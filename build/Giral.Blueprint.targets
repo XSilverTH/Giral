@@ -34,8 +34,6 @@
     <GiralBlueprintFile Include="**/*.blp"
                         Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
                         Condition="'@(_GiralUserBlueprintFile)' == ''" />
-    <None Remove="**/*.blp" Condition="'@(_GiralUserBlueprintFile)' == ''" />
-    <None Remove="@(_GiralUserBlueprintFile)" Condition="'@(_GiralUserBlueprintFile)' != ''" />
     <AdditionalFiles Include="**/*.blp"
                      Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**;@(AdditionalFiles)"
                      GiralSourceKind="Blueprint"
@@ -49,8 +47,6 @@
     <GiralLocalizationFile Include="**/*.po;**/*.pot"
                            Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**"
                            Condition="'@(_GiralUserLocalizationFile)' == ''" />
-    <None Remove="**/*.po;**/*.pot" Condition="'@(_GiralUserLocalizationFile)' == ''" />
-    <None Remove="@(_GiralUserLocalizationFile)" Condition="'@(_GiralUserLocalizationFile)' != ''" />
     <AdditionalFiles Include="**/*.po;**/*.pot"
                      Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);$(BaseIntermediateOutputPath)**;$(BaseOutputPath)**;@(AdditionalFiles)"
                      GiralSourceKind="Localization"

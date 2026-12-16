@@ -49,6 +49,7 @@ inspect_dtb() {
     -p:GiralGirCompiler=/nonexistent/g-ir-compiler \
     -p:GiralMsgfmtCompiler=/nonexistent/msgfmt \
     -getItem:Compile \
+    -getItem:None \
     -getItem:AdditionalFiles \
     >"$json_out"
 
@@ -97,6 +98,12 @@ for compile_item in items.get("Compile", []):
     check_forbidden(fp, ident, True)
     lines.append(f"Compile\t{ident}\t{fp}")
 
+for none_item in items.get("None", []):
+    fp = normalize(none_item.get("FullPath", ""))
+    ident = normalize(none_item.get("Identity", ""))
+    check_forbidden(fp, ident, False)
+    lines.append(f"None\t{ident}\t{fp}")
+
 for add_item in items.get("AdditionalFiles", []):
     fp = normalize(add_item.get("FullPath", ""))
     ident = normalize(add_item.get("Identity", ""))
@@ -129,11 +136,18 @@ for i in "${!projects[@]}"; do
     cat "$snap" >&2
     exit 1
   }
+  grep -q $'^None\t.*\.blp\t' "$snap" || {
+    echo "Expected .blp to remain visible in None items before build for ${projects[$i]}" >&2
+    cat "$snap" >&2
+    exit 1
+  }
 done
 
 grep -q $'^AdditionalFiles\tLocales/en\.po\t.*\tkind=Localization\t' "$work/snapshots/before_2.txt"
+grep -q $'^None\tLocales/en\.po\t' "$work/snapshots/before_2.txt"
 grep -q $'^AdditionalFiles\tLocales/ja\.po\t.*\tkind=Localization\t' "$work/snapshots/before_2.txt"
 grep -q $'^AdditionalFiles\tLocales/en\.po\t.*\tkind=Localization\t' "$work/snapshots/before_3.txt"
+grep -q $'^None\tLocales/en\.po\t' "$work/snapshots/before_3.txt"
 
 # Full build leaves AdditionalFiles identical and adds only NativeSubclasses.g.cs where native subclasses exist.
 dotnet build "$repo/Giral.slnx" --no-restore >/dev/null
@@ -290,8 +304,8 @@ custom_snap="$work/snapshots/custom_meta.txt"
 inspect_dtb "$custom_proj_dir/Giral.CustomMetaCheck.csproj" "$custom_snap"
 grep -q $'^AdditionalFiles\tExternal/ExtView\.blp\t.*\tkind=Blueprint\tlogical=\tlink=UI/ExtView\.blp$' "$custom_snap"
 grep -q $'^AdditionalFiles\tExternal/source\.po\t.*\tkind=Localization\tlogical=\tlink=Strings/en\.po$' "$custom_snap"
-if grep -q "Ignored\.blp" "$custom_snap"; then
-  echo "Default glob unexpectedly included Ignored.blp when explicit GiralBlueprintFile was specified" >&2
+if grep -q $'^AdditionalFiles\tIgnored\.blp\t' "$custom_snap"; then
+  echo "Default glob unexpectedly included Ignored.blp in AdditionalFiles when explicit GiralBlueprintFile was specified" >&2
   cat "$custom_snap" >&2
   exit 1
 fi
