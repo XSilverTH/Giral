@@ -49,7 +49,7 @@ Read the first tool or Giral diagnostic before fixing downstream missing-member 
 
 | Symptom | What to check |
 | --- | --- |
-| Package restore can't find the preview | Compare the generated project version with the local feed. Installing `Giral.Templates` doesn't configure restore. See [local setup](getting-started.md#create-a-local-package-feed). |
+| Package restore can't find the preview | Check that NuGet.org is enabled and the project references the [alpha version](getting-started.md#create-the-app). Installing `Giral.Templates` doesn't configure restore. |
 | `GIRAL002` or a Blueprint compiler error | Check the reported `.blp` path, syntax, namespace versions, native tools and imported typelibs. |
 | Missing widget member | Match the view class to the file, give the object an ID, check Pascal-case collisions and use `Root` for the selected root itself. |
 | `GIRAL006` | Check the signal owner ID, handler name, sender/peer order and return type. See [signals](views.md#connect-signals). |

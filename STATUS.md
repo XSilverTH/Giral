@@ -23,7 +23,7 @@ Run these commands from the repository root with the [build prerequisites](docs/
 | `bash tests/localization-smoke.sh` | Catalog compilation, source fallbacks, validation and NativeAOT localization |
 | `bash tests/package-smoke.sh` | An isolated consumer of local packages, published with and without NativeAOT |
 
-The package smoke script also accepts a directory of prepacked packages. It exercises a consumer fixture, not `dotnet new`. To check the templates, follow the [local feed instructions](docs/getting-started.md#create-a-local-package-feed) outside the checkout.
+To check release packages, pack `src/Giral`, `src/Giral.Adwaita` and `templates/Giral.Templates.csproj` with `dotnet pack -c Release -o "$feed"` into the same empty directory. Run `bash tests/package-smoke.sh "$feed"` for the consumer and `bash tests/template-smoke.sh "$feed"` for `dotnet new`.
 
 ### Managed desktop scenarios
 

@@ -15,47 +15,18 @@ g-ir-compiler --version
 
 The Blueprint compiler translates `.blp` files into GtkBuilder UI. GLib packages the UI and assets. `g-ir-compiler` builds typelibs for projects that export native types. For translations, install GNU gettext (`msgfmt`) too. See [Build and tooling](build.md) for the reference versions and tool overrides.
 
-## Create a local package feed
+## Create the app
 
-These instructions use the preview packages built from a checkout of Giral. Run the commands in one shell so the absolute feed path remains available after you change directories.
-
-```sh
-git clone https://github.com/XSilverTH/Giral.git
-cd Giral
-feed="$PWD/artifacts/feed"
-version=0.1.0-alpha.9
-mkdir -p "$feed"
-dotnet pack src/Giral -o "$feed" -p:PackageVersion="$version"
-dotnet pack src/Giral.Adwaita -o "$feed" -p:PackageVersion="$version"
-dotnet pack templates/Giral.Templates.csproj -o "$feed" -p:PackageVersion="$version"
-dotnet new install "$feed/Giral.Templates.$version.nupkg"
-```
-
-Installing the templates teaches `dotnet new` how to create files. It doesn't register the feed for package restore. Create the application **outside the Giral checkout** so it doesn't inherit the repository's build settings:
+Install the alpha templates from NuGet.org and create a GTK project outside the Giral checkout:
 
 ```sh
-cd ..
+dotnet new install Giral.Templates@0.1.0-alpha.9
 dotnet new giral-gtk -n ClickCounter --applicationId org.example.ClickCounter
 cd ClickCounter
+dotnet run
 ```
 
-Open `ClickCounter.csproj`. Set the `GiralVersion` property to the version you packed, even if the template supplied an older default. The relevant lines should read:
-
-```xml
-<GiralVersion Condition="'$(GiralVersion)' == ''">0.1.0-alpha.9</GiralVersion>
-```
-
-Create a project-local NuGet configuration. The standard configuration includes NuGet.org for Gir.Core and other dependencies; add the directory containing the Giral packages alongside it.
-
-```sh
-dotnet new nugetconfig
-dotnet nuget add source "$feed" --name GiralLocal --configfile nuget.config
-dotnet restore
-```
-
-The feed path is local to your machine. If you share this project, give other developers a way to populate the feed rather than committing your absolute path.
-
-Replace the starter files below **before the first build**. Blueprint 0.22.2 rejects the GTK template's closing `};` after the anonymous label. The counter uses named widgets and standard child declarations instead.
+Close the starter window before editing the files.
 
 ## Give the label an ID and connect the button
 
@@ -115,10 +86,10 @@ Three names connect the files. `MainWindow` selects `MainWindow.blp` by conventi
 
 ## Choose a different starting point
 
-- **Libadwaita:** use `dotnet new giral-adwaita -n Notes --applicationId org.example.Notes` instead of `giral-gtk`. Repeat the version and feed setup in `Notes`. Keep the template's `Giral.Adwaita` import, `AdwaitaApplication.CreateBuilder` call and `Window<Adw.ApplicationWindow>` base. Copy the counter field and method into that class. In the counter Blueprint add `using Adw 1;`, change `Gtk.Window` to `Adw.ApplicationWindow` and put the box in `content:`, not `child:`.
-- **Existing .NET 10 executable:** configure the feed and add `dotnet add package Giral --version 0.1.0-alpha.9` or the corresponding `Giral.Adwaita` package. Enable implicit usings and nullable reference types as in the templates. Add the two files above in place of your sample entry point and UI. Keep only one application entry point.
+- **Libadwaita:** use `dotnet new giral-adwaita -n Notes --applicationId org.example.Notes` instead of `giral-gtk`. Keep the template's `Giral.Adwaita` import, `AdwaitaApplication.CreateBuilder` call and `Window<Adw.ApplicationWindow>` base. Copy the counter field and method into that class. In the counter Blueprint add `using Adw 1;`, change `Gtk.Window` to `Adw.ApplicationWindow` and put the box in `content:`, not `child:`.
+- **Existing .NET 10 executable:** run `dotnet add package Giral --version 0.1.0-alpha.9` or add the corresponding `Giral.Adwaita` package. Enable implicit usings and nullable reference types as in the templates. Add the two files above in place of your sample entry point and UI. Keep only one application entry point.
 - **Another view:** run `dotnet new giral-view -n DetailsView` inside the app project. Creating the files doesn't display the view. [Mount it in a parent](views.md) or [navigate to it](hosting.md#navigation).
 
-If restore can't find `Giral`, compare the version in the generated project with the filenames in the feed and run `dotnet nuget list source` from the app directory. If restore succeeds but the UI won't compile, start with the [build diagnostics](build.md#diagnose-a-build-failure).
+If restore can't find `Giral`, run `dotnet nuget list source` from the app directory and check that NuGet.org is enabled. If restore succeeds but the UI won't compile, start with the [build diagnostics](build.md#diagnose-a-build-failure).
 
 [Back to Giral](../README.md)

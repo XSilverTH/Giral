@@ -1,0 +1,47 @@
+name: Publish NuGet alpha
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Alpha version without the v prefix
+        required: true
+        type: string
+      digest:
+        description: SHA-256 of the release SHA256SUMS file
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency: nuget-publish
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: nuget
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Verify the tested release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]]
+          [[ $DIGEST =~ ^[0-9a-f]{64}$ ]]
+          gh release download "v$VERSION" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -p "*.$VERSION.nupkg"
+          echo "$DIGEST  SHA256SUMS" | sha256sum -c -
+          sha256sum Giral{,.Adwaita,.Templates}."$VERSION".nupkg | diff - SHA256SUMS
+      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Push libraries before templates
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          for package in Giral{,.Adwaita,.Templates}."$VERSION".nupkg; do
+            dotnet nuget push "$package" --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
+          done

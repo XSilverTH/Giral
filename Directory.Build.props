@@ -9,6 +9,11 @@
     <VersionPrefix>0.1.0</VersionPrefix>
     <VersionSuffix>alpha.9</VersionSuffix>
     <Authors>Giral Contributors</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/XSilverTH/Giral</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/XSilverTH/Giral.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>gtk4;libadwaita;blueprint;gircore;linux;nativeaot</PackageTags>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <Import Project="$(MSBuildThisFileDirectory)build/Giral.Blueprint.props" />

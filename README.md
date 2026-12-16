@@ -4,7 +4,15 @@ Giral is a C# framework for building native GTK 4 applications with .NET 10. You
 
 **[Build your first window](https://github.com/XSilverTH/Giral/blob/main/docs/getting-started.md)** · [Browse the gallery](https://github.com/XSilverTH/Giral/tree/main/samples/Giral.Gallery) · [Preview status](https://github.com/XSilverTH/Giral/blob/main/STATUS.md)
 
-This is an experimental Linux x64 preview. The setup guide builds a local NuGet feed from source. Use `Giral` for GTK, `Giral.Adwaita` for Libadwaita and `Giral.Templates` for `dotnet new`. The native GTK libraries and Blueprint build tools are separate from the NuGet packages.
+This is an experimental Linux x64 alpha. APIs may change. Install the [native prerequisites](https://github.com/XSilverTH/Giral/blob/main/docs/build.md#development-environment) first, then create a GTK app:
+
+```sh
+dotnet new install Giral.Templates@0.1.0-alpha.9
+dotnet new giral-gtk -n Hello
+dotnet run --project Hello
+```
+
+For Libadwaita, use `giral-adwaita` instead. Existing apps can reference [Giral](https://www.nuget.org/packages/Giral) or [Giral.Adwaita](https://www.nuget.org/packages/Giral.Adwaita) directly.
 
 ## From a button to a C# method
 
