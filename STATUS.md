@@ -1,61 +1,87 @@
-# Giral implementation status
+# Preview status and verification
 
-A feature is complete only when its public API runs in a consumer and its relevant checks pass. The Linux x64 development stack is .NET 10, Gir.Core 0.8.1, GTK 4.24.2, Libadwaita 1.10.0, GLib 2.90.2, and Blueprint 0.22.2. These versions do not imply compatibility with other configurations.
+Giral is an experimental Linux x64 preview. The [development stack](docs/build.md#development-environment) describes the versions used by the project. It isn't a support matrix. For instructions to build your own app, start with the [counter tutorial](docs/getting-started.md).
 
-## Ownership and build decisions
+## Support boundaries
 
-- Gio owns the process and main loop. The managed host owns its hold, its DI scopes, its dispatcher and the logical window lifetime. Request managed shutdown instead of calling native `Quit()`; the native call bypasses holds. GLib 2.80 introduced `ApplicationCommandLine.Done()`, needed by the confirmed Gir.Core 0.8.1 forwarding path.
-- Keep Libadwaita in a separate integration assembly. Native GTK widgets are the UI surface. A DI-created managed view is a controller, not a GType subclass; a hosted window already owns GTK close/destroy, and DI disposes the controller.
-- The UI thread owns GTK and iterates the global-default GLib context. An idle source provides managed dispatch; `g_main_context_invoke()` can otherwise invoke synchronously. Admission for new work is distinct from continuations during teardown.
-- **API layering:** Level 1 (ordinary application code) favors conventions and builder/fluent helpers (`<GiralBlueprint>` defaulting on, `<GiralNativeNamespace>`, `[Component]`, `[ComponentProperty]` kebab-case defaults, class-level `[ProjectModel]`, `[TemplateFactory]`, `ApplicationBuilder.UseMetadata`/`UseLocalization`/`UseCss`/`UseIconPath`, `ActionScope.Add(..., shortcut: ...)`, `AddToggle(name, source, s => s.Prop)`, `Async.Command<T>`, `Bind(host)`, `BindMenu(button).From(...).Populate(...)`, `TextColumn(...)`, `OpenWindow<T>()`, `CreateNavigation`/`CreateSelector`/`CreateToasts`/`CreateDialogs`, `NavigationRoute.For<...>`, `OnItemInitialized`, and constructor-injected contextual dependencies via `ViewContext.With<T>()`). Level 2 (`Binding.Connect`, `BindingEndpoint<T>`, explicit `ActionParameter<T>`, `Shortcuts.SetPlayback`, `ChildViewHost`, explicit `NavigationRoute` factories, `FeatureScope.Create`) and Level 3 internal machinery remain decoupled and overrideable.
-- Gir.Core shares wrapper identities. Remove/destroy through the GTK owner, not by disposing every wrapper. Its signal cache can retain disconnected delegates; generated relays need independently clearable targets. `LifetimeScope` distinguishes synchronous retirement (`Retire` / `OnRetire`) from post-drain resource release (`OnRelease` / `OnReleaseAsync` / `DisposeAsync`), and hosts supervise retiring scopes under their surviving owner until cleanup finishes. Binding and activation are replaceable child lifetimes of the view, not aliases for mapping, visibility, or parenting.
-- Use the official Blueprint compiler and one final C# compilation per project. MSBuild owns native processes and artifacts; Roslyn generators are peers. Early semantic reading of declarations and references must not depend on the final assembly or another generator's same-compilation output. Treat the declaration-to-typelib path as an early verification risk. Tooling typelibs are not native runtime libraries.
-- Use an explicitly identified assembly for resources, including templates. Gir.Core 0.8.1's stock template loader using `Assembly.GetCallingAssembly()` was reported to fail under NativeAOT. Keep Gir.Core private and ABI-sensitive hooks behind a single compatibility boundary.
-- Use native list virtualization. Start with `Gio.ListStore` and `Gtk.SignalListItemFactory`; native rows represent occurrences, not just CLR references. Consider a custom `GListModel` only when measurements justify its extra ownership and ABI surface.
-- Prior projects and all seven experiments are read-only evidence, not code dependencies. SilverScreen demonstrates demand for framework-owned view wiring, navigation and presentation, not the application architecture to reproduce.
-- The Blueprint build and view generator consume separate XML outputs: GtkBuilder loads the compiled markup from an assembly GResource; Roslyn reads the equivalent XML plus source/resource identity. IDs assigned to anonymous top-level objects are internal. Views remain DI-owned controllers, separate from future native subclass and composite template support.
+- **Native binding:** the gallery projects a managed model into Blueprint and binds an entry and a label. Nested native projections and cross-project typedef exports for native `bind` remain open. Use [managed bindings](docs/bindings.md) for nested paths, multiple inputs and asynchronous values.
+- **Native callbacks:** generated signal wiring and component template handlers cover specific signatures. General GtkBuilder CScope callbacks for templates and computed expressions aren't implemented.
+- **Ownership:** GTK owns the widget tree. Dispose managed scopes and tracked work without disposing borrowed wrappers. Don't assume late DI disposal callbacks run on the GTK thread.
+- **NativeAOT:** test the published binary. The Gir.Core 0.8.1 template-loading path that relies on `Assembly.GetCallingAssembly()` has a reported NativeAOT failure. Don't infer that an arbitrary native loading path works from a successful Giral gallery run.
+- **Desktop integration:** isolated checks cover picker configuration and cancellation, not live portal selection or external URI launches. Verify both on your target desktop.
+- **Tooling:** generated typelibs describe types to tools, not runtime libraries. Giral doesn't ship Blueprint editor completion or hot reload.
+
+## Choose a check
+
+Run these commands from the repository root with the [build prerequisites](docs/build.md). The GTK smoke scripts use `dbus-run-session`, `gtk4-broadwayd` and `timeout`. Use the check that covers the behavior you changed. The descriptions below identify coverage, not the result of a run on your machine.
+
+| Command | What it exercises |
+| --- | --- |
+| `bash tests/blueprint-smoke.sh` | Compiler diagnostics, paths with spaces, incremental rebuilds, file additions, renames and removal, clean and asset preservation |
+| `bash tests/ide-smoke.sh` | Design-time input stability, live Blueprint, gettext and C# generation, parser parity and editor metadata |
+| `bash tests/generator-interop-smoke.sh` | Coexistence with Tmds.DBus.Generator, XML input isolation and incremental builds |
+| `bash tests/localization-smoke.sh` | Catalog compilation, source fallbacks, validation and NativeAOT localization |
+| `bash tests/package-smoke.sh` | An isolated consumer of local packages, published with and without NativeAOT |
+
+The package smoke script also accepts a directory of prepacked packages. It exercises a consumer fixture, not `dotnet new`. To check the templates, follow the [local feed instructions](docs/getting-started.md#create-a-local-package-feed) outside the checkout.
+
+### Managed desktop scenarios
+
+Build the executables before passing their paths to the scripts:
+
+```sh
+dotnet build samples/Giral.Gallery
+dotnet build samples/Giral.Hello
+bash tests/hosting-smoke.sh \
+  samples/Giral.Gallery/bin/Debug/net10.0/Giral.Gallery \
+  samples/Giral.Hello/bin/Debug/net10.0/Giral.Hello
+
+dotnet build tests/Giral.ErrorTests
+bash tests/error-smoke.sh tests/Giral.ErrorTests/bin/Debug/net10.0/Giral.ErrorTests
+
+dotnet build tests/Giral.MvvmTests
+bash tests/mvvm-smoke.sh tests/Giral.MvvmTests/bin/Debug/net10.0/Giral.MvvmTests
+```
+
+The hosting scenarios exercise GTK and Adwaita windows, activation, remote command status, window scopes, dispatch, cancellation and draining. The gallery is also a consumer of generated signals, native projection, model replacement, commands, navigation, composition, recycled rows and desktop services. Inspect the [gallery](samples/Giral.Gallery) for the scenario closest to your app.
+
+The error suite covers startup and command failures, async callbacks, native boundaries, logging and continued teardown after errors. The MVVM suite covers operation policies, cancellation, timers, commands, menus, parameter checks and keyboard editing guards.
+
+### Published Linux x64 scenarios
+
+Use the same scripts with the published binaries to exercise runtime behavior after NativeAOT compilation:
+
+```sh
+dotnet publish samples/Giral.Gallery -c Release -r linux-x64 -p:PublishAot=true
+bash tests/hosting-smoke.sh samples/Giral.Gallery/bin/Release/net10.0/linux-x64/publish/Giral.Gallery
+
+dotnet publish tests/Giral.ErrorTests -c Release -r linux-x64 -p:PublishAot=true
+bash tests/error-smoke.sh tests/Giral.ErrorTests/bin/Release/net10.0/linux-x64/publish/Giral.ErrorTests
+
+dotnet publish tests/Giral.MvvmTests -c Release -r linux-x64 -p:PublishAot=true
+bash tests/mvvm-smoke.sh tests/Giral.MvvmTests/bin/Release/net10.0/linux-x64/publish/Giral.MvvmTests
+```
 
 ## Delivery checklist
 
-Each line names a deliverable surface; unmarked work is not claimed. The gallery is the consumer throughout. Add targeted build, diagnostics, native ownership and NativeAOT checks with the relevant increment.
+This tracks project sign-off, not whether an API exists. A scenario can have coverage while the broader area remains open.
 
-`tests/hosting-smoke.sh` exercises real GTK/Adwaita windows, local and remote command status, repeat activation, independent window scopes, async disposal, UI-thread dispatch from a worker, queued cancellation, awaited exceptions, and unified subsystem error policies. `tests/error-smoke.sh` verifies startup failures, expected startup cancellation, local and remote command failures under `Continue` and `StopOnUnhandledErrors` policies, async signal/action/dispatcher/scheduler/binding failures, native component/closure/projection trampolines with and without an application context, teardown cleanup continuation, deduplicated multi-layer reports, throwing error handlers, and `ILoggerFactory` integration. Both Gallery and ErrorTests run managed and Linux x64 NativeAOT. Desktop portal file access is not part of this test.
+- [x] Repository and gallery baseline
+- [x] Managed binding
+- [x] Composition
+- [x] Actions
+- [x] Collections and collection surfaces
+- [x] Contextual dependency injection
+- [ ] Application lifecycle
+- [ ] Build pipeline and build changes
+- [ ] Views and signals
+- [ ] Lifetimes and threading
+- [ ] Native interop and projection
+- [ ] Scoped operations
+- [ ] Navigation
+- [ ] Desktop integrations
+- [ ] Developer experience
+- [ ] Gallery scenarios
+- [ ] Release checks
 
-`tests/blueprint-smoke.sh` verifies the compiler and generator diagnostics, builds in a path containing spaces, stable incremental outputs, added/renamed/removed inputs, cached design-time metadata, and source asset preservation through clean. Both sample apps load their own compiled Blueprint GResources. The Gallery smoke also checks the typed label updated in `OnInitialized`.
-
-The Gallery signal smoke covers native button activation, ordinary and after-handler ordering, typed sender and connect-object identity (both swapped and non-swapped), a scoped async handler, detailed property notifications, and the synchronous close result. The same smoke checks independent child cancellation, parent gating, early release collectibility, and task draining. Native templates and computed-expression CScope callbacks are not implemented.
-
-The Gallery builds a strict typelib from ordinary CLR declarations and exercises native entry-to-model-to-label binding, the fluent managed binding API (`Bind(widget, w => w.Prop).From(vm => ...)` without explicit dispatcher or lifetime plumbing), two-way bindings (including conversion, formatting, validation with error styling/messages, normalizing setters, and conflict resolution), nested paths with broken-segment fallback and background-thread updates, multi-value lambdas and combinators, explicit update triggers, `[ComponentProperty]` widget bindings, async values with pending/fallback/undelivered release, `DropDown`/`ComboRow`/`ItemSelection<T>` typed enum and item selection bindings, immutable record presentation state (`PlayerView`), a preferences form (`PreferencesView`), and replacing the model under the same native window (`MainWindow` and `InspectorCardView`). Low-level `Binding.Connect`, `BindingEndpoint<T>`, and `AsyncBinding.Connect` remain covered as the underlying extension primitives. The tooling typelib is not a runtime introspection library. Nested native projections and cross-project typedef exports remain open for native Blueprint `bind`.
-
-The Gallery's async preview uses the latest source value and releases superseded results. Smoke checks cover latest-wins, exclusive, sequential, concurrent, owner cancellation and drain, GLib timers/idle, debounce/throttle, declarative `[Action]` / `ICommand` / `[RelayCommand]` / `Async.Command<T>` registration (`tests/mvvm-smoke.sh` under both JIT and NativeAOT), honest parameterized `CanExecute` (no `CanExecute(default(T))`), native GVariant validation and typed `ActionParameter.For<T>()` codecs, target-specific `Gtk.Actionable` sensitivity bindings, command and ViewModel replacement, recycled item-local commands, static Blueprint menus and dynamic `NativeMenu` / `BindMenu` / `BindMenuItems`, stateful toggles (`AddToggle(name, source, s => s.Prop)`) and two-way state sync, `app.*` / `win.*` / `view.*` / `item.*` scopes, action-attached shortcuts (`shortcut:`), active-view shortcuts, runtime shortcut remapping, and editing-safe focus guards for `Gtk.Entry` / `Gtk.TextView`. The host retires its controller on the GTK context before invoking Microsoft DI's async scope disposal, whose later service callbacks are not guaranteed UI-affine.
-
-The Gallery presents a native `Gtk.ListView` over 2,400 managed records using a Blueprint-backed item view (`RecordCard`) connected via `BindItems(...)`, alongside a 3,000-item `MediaBrowserView` (`Gtk.GridView` + `MediaCardView`, async `Owned` previews, reactive filtering/sorting, `MultiItemSelection<T>`, non-virtualized `Adw.WrapBox` tag chips, `IncrementalLoading`, and per-item actions), `ColumnTableHost` (`Gtk.ColumnView` `.TextColumn(...)`, column templates, and column sorting), and `DeclarativeListHost` (standard Blueprint `factory: GalleryModels.RecordCardFactory {};` via `[TemplateFactory]`). `CollectionModel` keeps distinct native row identities for duplicate keys and updates keyed snapshot occurrences in place. Item views separate permanent `Lifetime` from replaceable `BindingLifetime` across setup/bind/unbind/teardown and support `OnItemInitialized(ItemContext)`. `ItemSelection<T>`, `MultiItemSelection<T>`, `ItemContext`, native filter/sort models, `AllowReorder`/`Move`, `PreserveScroll`/`SaveScrollPosition`/`RestoreScrollPosition`, incremental loading, and eager containers (`Gtk.Box`, `Gtk.ListBox`, `Gtk.FlowBox`, `Adw.PreferencesGroup`, `Adw.WrapBox`) are all verified in real GTK and NativeAOT smoke checks, including virtualization/recycling metrics, stale async cancellation, and GC collectibility of removed items and retired views.
-
-The Gallery imports its reusable badge and cross-assembly composable `RemoteStatusPanel` (plus `NativeHostCard` embedding `RemoteStatusPanel` inside a native `[Component]` template) from `Giral.Controls` through standard Blueprint. Project references export strict tooling typelibs; the UI exercises component inheritance, a native construct property, an inherited custom signal, and computed expressions inside and outside the template. Both native and managed construction populate typed children. Declarative `[View(Composable = true)]` views generate lightweight native `ViewHost` (`Gtk.Widget` + `Gtk.BinLayout`) proxies with automatic mounting, activation/deactivation propagation, lazy loading (`lazy: true` + `LoadAsync`), imperative replacement (`ShowAsync`), and failure cleanup. `ShowcaseWindow` composes its showcase panels declaratively in Blueprint under an `IFeatureScope`, and `DualWorkspaceView` instantiates two isolated `PlayerWorkspaceView` feature scopes sharing window/app services while keeping per-feature `WorkspaceSession` state isolated across nested, anonymous, lazy, replaced, template-embedded, and cross-assembly children. `ChildViewHost` remains available as the imperative `Gtk.Box` escape hatch sharing `ManagedViewSlot`.
-
-Typed routes support DI-backed `NavigationRoute.For<...>`, `PushAsync<TView, ...>`, `PushTransientAsync`, `PopToRootAsync`, `ReplaceRootAsync`, `ClearCacheAsync`, contextual parameter and rebindable `NavigationTicket<TResult>` constructor injection, results, asynchronous guards, native back navigation, retained history, state restoration after recreation, and bounded LRU caches (`NavigationOptions.DestinationCacheLimit`) keyed by stable destination identity and parameter. `DestinationSelector` (`Register<TView, TParameter>`) handles sibling pages with `Adw.ViewStack` icons, switcher visibility, badges, and attention indicators without adding history entries. Both `NavigationController` and `DestinationSelector` implement `INotifyPropertyChanged` for committed navigation state. Managed Libadwaita dialogs (`Adw.Dialog` and `Adw.PreferencesDialog`) are hosted via `PresentDialog` / `ShowDialogAsync` with DI scopes, `IFeatureScope`, `DialogTicket<TResult>`, close-veto handling, and async drain cleanup. Widget extension helpers (`CreateNavigation`, `CreateSelector`, `CreateDialogs`, `CreateToasts`, `PresentDialog`, `ShowDialogAsync`, `PresentShortcutsDialog`) eliminate explicit host wrapper boilerplate. GTK smoke drives the Gallery's Details and Back controls and covers `Gtk.Stack`, `Adw.NavigationView`, `Adw.ViewStack`, `Adw.TabView`, managed preferences/result dialogs, and `Adw.ShortcutsDialog`. Window-owned feature state is lazy, inherited, and disposed after its cancellable work drains.
-
-The Gallery uses async primary startup and shutdown, scoped resource CSS, window metadata, and a native Desktop menu. Smoke tests exercise typed Adwaita responses, managed `Adw.Dialog`/`Adw.PreferencesDialog` lifecycle, dismissal/cancellation, declarative/native `Toasts` configuration and callback detachment, appearance events, configurable GTK window-state restoration (`WindowStateOptions.WithoutFullscreen`), configurable `FilePicker` (`FileOpenOptions`, `FileSaveOptions`, `FolderPickerOptions`, `FileFilterSpec`), and clipboard round trips on isolated Broadway. GTK file and folder dialogs and URI launches use native cancellable APIs; smoke covers option configuration and pre-cancellation, not a live portal selection or an external launch.
-
-- [x] Repository and Gallery: centrally versioned .NET 10 solution, GTK and optional Adwaita builder startup, Adw gallery and separate GTK-only example.
-- [ ] Application lifecycle: metadata/ID, initialization, resources, GTypes, CSS/icons, single instance, forwarded commands and statuses, repeated activation, multiple independently scoped windows, async startup/shutdown, exception reporting, native escape hatch.
-- [ ] Build pipeline: discovery and overrides, early C# contract extraction, GType declarations, matching GIR/typelibs, official Blueprint compilation, generator inputs, resources and assets, parallel peer generators, and project-reference metadata.
-- [ ] Build changes: clean, incremental, add/remove/rename, paths with spaces, parallel projects, configurations and RIDs, design-time build, multiple resource assemblies, package consumption.
-- [ ] Views: generated typed root, PascalCase widget and auxiliary members, DI and ViewModels, registration, post-wiring initialization, declared bindings/signals, child ownership.
-- [ ] Signals: parameterless, typed sender/payload, synchronous result, detail, ordering/after, multiple handlers, connect object/swapped, async void-signal adaptation, ABI diagnostics, clearable relays, native CScope for templates and computed expressions.
-- [ ] Lifetime: app/window/feature/view, independent binding and activation, explicit detach/reparent/release, callback gates, subscriptions, native leases, commands, tasks, scheduling and DI cleanup.
-- [ ] Threading: UI access checks, posting, awaiting, cancellation, error propagation, shutdown admission/drain, coalesced state and lossless event delivery.
-- [ ] Native interop: GType/property/signal registration, GValue and native instance state, callback dispatch, template initialization, native/managed construction and disposal, wrapper identity, floating-reference normalization and exceptions.
-- [ ] Native projection: ordinary CLR/Toolkit ViewModels, typed name and property generation, conversions, replacement, nested/immutable state, stale rejection, UI notification, diagnostics.
-- [x] Managed binding: one-way, two-way, one-time, write-back, typed paths, conversion, formatting, multi-value, null/fallback, validation, selection, triggers, custom targets, reentrancy, async values.
-- [x] Composition: native templates and typed children, custom properties/signals/bindings, cross-assembly instances and inheritance, declarative DI-created managed children, lazy/nested contexts, ownership transfer.
-- [ ] Scoped operations: latest/exclusive/sequential/concurrent, debouncing/throttling, cancellation and stale results, result ownership and UI delivery; delayed/repeating/idle/frame work.
-- [x] Actions: app/window/view/component/item scopes, ICommand and async policies, enabled/state/parameters/cancellation, static/dynamic menus, scoped/remappable shortcuts and editing-safe behavior.
-- [x] Collections: observable and immutable sources, replacement, all deltas, batched keyed reconciliation, duplicate identities, selection/position, filtering/sorting, setup/bind/unbind/teardown, recycled async work and commands, pagination, scroll preservation, reordering.
-- [x] Collection surfaces: GTK ListView, GridView, ColumnView, Box, ListBox, FlowBox, Adwaita PreferencesGroup and WrapBox.
-- [x] Contextual DI: explicit/generated activation, inherited window/feature context, lazy feature and shared state, independent window scopes.
-- [ ] Navigation: typed parameters/results, GTK Stack, Adwaita NavigationView/ViewStack/TabView and modal flows; nested hosts, native back/history, recreate/retain/cache and independent state, guards/cancellation/restoration, optional scroll/focus/selection.
-- [ ] Desktop: dialogs/results, file/folder pickers, toast, clipboard, URI, appearance, window state, metadata/resources/CSS/icons/localization and scoped presentation/logging/errors.
-- [ ] Developer experience: source diagnostics, typed design-time IntelliSense, project/item templates, Blueprint metadata and navigation, binding/lifetime/interop inspection, CSS and compatible UI reload.
-- [ ] Gallery scenarios: base binding, forms/validation, immutable and nested models, native/managed composition, DI, actions/menus, thousands of virtualized items, reconciliation, async/recycling/pagination, navigation/state, desktop services, multiple windows, contextual state, frequent updates, timers/shortcuts and shutdown.
-- [ ] Release checks: valid and invalid generators, real GTK integration, managed/native collectibility, subscription counts, stale work, cancellation, repetition and thread affinity, clean/incremental builds, executed NativeAOT and fresh NuGet consumer.
+[Back to Giral](README.md)
