@@ -10,7 +10,7 @@ for tool in dotnet dbus-run-session gtk4-broadwayd timeout; do
   command -v "$tool" >/dev/null || { echo "missing required command: $tool" >&2; exit 2; }
 done
 
-version=${GiralTestPackageVersion:-0.1.0-alpha.6}
+version=${GiralTestPackageVersion:-0.1.0-alpha.9}
 work=$(mktemp -d "${TMPDIR:-/tmp}/giral package smoke.XXXXXX")
 nuget_cache=$(mktemp -d "${TMPDIR:-/tmp}/giral-nuget-cache.XXXXXX")
 chmod 700 "$work" "$nuget_cache"
