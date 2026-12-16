@@ -4,6 +4,6 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <GiralTestPackageVersion Condition="'$(GiralTestPackageVersion)' == ''">0.1.0-alpha.9</GiralTestPackageVersion>
+    <GiralTestPackageVersion Condition="'$(GiralTestPackageVersion)' == ''">0.1.0-alpha.10</GiralTestPackageVersion>
   </PropertyGroup>
 </Project>

@@ -7,7 +7,7 @@ Giral is a C# framework for building native GTK 4 applications with .NET 10. You
 This is an experimental Linux x64 alpha. APIs may change. Install the [native prerequisites](https://github.com/XSilverTH/Giral/blob/main/docs/build.md#development-environment) first, then create a GTK app:
 
 ```sh
-dotnet new install Giral.Templates@0.1.0-alpha.9
+dotnet new install Giral.Templates@0.1.0-alpha.10
 dotnet new giral-gtk -n Hello
 dotnet run --project Hello
 ```
