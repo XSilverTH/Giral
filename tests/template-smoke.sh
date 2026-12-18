@@ -8,7 +8,7 @@ if (( $# != 1 )); then
 fi
 command -v dotnet >/dev/null || { echo "missing required command: dotnet" >&2; exit 2; }
 packages=$(realpath -- "$1")
-version=0.1.0-alpha.10
+version=0.1.0-alpha.11
 for id in Giral.Templates Giral Giral.Adwaita; do
   [[ -f "$packages/$id.$version.nupkg" ]] || { echo "missing $id.$version.nupkg in $packages" >&2; exit 1; }
 done

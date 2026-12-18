@@ -20,7 +20,7 @@ The Blueprint compiler translates `.blp` files into GtkBuilder UI. GLib packages
 Install the alpha templates from NuGet.org and create a GTK project outside the Giral checkout:
 
 ```sh
-dotnet new install Giral.Templates@0.1.0-alpha.10
+dotnet new install Giral.Templates@0.1.0-alpha.11
 dotnet new giral-gtk -n ClickCounter --applicationId org.example.ClickCounter
 cd ClickCounter
 dotnet run
@@ -87,7 +87,7 @@ Three names connect the files. `MainWindow` selects `MainWindow.blp` by conventi
 ## Choose a different starting point
 
 - **Libadwaita:** use `dotnet new giral-adwaita -n Notes --applicationId org.example.Notes` instead of `giral-gtk`. Keep the template's `Giral.Adwaita` import, `AdwaitaApplication.CreateBuilder` call and `Window<Adw.ApplicationWindow>` base. Copy the counter field and method into that class. In the counter Blueprint add `using Adw 1;`, change `Gtk.Window` to `Adw.ApplicationWindow` and put the box in `content:`, not `child:`.
-- **Existing .NET 10 executable:** run `dotnet add package Giral --version 0.1.0-alpha.10` or add the corresponding `Giral.Adwaita` package. Enable implicit usings and nullable reference types as in the templates. Add the two files above in place of your sample entry point and UI. Keep only one application entry point.
+- **Existing .NET 10 executable:** run `dotnet add package Giral --version 0.1.0-alpha.11` or add the corresponding `Giral.Adwaita` package. Enable implicit usings and nullable reference types as in the templates. Add the two files above in place of your sample entry point and UI. Keep only one application entry point.
 - **Another view:** run `dotnet new giral-view -n DetailsView` inside the app project. Creating the files doesn't display the view. [Mount it in a parent](views.md) or [navigate to it](hosting.md#navigation).
 
 If restore can't find `Giral`, run `dotnet nuget list source` from the app directory and check that NuGet.org is enabled. If restore succeeds but the UI won't compile, start with the [build diagnostics](build.md#diagnose-a-build-failure).
