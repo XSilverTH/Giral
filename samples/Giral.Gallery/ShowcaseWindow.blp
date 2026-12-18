@@ -72,6 +72,29 @@ Adw.Window showcase_window {
 
         Gtk.Separator {}
 
+        Gtk.Box {
+          orientation: vertical;
+          spacing: 8;
+          Gtk.Label {
+            label: "Animated illustration";
+            xalign: 0;
+            styles ["heading"]
+          }
+          Gtk.Picture orbit_picture {
+            alternative-text: "A dot orbiting a ring";
+            halign: start;
+            width-request: 160;
+            height-request: 90;
+          }
+          Gtk.Label orbit_error {
+            visible: false;
+            xalign: 0;
+            wrap: true;
+          }
+        }
+
+        Gtk.Separator {}
+
         GiralGallery.MediaBrowserView {}
 
         Gtk.Separator {}

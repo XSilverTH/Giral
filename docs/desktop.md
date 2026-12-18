@@ -38,6 +38,26 @@ The result is a Gio file, not a guaranteed local filesystem path. Handle a dismi
 
 Use `OpenMultipleAsync` for a batch, `SaveAsync` to choose a destination or `SelectFolderAsync` for a directory. Choosing a save destination doesn't write the file. Options control the title, accept label, modality and initial location. Choose either a native initial object or its path equivalent, not both. File dialogs also support filters, a default filter and native `Gtk.FileDialog` configuration. Folder selection doesn't take file filters or an initial filename.
 
+## Display an animated image
+
+Attach `AnimatedImage` to a `Gtk.Picture` from Blueprint or C#. Create, load and dispose it on the GTK thread. Use one controller per picture.
+
+```csharp
+using Giral.Controls;
+
+// picture is a Gtk.Picture in the view.
+var animation = new AnimatedImage(picture);
+context.Lifetime.OnRetire(animation.Dispose);
+animation.PlaybackFailed += (_, error) => Console.Error.WriteLine(error.Message);
+await animation.LoadAsync(localPath, context.Lifetime.CancellationToken);
+```
+
+Pass a local filesystem path. `LoadAsync` completes when the first frame is available, even before the picture is mapped. Handle load errors by awaiting it. A later decoding error raises `PlaybackFailed` on the GTK thread and leaves the last good frame in place. A new load replaces the old one. Disposing cancels any pending load, stops animation and removes the controller's frame.
+
+Playback loops while the picture is mapped and GTK animations are enabled. When either changes, the current frame stays visible without an animation timer. The picture's `content-fit` still controls layout; the default `contain` preserves the aspect ratio.
+
+GIF and WebP files can be up to 16 MiB with dimensions up to 2048 × 2048 pixels. Install Glycin 2 (`libglycin-2.so.0`) with its GIF/WebP loader and the sandbox backend required by your environment. If decoding is unavailable, `LoadAsync` fails. No network request is made.
+
 ## Copy text or open a link
 
 ```csharp

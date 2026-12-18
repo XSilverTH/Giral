@@ -66,6 +66,10 @@ static int RouteCommand(RunningApplication app, string[] arguments)
         case ["--smoke"]:
             SmokeChecks.Start(app, app.OpenWindow(), app.Dispatcher);
             return 0;
+        case ["--animated-image-checks"]:
+            app.OpenWindow();
+            AnimatedImageChecks.Start(app);
+            return 0;
         case ["--quit-while-retiring"]:
             SmokeChecks.StartQuitWhileRetiring(app);
             return 0;

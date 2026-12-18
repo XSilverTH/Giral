@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using Giral;
 using Giral.Adwaita;
+using Giral.Controls;
 using Microsoft.Extensions.DependencyInjection;
 
 internal enum GalleryTheme
@@ -381,6 +382,21 @@ internal sealed partial class ShowcaseWindow(
             .TwoWay();
 
         Bind(InspectorCardHost).From(showcaseModel, m => m.SelectedItem);
+
+        var illustration = new AnimatedImage(OrbitPicture);
+        Lifetime.OnRetire(illustration.Dispose);
+        illustration.PlaybackFailed += (_, error) => ShowOrbitError(error);
+        Lifetime.Run(async token =>
+        {
+            try { await illustration.LoadAsync(Path.Combine(AppContext.BaseDirectory, "Animations", "orbit.webp"), token); }
+            catch (Exception error) when (!token.IsCancellationRequested) { ShowOrbitError(error); }
+        });
+    }
+
+    private void ShowOrbitError(Exception error)
+    {
+        OrbitError.SetLabel($"Could not play the illustration: {error.Message}");
+        OrbitError.SetVisible(true);
     }
 
     private void OnNextTrack()
