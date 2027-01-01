@@ -82,6 +82,8 @@ internal sealed class ContextualServiceProvider :
     private readonly Dictionary<ServiceKey, List<ServiceDescriptor>> descriptors = new();
     private readonly Dictionary<ServiceDescriptor, object?> scopedInstances = new(ReferenceEqualityComparer.Instance);
     private readonly List<object> ownedDisposables = [];
+    private readonly HashSet<object> ownedDisposableSet = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<object> nonOwnedDisposables = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<ServiceDescriptor> resolving = new(ReferenceEqualityComparer.Instance);
     private readonly Lock gate = new();
     private int disposed;
@@ -140,18 +142,22 @@ internal sealed class ContextualServiceProvider :
 
         if (ReferenceEquals(serviceKey, UnkeyedSentinel))
         {
-            if (required)
-                return parent is ISupportRequiredService support
+            var resolved = required
+                ? (parent is ISupportRequiredService support
                     ? support.GetRequiredService(serviceType)
-                    : parent.GetService(serviceType) ?? throw new InvalidOperationException($"No service for type '{serviceType}' has been registered.");
-            return parent.GetService(serviceType);
+                    : parent.GetService(serviceType) ?? throw new InvalidOperationException($"No service for type '{serviceType}' has been registered."))
+                : parent.GetService(serviceType);
+            RecordInherited(serviceType, resolved);
+            return resolved;
         }
 
         if (parent is IKeyedServiceProvider keyedParent)
         {
-            return required
+            var resolved = required
                 ? keyedParent.GetRequiredKeyedService(serviceType, serviceKey)
                 : keyedParent.GetKeyedService(serviceType, serviceKey);
+            RecordInherited(serviceType, resolved);
+            return resolved;
         }
 
         if (required)
@@ -166,7 +172,10 @@ internal sealed class ContextualServiceProvider :
         if (parent.GetService(enumerableType) is IEnumerable parentItems)
         {
             foreach (var item in parentItems)
+            {
+                RecordNonOwned(item);
                 items.Add(item);
+            }
         }
         foreach (var descriptor in localList)
             items.Add(ResolveDescriptor(descriptor));
@@ -184,9 +193,15 @@ internal sealed class ContextualServiceProvider :
             ObjectDisposedException.ThrowIf(disposed != 0, this);
 
             if (!descriptor.IsKeyedService && descriptor.ImplementationInstance is { } unkeyedInstance)
+            {
+                RecordNonOwnedLocked(unkeyedInstance);
                 return unkeyedInstance;
+            }
             if (descriptor.IsKeyedService && descriptor.KeyedImplementationInstance is { } keyedInstance)
+            {
+                RecordNonOwnedLocked(keyedInstance);
                 return keyedInstance;
+            }
 
             if (descriptor.Lifetime is ServiceLifetime.Scoped or ServiceLifetime.Singleton)
             {
@@ -243,9 +258,69 @@ internal sealed class ContextualServiceProvider :
         throw new InvalidOperationException($"Service descriptor for '{descriptor.ServiceType.FullName}' has no implementation.");
     }
 
+    private void RecordInherited(Type serviceType, object? instance)
+    {
+        if (instance is null)
+            return;
+
+        var isDisposable = instance is IAsyncDisposable or IDisposable && !ReferenceEquals(instance, this);
+        var collection = serviceType.IsGenericType &&
+                         serviceType.GetGenericTypeDefinition() == typeof(IEnumerable<>)
+            ? instance as ICollection
+            : null;
+
+        if (!isDisposable && collection is null)
+            return;
+
+        lock (gate)
+        {
+            if (disposed != 0)
+                return;
+
+            if (isDisposable)
+                nonOwnedDisposables.Add(instance);
+
+            if (collection is not null)
+            {
+                foreach (var item in collection)
+                {
+                    if (item is IAsyncDisposable or IDisposable && !ReferenceEquals(item, this))
+                        nonOwnedDisposables.Add(item);
+                }
+            }
+        }
+    }
+
+    private void RecordNonOwned(object? instance)
+    {
+        if (instance is not (IAsyncDisposable or IDisposable) || ReferenceEquals(instance, this))
+            return;
+
+        lock (gate)
+        {
+            if (disposed == 0)
+                nonOwnedDisposables.Add(instance);
+        }
+    }
+
+    private void RecordNonOwnedLocked(object? instance)
+    {
+        if (instance is not (IAsyncDisposable or IDisposable) || ReferenceEquals(instance, this))
+            return;
+
+        if (disposed == 0)
+            nonOwnedDisposables.Add(instance);
+    }
+
     private void TrackDisposable(object? instance)
     {
-        if (instance is IAsyncDisposable or IDisposable)
+        if (instance is not (IAsyncDisposable or IDisposable) || ReferenceEquals(instance, this))
+            return;
+
+        if (nonOwnedDisposables.Contains(instance))
+            return;
+
+        if (ownedDisposableSet.Add(instance))
             ownedDisposables.Add(instance);
     }
 
@@ -259,6 +334,8 @@ internal sealed class ContextualServiceProvider :
         {
             toDispose = [.. ownedDisposables];
             ownedDisposables.Clear();
+            ownedDisposableSet.Clear();
+            nonOwnedDisposables.Clear();
             scopedInstances.Clear();
         }
 
@@ -299,6 +376,8 @@ internal sealed class ContextualServiceProvider :
         {
             toDispose = [.. ownedDisposables];
             ownedDisposables.Clear();
+            ownedDisposableSet.Clear();
+            nonOwnedDisposables.Clear();
             scopedInstances.Clear();
         }
 
